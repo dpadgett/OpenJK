@@ -451,7 +451,11 @@ void S_Init( void ) {
 	s_debugdynamic      = Cvar_Get( "s_debugdynamic",      "0",       CVAR_CHEAT );
 	s_doppler           = Cvar_Get( "s_doppler",           "1",       CVAR_ARCHIVE_ND );
 	s_initsound         = Cvar_Get( "s_initsound",         "1",       CVAR_ARCHIVE );
+#ifdef __EMSCRIPTEN__
+	s_khz               = Cvar_Get( "s_khz",               "22",      CVAR_ARCHIVE | CVAR_LATCH );
+#else
 	s_khz               = Cvar_Get( "s_khz",               "44",      CVAR_ARCHIVE | CVAR_LATCH );
+#endif
 	s_language          = Cvar_Get( "s_language",          "english", CVAR_ARCHIVE | CVAR_NORESTART, "Sound language" );
 	s_lip_threshold_1   = Cvar_Get( "s_threshold1",        "0.5",     0 );
 	s_lip_threshold_2   = Cvar_Get( "s_threshold2",        "4.0",     0 );
@@ -1745,6 +1749,9 @@ void S_ClearSoundBuffer( void ) {
 		if (dma.buffer)
 			memset(dma.buffer, clear, dma.samples * dma.samplebits/8);
 		SNDDMA_Submit ();
+#ifdef __EMSCRIPTEN__
+		s_paintedtime = 0;
+#endif
 	}
 #ifdef USE_OPENAL
 	else
@@ -2821,6 +2828,18 @@ void S_GetSoundtime(void)
 
 	s_soundtime = buffers*fullsamples + samplepos/dma.channels;
 
+#ifdef __EMSCRIPTEN__
+	{
+		int minBase = s_soundtime & ~1023;
+		if ( s_paintedtime < minBase ) {
+			s_paintedtime = minBase;
+		}
+		int maxAhead = (int)(s_soundtime + s_mixahead->value * dma.speed);
+		if ( s_paintedtime > maxAhead ) {
+			s_paintedtime = maxAhead;
+		}
+	}
+#else
 #if 0
 // check to make sure that we haven't overshot
 	if (s_paintedtime < s_soundtime)
@@ -2835,6 +2854,7 @@ void S_GetSoundtime(void)
 	} else {
 		s_paintedtime = s_soundtime + dma.submission_chunk;
 	}
+#endif
 }
 
 

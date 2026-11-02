@@ -1456,6 +1456,19 @@
     if (window.webkitAudioContext) {
       window.webkitAudioContext = WrappedAudioContext;
     }
+
+    const unlockAudioOnGesture = function () {
+      if (state.muted) return;
+      for (const ctx of state.audioContexts) {
+        if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          ctx.resume().catch(() => {});
+        }
+      }
+    };
+    const gestureEvents = ['pointerdown', 'touchstart', 'touchend', 'mousedown', 'click', 'keydown'];
+    for (const evt of gestureEvents) {
+      window.addEventListener(evt, unlockAudioOnGesture, { passive: true, capture: true });
+    }
   }
 
   // 4. Prevent Emscripten SDL2 from hijacking keyboard/mouse input on the host page when non-interactive
@@ -2344,6 +2357,7 @@
         '+set', 'in_InteractiveMode', '0',
         '+set', 'in_nograb', '1',
         '+set', 'timescale', String(state.speed),
+        '+set', 's_khz', '22',
         '+set', 's_volume', String(state.muted ? 0.0 : state.volume),
         '+demo', bootShortName,
       ],

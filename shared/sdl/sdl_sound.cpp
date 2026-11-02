@@ -45,6 +45,7 @@ static int dmasize = 0;
 #ifdef __EMSCRIPTEN__
 static int s_lastAudioCallbackMs = 0;
 static int s_lastDmaUpdateMs = 0;
+static int s_callbackSamples = 0;
 #endif
 
 /*
@@ -79,16 +80,22 @@ static void SNDDMA_AudioCallback(void *userdata, Uint8 *stream, int len)
 			len2 = len - len1;
 		}
 		memcpy(stream, dma.buffer + pos, len1);
+#ifdef __EMSCRIPTEN__
+		memset(dma.buffer + pos, 0, len1);
+#endif
 		if (len2 <= 0)
 			dmapos += (len1 / (dma.samplebits/8));
 		else  /* wraparound? */
 		{
 			memcpy(stream+len1, dma.buffer, len2);
+#ifdef __EMSCRIPTEN__
+			memset(dma.buffer, 0, len2);
+#endif
 			dmapos = (len2 / (dma.samplebits/8));
 		}
 	}
 
-	if (dmapos >= dmasize)
+	if (dmapos >= dma.samples)
 		dmapos = 0;
 }
 
@@ -204,7 +211,7 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz)
 	else
 	{
 #ifdef __EMSCRIPTEN__
-		desired.samples = 4096;
+		desired.samples = 1024;
 #else
 		// just pick a sane default.
 		if (desired.freq <= 11025)
@@ -259,6 +266,11 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz)
 	dma.speed = obtained.freq;
 	dmasize = (dma.samples * (dma.samplebits/8));
 	dma.buffer = (byte *)calloc(1, dmasize);
+#ifdef __EMSCRIPTEN__
+	s_callbackSamples = obtained.samples * obtained.channels;
+	s_lastAudioCallbackMs = Sys_Milliseconds();
+	s_lastDmaUpdateMs = s_lastAudioCallbackMs;
+#endif
 
 	Com_Printf("Starting SDL audio callback...\n");
 	SDL_PauseAudioDevice(dev, 0);  // start callback.
@@ -278,19 +290,29 @@ int SNDDMA_GetDMAPos(void)
 #ifdef __EMSCRIPTEN__
 	if (snd_inited && dma.samples > 0 && dma.speed > 0 && dma.channels > 0) {
 		int now = Sys_Milliseconds();
-		if (now - s_lastAudioCallbackMs > 80) {
-			if (s_lastDmaUpdateMs <= 0) {
-				s_lastDmaUpdateMs = now;
+		int cbStep = (s_callbackSamples > dma.channels) ? s_callbackSamples : (1024 * dma.channels);
+		if (s_lastAudioCallbackMs > 0 && (now - s_lastAudioCallbackMs) <= 500) {
+			int dt = now - s_lastAudioCallbackMs;
+			if (dt < 0) dt = 0;
+			int advance = (dt * dma.speed * dma.channels) / 1000;
+			advance &= ~(dma.channels - 1);
+			int maxAdvance = cbStep - dma.channels;
+			if (advance > maxAdvance) {
+				advance = maxAdvance;
 			}
-			int dt = now - s_lastDmaUpdateMs;
-			if (dt > 0) {
-				if (dt > 250) dt = 250;
-				int advance = (dt * dma.speed * dma.channels) / 1000;
-				advance &= ~(dma.channels - 1);
-				if (advance > 0) {
-					dmapos = (dmapos + advance) % dma.samples;
-					s_lastDmaUpdateMs = now;
-				}
+			return (dmapos + advance) % dma.samples;
+		}
+		if (s_lastDmaUpdateMs <= 0) {
+			s_lastDmaUpdateMs = now;
+		}
+		int dt = now - s_lastDmaUpdateMs;
+		if (dt > 0) {
+			if (dt > 250) dt = 250;
+			int advance = (dt * dma.speed * dma.channels) / 1000;
+			advance &= ~(dma.channels - 1);
+			if (advance > 0) {
+				dmapos = (dmapos + advance) % dma.samples;
+				s_lastDmaUpdateMs = now;
 			}
 		}
 	}
