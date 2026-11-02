@@ -1147,6 +1147,22 @@ static void R_CreateDlightImage( void )
 	R_LoadImage("gfx/2d/dlight", &pic, &width, &height);
 	if (pic)
 	{
+		for (int x = 0; x < width; x++) {
+			pic[(0 * width + x) * 4 + 0] = 0;
+			pic[(0 * width + x) * 4 + 1] = 0;
+			pic[(0 * width + x) * 4 + 2] = 0;
+			pic[((height - 1) * width + x) * 4 + 0] = 0;
+			pic[((height - 1) * width + x) * 4 + 1] = 0;
+			pic[((height - 1) * width + x) * 4 + 2] = 0;
+		}
+		for (int y = 0; y < height; y++) {
+			pic[(y * width + 0) * 4 + 0] = 0;
+			pic[(y * width + 0) * 4 + 1] = 0;
+			pic[(y * width + 0) * 4 + 2] = 0;
+			pic[(y * width + (width - 1)) * 4 + 0] = 0;
+			pic[(y * width + (width - 1)) * 4 + 1] = 0;
+			pic[(y * width + (width - 1)) * 4 + 2] = 0;
+		}
 		tr.dlightImage = R_CreateImage("*dlight", pic, width, height, GL_RGBA, qfalse, qfalse, qfalse, GL_CLAMP );
 		Z_Free(pic);
 	}

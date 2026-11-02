@@ -170,6 +170,14 @@ instead of using the single glDrawElements call that may be inefficient
 without compiled vertex arrays.
 ==================
 */
+#ifdef __EMSCRIPTEN__
+static const vec4_t *s_emXyzPtr = NULL;
+static const byte *s_emColorPtr = NULL;
+static const vec2_t *s_emTexCoord0Ptr = NULL;
+static const vec2_t *s_emTexCoord1Ptr = NULL;
+static int s_emVertexCount = 0;
+#endif
+
 static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 	int		primitives;
 
@@ -199,30 +207,34 @@ static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 		};
 		static EmVert s_emVerts[SHADER_MAX_VERTEXES];
 		static unsigned short s_emIndexes[SHADER_MAX_INDEXES];
-		int nv = tess.numVertexes;
+		const vec4_t *xyzPtr = s_emXyzPtr ? s_emXyzPtr : tess.xyz;
+		const byte *colorPtr = s_emColorPtr ? s_emColorPtr : (const byte *)tess.svars.colors;
+		const vec2_t *tc0Ptr = s_emTexCoord0Ptr ? s_emTexCoord0Ptr : tess.svars.texcoords[0];
+		const vec2_t *tc1Ptr = s_emTexCoord1Ptr ? s_emTexCoord1Ptr : tess.svars.texcoords[1];
+		int nv = s_emVertexCount > 0 ? s_emVertexCount : tess.numVertexes;
 		if ( nv > SHADER_MAX_VERTEXES ) {
 			nv = SHADER_MAX_VERTEXES;
 		}
 		int savedTMU = glState.currenttmu;
 		if ( savedTMU == 1 ) {
 			for ( int i = 0; i < nv; i++ ) {
-				s_emVerts[i].xyz[0] = tess.xyz[i][0];
-				s_emVerts[i].xyz[1] = tess.xyz[i][1];
-				s_emVerts[i].xyz[2] = tess.xyz[i][2];
-				memcpy( s_emVerts[i].color, tess.svars.colors[i], 4 );
-				s_emVerts[i].st0[0] = tess.svars.texcoords[0][i][0];
-				s_emVerts[i].st0[1] = tess.svars.texcoords[0][i][1];
-				s_emVerts[i].st1[0] = tess.svars.texcoords[1][i][0];
-				s_emVerts[i].st1[1] = tess.svars.texcoords[1][i][1];
+				s_emVerts[i].xyz[0] = xyzPtr[i][0];
+				s_emVerts[i].xyz[1] = xyzPtr[i][1];
+				s_emVerts[i].xyz[2] = xyzPtr[i][2];
+				memcpy( s_emVerts[i].color, colorPtr + i * 4, 4 );
+				s_emVerts[i].st0[0] = tc0Ptr[i][0];
+				s_emVerts[i].st0[1] = tc0Ptr[i][1];
+				s_emVerts[i].st1[0] = tc1Ptr[i][0];
+				s_emVerts[i].st1[1] = tc1Ptr[i][1];
 			}
 		} else {
 			for ( int i = 0; i < nv; i++ ) {
-				s_emVerts[i].xyz[0] = tess.xyz[i][0];
-				s_emVerts[i].xyz[1] = tess.xyz[i][1];
-				s_emVerts[i].xyz[2] = tess.xyz[i][2];
-				memcpy( s_emVerts[i].color, tess.svars.colors[i], 4 );
-				s_emVerts[i].st0[0] = tess.svars.texcoords[0][i][0];
-				s_emVerts[i].st0[1] = tess.svars.texcoords[0][i][1];
+				s_emVerts[i].xyz[0] = xyzPtr[i][0];
+				s_emVerts[i].xyz[1] = xyzPtr[i][1];
+				s_emVerts[i].xyz[2] = xyzPtr[i][2];
+				memcpy( s_emVerts[i].color, colorPtr + i * 4, 4 );
+				s_emVerts[i].st0[0] = tc0Ptr[i][0];
+				s_emVerts[i].st0[1] = tc0Ptr[i][1];
 			}
 		}
 		int ni = numIndexes;
@@ -780,8 +792,23 @@ static void ProjectDlightTexture2( void ) {
 
 			GL_State(GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL);// | GLS_ATEST_GT_0);
 
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = vertCoordsArray;
+			s_emColorPtr = (const byte *)colorArray;
+			s_emTexCoord0Ptr = oldTexCoordsArray;
+			s_emTexCoord1Ptr = texCoordsArray;
+			s_emVertexCount = numIndexes;
+#endif
 			R_DrawElements( numIndexes, hitIndexes );
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = NULL;
+			s_emColorPtr = NULL;
+			s_emTexCoord0Ptr = NULL;
+			s_emTexCoord1Ptr = NULL;
+			s_emVertexCount = 0;
+#endif
 
+			qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
 			qglDisable( GL_TEXTURE_2D );
 			GL_SelectTexture(0);
 		}
@@ -803,7 +830,21 @@ static void ProjectDlightTexture2( void ) {
 				GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL );
 			}
 
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = vertCoordsArray;
+			s_emColorPtr = (const byte *)colorArray;
+			s_emTexCoord0Ptr = texCoordsArray;
+			s_emTexCoord1Ptr = NULL;
+			s_emVertexCount = numIndexes;
+#endif
 			R_DrawElements( numIndexes, hitIndexes );
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = NULL;
+			s_emColorPtr = NULL;
+			s_emTexCoord0Ptr = NULL;
+			s_emTexCoord1Ptr = NULL;
+			s_emVertexCount = 0;
+#endif
 		}
 
 		if (fogging)
@@ -1121,8 +1162,23 @@ static void ProjectDlightTexture( void ) {
 
 			GL_State(GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL);// | GLS_ATEST_GT_0);
 
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = tess.xyz;
+			s_emColorPtr = (const byte *)colorArray;
+			s_emTexCoord0Ptr = tess.svars.texcoords[0];
+			s_emTexCoord1Ptr = texCoordsArray;
+			s_emVertexCount = tess.numVertexes;
+#endif
 			R_DrawElements( numIndexes, hitIndexes );
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = NULL;
+			s_emColorPtr = NULL;
+			s_emTexCoord0Ptr = NULL;
+			s_emTexCoord1Ptr = NULL;
+			s_emVertexCount = 0;
+#endif
 
+			qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
 			qglDisable( GL_TEXTURE_2D );
 			GL_SelectTexture(0);
 		}
@@ -1144,7 +1200,21 @@ static void ProjectDlightTexture( void ) {
 				GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL );
 			}
 
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = tess.xyz;
+			s_emColorPtr = (const byte *)colorArray;
+			s_emTexCoord0Ptr = texCoordsArray;
+			s_emTexCoord1Ptr = NULL;
+			s_emVertexCount = tess.numVertexes;
+#endif
 			R_DrawElements( numIndexes, hitIndexes );
+#ifdef __EMSCRIPTEN__
+			s_emXyzPtr = NULL;
+			s_emColorPtr = NULL;
+			s_emTexCoord0Ptr = NULL;
+			s_emTexCoord1Ptr = NULL;
+			s_emVertexCount = 0;
+#endif
 		}
 
 		if (fogging)

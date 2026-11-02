@@ -517,6 +517,14 @@ static void GLimp_InitExtensions( void )
 	qglMultiTexCoord2fARB = NULL;
 	qglActiveTextureARB = NULL;
 	qglClientActiveTextureARB = NULL;
+#ifdef __EMSCRIPTEN__
+	// Emscripten's LEGACY_GL_EMULATION=1 (TexEnvJIT) only supports GL_TEXTURE0
+	// (hook_enable/hook_disable return early when s_activeTexture > 0).
+	// Keep qglActiveTextureARB = NULL so multi-pass single-texture paths are used
+	// for lightmaps and dynamic lights (ProjectDlightTexture / ProjectDlightTexture2).
+	glConfig.maxActiveTextures = 1;
+	Com_Printf ("...ignoring GL_ARB_multitexture (Emscripten single-TMU mode)\n" );
+#else
 	if ( ri.GL_ExtensionSupported( "GL_ARB_multitexture" ) )
 	{
 		if ( r_ext_multitexture->integer )
@@ -551,6 +559,7 @@ static void GLimp_InitExtensions( void )
 	{
 		Com_Printf ("...GL_ARB_multitexture not found\n" );
 	}
+#endif
 
 	// GL_EXT_compiled_vertex_array
 	qglLockArraysEXT = NULL;
@@ -1582,7 +1591,11 @@ void R_Register( void )
 	r_ext_compressed_lightmaps			= ri.Cvar_Get( "r_ext_compress_lightmaps",			"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_preferred_tc_method			= ri.Cvar_Get( "r_ext_preferred_tc_method",		"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_gamma_control					= ri.Cvar_Get( "r_ext_gamma_control",				"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#ifdef __EMSCRIPTEN__
+	r_ext_multitexture					= ri.Cvar_Get( "r_ext_multitexture",				"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#else
 	r_ext_multitexture					= ri.Cvar_Get( "r_ext_multitexture",				"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#endif
 	r_ext_compiled_vertex_array			= ri.Cvar_Get( "r_ext_compiled_vertex_array",		"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_texture_env_add				= ri.Cvar_Get( "r_ext_texture_env_add",			"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_texture_filter_anisotropic	= ri.Cvar_Get( "r_ext_texture_filter_anisotropic",	"16",						CVAR_ARCHIVE_ND, "" );
@@ -1595,18 +1608,10 @@ void R_Register( void )
 	r_DynamicGlowSoft					= ri.Cvar_Get( "r_DynamicGlowSoft",				"1",						CVAR_ARCHIVE_ND, "" );
 	r_DynamicGlowWidth					= ri.Cvar_Get( "r_DynamicGlowWidth",				"320",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_DynamicGlowHeight					= ri.Cvar_Get( "r_DynamicGlowHeight",				"240",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#ifdef __EMSCRIPTEN__
-	r_picmip							= ri.Cvar_Get( "r_picmip",							"3",						CVAR_ARCHIVE|CVAR_LATCH, "" );
-#else
 	r_picmip							= ri.Cvar_Get( "r_picmip",							"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
-#endif
 	ri.Cvar_CheckRange( r_picmip, 0, 16, qtrue );
 	r_colorMipLevels					= ri.Cvar_Get( "r_colorMipLevels",					"0",						CVAR_LATCH, "" );
-#ifdef __EMSCRIPTEN__
-	r_detailTextures					= ri.Cvar_Get( "r_detailtextures",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#else
 	r_detailTextures					= ri.Cvar_Get( "r_detailtextures",					"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#endif
 	r_texturebits						= ri.Cvar_Get( "r_texturebits",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_texturebitslm						= ri.Cvar_Get( "r_texturebitslm",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_overBrightBits					= ri.Cvar_Get( "r_overBrightBits",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
@@ -1616,30 +1621,20 @@ void R_Register( void )
 	r_mapOverBrightBits					= ri.Cvar_Get( "r_mapOverBrightBits",				"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 #endif
 	r_simpleMipMaps						= ri.Cvar_Get( "r_simpleMipMaps",					"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#ifdef __EMSCRIPTEN__
-	r_vertexLight						= ri.Cvar_Get( "r_vertexLight",					"1",						CVAR_ARCHIVE|CVAR_LATCH, "" );
-#else
 	r_vertexLight						= ri.Cvar_Get( "r_vertexLight",					"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
-#endif
 	r_uiFullScreen						= ri.Cvar_Get( "r_uifullscreen",					"0",						CVAR_NONE, "" );
-#ifdef __EMSCRIPTEN__
-	r_subdivisions						= ri.Cvar_Get( "r_subdivisions",					"20",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#else
 	r_subdivisions						= ri.Cvar_Get( "r_subdivisions",					"4",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#endif
 	ri.Cvar_CheckRange( r_subdivisions, 0, 80, qfalse );
 
 	r_fullbright						= ri.Cvar_Get( "r_fullbright",						"0",						CVAR_CHEAT, "" );
 	r_intensity							= ri.Cvar_Get( "r_intensity",						"1",						CVAR_LATCH, "" );
 	r_singleShader						= ri.Cvar_Get( "r_singleShader",					"0",						CVAR_CHEAT|CVAR_LATCH, "" );
 	r_lodCurveError						= ri.Cvar_Get( "r_lodCurveError",					"250",						CVAR_ARCHIVE_ND, "" );
-#ifdef __EMSCRIPTEN__
-	r_lodbias							= ri.Cvar_Get( "r_lodbias",						"2",						CVAR_ARCHIVE_ND, "" );
-	r_autolodscalevalue					= ri.Cvar_Get( "r_autolodscalevalue",				"0",						CVAR_ROM, "" );
-	r_flares							= ri.Cvar_Get( "r_flares",							"0",						CVAR_ARCHIVE_ND, "" );
-#else
 	r_lodbias							= ri.Cvar_Get( "r_lodbias",						"0",						CVAR_ARCHIVE_ND, "" );
 	r_autolodscalevalue					= ri.Cvar_Get( "r_autolodscalevalue",				"0",						CVAR_ROM, "" );
+#ifdef __EMSCRIPTEN__
+	r_flares							= ri.Cvar_Get( "r_flares",							"0",						CVAR_ARCHIVE_ND, "" );
+#else
 	r_flares							= ri.Cvar_Get( "r_flares",							"1",						CVAR_ARCHIVE_ND, "" );
 #endif
 
@@ -1649,19 +1644,11 @@ void R_Register( void )
 	r_fastsky							= ri.Cvar_Get( "r_fastsky",						"0",						CVAR_ARCHIVE_ND, "" );
 	r_inGameVideo						= ri.Cvar_Get( "r_inGameVideo",					"1",						CVAR_ARCHIVE_ND, "" );
 	r_drawSun							= ri.Cvar_Get( "r_drawSun",						"0",						CVAR_ARCHIVE_ND, "" );
-#ifdef __EMSCRIPTEN__
-	r_dynamiclight						= ri.Cvar_Get( "r_dynamiclight",					"0",						CVAR_ARCHIVE, "" );
-#else
 	r_dynamiclight						= ri.Cvar_Get( "r_dynamiclight",					"1",						CVAR_ARCHIVE, "" );
-#endif
 	// rjr - removed for hacking
 //	r_dlightBacks						= ri.Cvar_Get( "r_dlightBacks",					"1",						CVAR_CHEAT, "" );
 	r_finish							= ri.Cvar_Get( "r_finish",							"0",						CVAR_ARCHIVE_ND, "" );
-#ifdef __EMSCRIPTEN__
-	r_textureMode						= ri.Cvar_Get( "r_textureMode",					"GL_NEAREST_MIPMAP_NEAREST",	CVAR_ARCHIVE, "" );
-#else
 	r_textureMode						= ri.Cvar_Get( "r_textureMode",					"GL_LINEAR_MIPMAP_NEAREST",	CVAR_ARCHIVE, "" );
-#endif
 	r_markcount							= ri.Cvar_Get( "r_markcount",						"100",						CVAR_ARCHIVE_ND, "" );
 	r_gamma								= ri.Cvar_Get( "r_gamma",							"1",						CVAR_ARCHIVE_ND, "" );
 	r_facePlaneCull						= ri.Cvar_Get( "r_facePlaneCull",					"1",						CVAR_ARCHIVE_ND, "" );

@@ -30,6 +30,7 @@
     audioContexts: [],
     masterGains: [],
     engineStarted: false,
+    forceSoftwareRenderer: false,
     loadChain: Promise.resolve(true),
   };
 
@@ -60,7 +61,20 @@
     } else if (typeof cfg.volume === 'number' && Number.isFinite(cfg.volume)) {
       volume = Math.min(1.0, Math.max(0.0, cfg.volume));
     }
-    return { demo, speed, muted, volume };
+    let forceSoftwareRenderer = state.forceSoftwareRenderer;
+    if (params.has('software')) {
+      const sw = String(params.get('software') || '').toLowerCase();
+      forceSoftwareRenderer = sw === '1' || sw === 'true' || sw === 'yes';
+    } else if (params.has('renderer')) {
+      const r = String(params.get('renderer') || '').toLowerCase();
+      forceSoftwareRenderer = r === 'software' || r === 'sw' || r === 'cpu';
+    } else if (typeof cfg.forceSoftwareRenderer === 'boolean') {
+      forceSoftwareRenderer = cfg.forceSoftwareRenderer;
+    } else if (typeof cfg.renderer === 'string') {
+      const r = cfg.renderer.toLowerCase();
+      forceSoftwareRenderer = r === 'software' || r === 'sw' || r === 'cpu';
+    }
+    return { demo, speed, muted, volume, forceSoftwareRenderer };
   }
 
   const initialCfg = parseQueryConfig(window.location.search);
@@ -68,6 +82,7 @@
   state.speed = initialCfg.speed;
   state.muted = initialCfg.muted;
   state.volume = initialCfg.volume;
+  state.forceSoftwareRenderer = Boolean(initialCfg.forceSoftwareRenderer);
   state.savedVolume = state.volume > 0 ? state.volume : 0.8;
 
   function normalizeDemoFileName(input) {
@@ -255,55 +270,90 @@
       }
     }
 
+    function interpClipVertex(a, b, t) {
+      return {
+        cx: a.cx + (b.cx - a.cx) * t,
+        cy: a.cy + (b.cy - a.cy) * t,
+        cz: a.cz + (b.cz - a.cz) * t,
+        cw: a.cw + (b.cw - a.cw) * t,
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+        u0: a.u0 + (b.u0 - a.u0) * t,
+        v0: a.v0 + (b.v0 - a.v0) * t,
+        u1: a.u1 + (b.u1 - a.u1) * t,
+        v1: a.v1 + (b.v1 - a.v1) * t,
+      };
+    }
+
+    function clipPolygonPlane(poly, planeIdx) {
+      const n = poly.length;
+      if (n === 0) return poly;
+      const out = [];
+      for (let i = 0; i < n; i++) {
+        const cur = poly[i];
+        const nxt = poly[(i + 1) % n];
+        let dc, dn;
+        if (planeIdx === 0) {
+          dc = cur.cw - 0.005;
+          dn = nxt.cw - 0.005;
+        } else if (planeIdx === 1) {
+          dc = cur.cz + cur.cw * 1.0001;
+          dn = nxt.cz + nxt.cw * 1.0001;
+        } else if (planeIdx === 2) {
+          dc = cur.cx + cur.cw * 2.0;
+          dn = nxt.cx + nxt.cw * 2.0;
+        } else if (planeIdx === 3) {
+          dc = cur.cw * 2.0 - cur.cx;
+          dn = nxt.cw * 2.0 - nxt.cx;
+        } else if (planeIdx === 4) {
+          dc = cur.cy + cur.cw * 2.0;
+          dn = nxt.cy + nxt.cw * 2.0;
+        } else {
+          dc = cur.cw * 2.0 - cur.cy;
+          dn = nxt.cw * 2.0 - nxt.cy;
+        }
+        const curIn = dc >= 0;
+        const nxtIn = dn >= 0;
+        if (curIn) out.push(cur);
+        if (curIn !== nxtIn) {
+          out.push(interpClipVertex(cur, nxt, dc / (dc - dn)));
+        }
+      }
+      return out;
+    }
+
     function clipNearPlane(v0, v1, v2, outTris) {
       const NEAR_W = 0.005;
-      const d0 = v0.cw - NEAR_W;
-      const d1 = v1.cw - NEAR_W;
-      const d2 = v2.cw - NEAR_W;
-      const in0 = d0 >= 0;
-      const in1 = d1 >= 0;
-      const in2 = d2 >= 0;
-      const countIn = (in0 ? 1 : 0) + (in1 ? 1 : 0) + (in2 ? 1 : 0);
-      if (countIn === 0) return;
-      if (countIn === 3) {
+      if (v0.cw < NEAR_W && v1.cw < NEAR_W && v2.cw < NEAR_W) return;
+      if (
+        v0.cz + v0.cw * 1.0001 < 0 &&
+        v1.cz + v1.cw * 1.0001 < 0 &&
+        v2.cz + v2.cw * 1.0001 < 0
+      ) {
+        return;
+      }
+      if (
+        v0.cw >= NEAR_W && v1.cw >= NEAR_W && v2.cw >= NEAR_W &&
+        v0.cz + v0.cw * 1.0001 >= 0 && v1.cz + v1.cw * 1.0001 >= 0 && v2.cz + v2.cw * 1.0001 >= 0 &&
+        v0.cx >= -v0.cw * 2.0 && v0.cx <= v0.cw * 2.0 &&
+        v1.cx >= -v1.cw * 2.0 && v1.cx <= v1.cw * 2.0 &&
+        v2.cx >= -v2.cw * 2.0 && v2.cx <= v2.cw * 2.0 &&
+        v0.cy >= -v0.cw * 2.0 && v0.cy <= v0.cw * 2.0 &&
+        v1.cy >= -v1.cw * 2.0 && v1.cy <= v1.cw * 2.0 &&
+        v2.cy >= -v2.cw * 2.0 && v2.cy <= v2.cw * 2.0
+      ) {
         outTris.push(v0, v1, v2);
         return;
       }
-      function interp(a, b, t) {
-        return {
-          cx: a.cx + (b.cx - a.cx) * t,
-          cy: a.cy + (b.cy - a.cy) * t,
-          cz: a.cz + (b.cz - a.cz) * t,
-          cw: a.cw + (b.cw - a.cw) * t,
-          r: a.r + (b.r - a.r) * t,
-          g: a.g + (b.g - a.g) * t,
-          b: a.b + (b.b - a.b) * t,
-          a: a.a + (b.a - a.a) * t,
-          u0: a.u0 + (b.u0 - a.u0) * t,
-          v0: a.v0 + (b.v0 - a.v0) * t,
-          u1: a.u1 + (b.u1 - a.u1) * t,
-          v1: a.v1 + (b.v1 - a.v1) * t,
-        };
+      let poly = [v0, v1, v2];
+      for (let p = 0; p < 6; p++) {
+        poly = clipPolygonPlane(poly, p);
+        if (poly.length < 3) return;
       }
-      const poly = [];
-      const verts = [v0, v1, v2];
-      const dists = [d0, d1, d2];
-      for (let i = 0; i < 3; i++) {
-        const cur = verts[i];
-        const nxt = verts[(i + 1) % 3];
-        const dc = dists[i];
-        const dn = dists[(i + 1) % 3];
-        if (dc >= 0) poly.push(cur);
-        if ((dc >= 0) !== (dn >= 0)) {
-          const t = dc / (dc - dn);
-          poly.push(interp(cur, nxt, t));
-        }
-      }
-      if (poly.length >= 3) {
-        outTris.push(poly[0], poly[1], poly[2]);
-        if (poly.length === 4) {
-          outTris.push(poly[0], poly[2], poly[3]);
-        }
+      for (let i = 1; i < poly.length - 1; i++) {
+        outTris.push(poly[0], poly[i], poly[i + 1]);
       }
     }
 
@@ -327,8 +377,8 @@
       const tex0Data = hasTex0 ? tex0.data : null;
       const tex0W = hasTex0 ? tex0.width : 0;
       const tex0H = hasTex0 ? tex0.height : 0;
-      const tex0ClampS = hasTex0 && (tex0.wrapS === 0x812F || tex0.wrapS === 0x8370);
-      const tex0ClampT = hasTex0 && (tex0.wrapT === 0x812F || tex0.wrapT === 0x8370);
+      const tex0ClampS = hasTex0 && (tex0.wrapS === 0x812F || tex0.wrapS === 0x8370 || tex0.wrapS === 0x2900);
+      const tex0ClampT = hasTex0 && (tex0.wrapT === 0x812F || tex0.wrapT === 0x8370 || tex0.wrapT === 0x2900);
 
       const tex1 = prog.useTex1 ? boundTextures[1] : null;
       const hasTex1 = !!(tex1 && tex1.data && tex1.width > 0 && tex1.height > 0);
@@ -465,17 +515,17 @@
 
             for (let px = minX; px <= maxX; px++) {
               const w2 = 1.0 - w0 - w1;
-              if (w0 >= -1e-4 && w1 >= -1e-4 && w2 >= -1e-4) {
-                const z = w0 * sz0 + w1 * sz1 + w2 * sz2;
+              if (w0 >= -1e-7 && w1 >= -1e-7 && w2 >= -1e-7) {
+                const z = Math.fround(w0 * sz0 + w1 * sz1 + w2 * sz2);
                 const pIdx = rowOffset + px;
                 let depthPass = true;
                 if (depthTest) {
                   const curZ = depthBuf[pIdx];
-                  if (depthFuncVal === 0x0203) depthPass = z <= curZ; // LEQUAL
+                  if (depthFuncVal === 0x0203) depthPass = z <= curZ + 1e-5; // LEQUAL
                   else if (depthFuncVal === 0x0201) depthPass = z < curZ; // LESS
-                  else if (depthFuncVal === 0x0202) depthPass = Math.abs(z - curZ) <= 1e-5; // EQUAL
+                  else if (depthFuncVal === 0x0202) depthPass = Math.abs(z - curZ) <= 2e-5; // EQUAL
                   else if (depthFuncVal === 0x0204) depthPass = z > curZ; // GREATER
-                  else if (depthFuncVal === 0x0206) depthPass = z >= curZ; // GEQUAL
+                  else if (depthFuncVal === 0x0206) depthPass = z >= curZ - 1e-5; // GEQUAL
                   else if (depthFuncVal === 0x0200) depthPass = false; // NEVER
                 }
 
@@ -558,6 +608,11 @@
                         r = (r * dr) >> 8;
                         g = (g * dg) >> 8;
                         b = (b * db) >> 8;
+                      } else if (blendSrc === 0x0306 && blendDst === 0x0300) {
+                        // DST_COLOR, SRC_COLOR (2x modulate, used by detail textures)
+                        r = Math.min(255, (r * dr) >> 7);
+                        g = Math.min(255, (g * dg) >> 7);
+                        b = Math.min(255, (b * db) >> 7);
                       } else if (blendSrc === 0x0306 && blendDst === 1) {
                         // DST_COLOR, ONE
                         r = Math.min(255, dr + ((r * dr) >> 8));
@@ -568,6 +623,28 @@
                         r = Math.min(255, ((r * dr) + (dr * a)) >> 8);
                         g = Math.min(255, ((g * dg) + (dg * a)) >> 8);
                         b = Math.min(255, ((b * db) + (db * a)) >> 8);
+                      } else {
+                        let sr = 255, sg = 255, sb = 255;
+                        if (blendSrc === 0) { sr = sg = sb = 0; }
+                        else if (blendSrc === 0x0300) { sr = r; sg = g; sb = b; }
+                        else if (blendSrc === 0x0301) { sr = 255 - r; sg = 255 - g; sb = 255 - b; }
+                        else if (blendSrc === 0x0302) { sr = sg = sb = a; }
+                        else if (blendSrc === 0x0303) { sr = sg = sb = 255 - a; }
+                        else if (blendSrc === 0x0306) { sr = dr; sg = dg; sb = db; }
+                        else if (blendSrc === 0x0307) { sr = 255 - dr; sg = 255 - dg; sb = 255 - db; }
+
+                        let dfr = 0, dfg = 0, dfb = 0;
+                        if (blendDst === 1) { dfr = dfg = dfb = 255; }
+                        else if (blendDst === 0x0300) { dfr = r; dfg = g; dfb = b; }
+                        else if (blendDst === 0x0301) { dfr = 255 - r; dfg = 255 - g; dfb = 255 - b; }
+                        else if (blendDst === 0x0302) { dfr = dfg = dfb = a; }
+                        else if (blendDst === 0x0303) { dfr = dfg = dfb = 255 - a; }
+                        else if (blendDst === 0x0306) { dfr = dr; dfg = dg; dfb = db; }
+                        else if (blendDst === 0x0307) { dfr = 255 - dr; dfg = 255 - dg; dfb = 255 - db; }
+
+                        r = Math.min(255, (r * sr + dr * dfr) >> 8);
+                        g = Math.min(255, (g * sg + dg * dfg) >> 8);
+                        b = Math.min(255, (b * sb + db * dfb) >> 8);
                       }
                     }
                     colorBuf32[pIdx] = (255 << 24) | (b << 16) | (g << 8) | r;
@@ -853,10 +930,15 @@
       texParameteri(target, pname, param) {
         const tex = boundTextures[activeTexUnit];
         if (!tex) return;
-        if (pname === 0x2802) tex.wrapS = param; // TEXTURE_WRAP_S
-        else if (pname === 0x2803) tex.wrapT = param; // TEXTURE_WRAP_T
+        if (pname === 0x2802) tex.wrapS = param | 0; // TEXTURE_WRAP_S
+        else if (pname === 0x2803) tex.wrapT = param | 0; // TEXTURE_WRAP_T
       },
-      texParameterf() {},
+      texParameterf(target, pname, param) {
+        const tex = boundTextures[activeTexUnit];
+        if (!tex) return;
+        if (pname === 0x2802) tex.wrapS = param | 0; // TEXTURE_WRAP_S
+        else if (pname === 0x2803) tex.wrapT = param | 0; // TEXTURE_WRAP_T
+      },
       generateMipmap() {},
       compressedTexImage2D() {},
       compressedTexSubImage2D() {},
@@ -1199,6 +1281,16 @@
       if (this.__jkActiveWebGLContext) {
         return this.__jkActiveWebGLContext;
       }
+      if (state.forceSoftwareRenderer) {
+        const softCtx = createSoftwareWebGLContext(this, origGetContext);
+        if (softCtx) {
+          console.info('[OpenJK] Software WebGL1 rasterizer forced via toggle/URL parameter.');
+          this.__jkActiveWebGLContext = softCtx;
+          this.__jkUsingSoftwareWebGL = true;
+          this.__jkForcedSoftwareWebGL = true;
+          return softCtx;
+        }
+      }
       const preferredAttrs = Object.assign({}, attrs || {}, {
         alpha: false,
         depth: true,
@@ -1208,7 +1300,7 @@
       });
       const relaxedAttrs = { preserveDrawingBuffer: true };
       const candidates = [
-        [type, preferredAttrs],
+        ['webgl', preferredAttrs],
         ['webgl', preferredAttrs],
         ['webgl', relaxedAttrs],
         ['webgl', undefined],
@@ -1219,19 +1311,60 @@
       ];
       for (const [candType, candAttrs] of candidates) {
         try {
+          const probeCanvas = document.createElement('canvas');
+          probeCanvas.width = 4;
+          probeCanvas.height = 4;
+          const probeCtx = candAttrs
+            ? origGetContext.call(probeCanvas, candType, candAttrs)
+            : origGetContext.call(probeCanvas, candType);
+          if (!probeCtx || typeof probeCtx.createShader !== 'function') {
+            continue;
+          }
+          const dbgExt = probeCtx.getExtension('WEBGL_debug_renderer_info');
+          const unmaskedRenderer = dbgExt
+            ? String(probeCtx.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) || '')
+            : '';
+          if (/swiftshader/i.test(unmaskedRenderer)) {
+            try {
+              const loseExt = probeCtx.getExtension('WEBGL_lose_context');
+              if (loseExt) loseExt.loseContext();
+            } catch (_) {}
+            break;
+          }
+          const testShader = probeCtx.createShader(probeCtx.VERTEX_SHADER);
+          if (!testShader) continue;
+          probeCtx.shaderSource(testShader, 'void main(){gl_Position=vec4(0.0);}');
+          probeCtx.compileShader(testShader);
+          const compiled = probeCtx.getShaderParameter(testShader, probeCtx.COMPILE_STATUS);
+          probeCtx.deleteShader(testShader);
+          probeCtx.clearColor(0.0, 1.0, 0.0, 1.0);
+          probeCtx.clear(probeCtx.COLOR_BUFFER_BIT);
+          const px = new Uint8Array(4);
+          probeCtx.readPixels(0, 0, 1, 1, probeCtx.RGBA, probeCtx.UNSIGNED_BYTE, px);
+          const probeOk =
+            Boolean(compiled) &&
+            !probeCtx.isContextLost() &&
+            probeCtx.getError() === 0 &&
+            px[1] >= 250;
+          try {
+            const loseExt = probeCtx.getExtension('WEBGL_lose_context');
+            if (loseExt) loseExt.loseContext();
+          } catch (_) {}
+          if (!probeOk) {
+            continue;
+          }
+
           const ctx = candAttrs
             ? origGetContext.call(this, candType, candAttrs)
             : origGetContext.call(this, candType);
-          if (ctx) {
-            if (
-              typeof WebGLRenderingContext !== 'undefined' &&
-              !(ctx instanceof WebGLRenderingContext)
-            ) {
-              try {
-                Object.setPrototypeOf(ctx, WebGLRenderingContext.prototype);
-              } catch (_) {}
-            }
+          if (ctx && !ctx.isContextLost()) {
             this.__jkActiveWebGLContext = ctx;
+            this.__jkUsingSoftwareWebGL = false;
+            requestAnimationFrame(() => {
+              try {
+                resize();
+              } catch (_) {}
+            });
             return ctx;
           }
         } catch (_) {}
@@ -1240,6 +1373,7 @@
       if (softCtx) {
         console.info('[OpenJK] Hardware WebGL unavailable; using Canvas2D Software WebGL1 rasterizer.');
         this.__jkActiveWebGLContext = softCtx;
+        this.__jkUsingSoftwareWebGL = true;
         return softCtx;
       }
     }
@@ -1617,6 +1751,9 @@
       canvasHeight: Number(canvasHeight),
       viewportWidth: Number(viewportWidth),
       viewportHeight: Number(viewportHeight),
+      renderer: canvas && canvas.__jkUsingSoftwareWebGL ? 'software' : 'webgl',
+      usingSoftwareRenderer: Boolean(canvas && canvas.__jkUsingSoftwareWebGL),
+      forceSoftwareRenderer: Boolean(state.forceSoftwareRenderer),
     };
   }
 
@@ -1897,9 +2034,14 @@
       }
     }
 
-    // Scale internal render buffer to match the exact container aspect ratio
-    // while keeping render dimensions >= 640x360 (when container is >= 640x360) and bounded for smooth FPS
-    let scale = Math.min(1.0, Math.max(640 / Math.max(cssW, 1), 360 / Math.max(cssH, 1)));
+    // In hardware/native WebGL mode, render at full 1:1 container resolution.
+    // In CPU Software WebGL fallback mode, use a 960x540 base matching the container aspect ratio.
+    const isHardwareWebGL = Boolean(
+      canvas && canvas.__jkActiveWebGLContext && !canvas.__jkUsingSoftwareWebGL
+    );
+    const scale = isHardwareWebGL
+      ? 1.0
+      : Math.min(1.0, Math.max(960 / Math.max(cssW, 1), 540 / Math.max(cssH, 1)));
     let width = Math.max(64, Math.round(cssW * scale)) & ~1;
     let height = Math.max(64, Math.round(cssH * scale)) & ~1;
     if (cssW >= 640 && width < 640) width = 640;
@@ -1990,6 +2132,39 @@
     return Promise.resolve(cfg);
   }
 
+  function isSoftwareRenderer() {
+    const canvas = document.getElementById('jk-canvas');
+    return Boolean((canvas && canvas.__jkUsingSoftwareWebGL) || state.forceSoftwareRenderer);
+  }
+
+  function setForceSoftwareRenderer(enabled) {
+    const force = Boolean(enabled);
+    const params = new URLSearchParams(window.location.search || '');
+    params.delete('renderer');
+    if (force) {
+      params.set('software', '1');
+    } else {
+      params.delete('software');
+    }
+    if (state.demoName && state.demoName !== '1.51ef9.dm_26') {
+      params.set('demo', state.demoName);
+    }
+    if (state.speed && state.speed !== 1.0) {
+      params.set('speed', String(state.speed));
+    }
+    if (state.muted) {
+      params.set('muted', '1');
+    }
+    const qs = params.toString();
+    const nextUrl = window.location.pathname + (qs ? '?' + qs : '') + (window.location.hash || '');
+    window.location.assign(nextUrl);
+    return force;
+  }
+
+  function toggleSoftwareRenderer() {
+    return setForceSoftwareRenderer(!state.forceSoftwareRenderer);
+  }
+
   const playerAPI = {
     pause,
     resume,
@@ -2018,6 +2193,9 @@
     resize,
     setResolution,
     applyQueryConfig,
+    isSoftwareRenderer,
+    setForceSoftwareRenderer,
+    toggleSoftwareRenderer,
     _onInternalDemoCompleted: handleInternalDemoCompleted,
   };
 
@@ -2040,6 +2218,24 @@
     const sliderVol = document.getElementById('slider-volume');
     if (sliderVol) {
       sliderVol.value = String(state.volume);
+    }
+    const btnRenderer = document.getElementById('btn-renderer');
+    if (btnRenderer) {
+      const canvas = document.getElementById('jk-canvas');
+      const usingSW = Boolean(canvas && canvas.__jkUsingSoftwareWebGL);
+      if (state.forceSoftwareRenderer) {
+        btnRenderer.textContent = 'Renderer: Software (Forced)';
+        btnRenderer.style.borderColor = '#58a6ff';
+        btnRenderer.style.color = '#58a6ff';
+      } else if (usingSW) {
+        btnRenderer.textContent = 'Renderer: Software (Auto)';
+        btnRenderer.style.borderColor = '';
+        btnRenderer.style.color = '';
+      } else {
+        btnRenderer.textContent = 'Renderer: GPU (Force SW)';
+        btnRenderer.style.borderColor = '';
+        btnRenderer.style.color = '';
+      }
     }
   }
 
@@ -2070,18 +2266,31 @@
     }
     const btnLoadDemo = document.getElementById('btn-load-demo');
     const selectDemo = document.getElementById('select-demo');
+    if (selectDemo && state.demoName) {
+      selectDemo.value = state.demoName;
+    }
     if (btnLoadDemo && selectDemo) {
       btnLoadDemo.addEventListener('click', () => {
         loadDemo(selectDemo.value);
       });
     }
+    const btnRenderer = document.getElementById('btn-renderer');
+    if (btnRenderer) {
+      btnRenderer.addEventListener('click', () => {
+        toggleSoftwareRenderer();
+      });
+    }
 
     setInterval(() => {
+      updateUIControls();
       const statusBar = document.getElementById('status-bar');
       if (!statusBar) return;
       const st = getStatus();
       const mb = (st.pk3BytesTransferred / (1024 * 1024)).toFixed(2);
-      statusBar.textContent = `Demo: ${st.demoName} | Time: ${st.serverTime}ms | Frame: ${st.frameCount} | Speed: ${st.speed}x | PK3: ${mb} MB (${st.pk3RangeRequests} reqs)`;
+      const rLabel = st.usingSoftwareRenderer
+        ? (st.forceSoftwareRenderer ? 'SW (Forced)' : 'SW')
+        : 'GPU';
+      statusBar.textContent = `Demo: ${st.demoName} | Time: ${st.serverTime}ms | Frame: ${st.frameCount} | Speed: ${st.speed}x | Renderer: ${rLabel} | PK3: ${mb} MB (${st.pk3RangeRequests} reqs)`;
     }, 250);
   }
 
@@ -2111,14 +2320,16 @@
         '+set', 'r_customwidth', String(initialDims.width || 640),
         '+set', 'r_customheight', String(initialDims.height || 360),
         '+set', 'cg_fovAspectAdjust', '1',
-        '+set', 'r_picmip', '3',
-        '+set', 'r_vertexLight', '1',
-        '+set', 'r_lodbias', '2',
-        '+set', 'r_subdivisions', '20',
-        '+set', 'r_detailtextures', '0',
-        '+set', 'cg_draw2D', '0',
-        '+set', 'cg_shadows', '0',
-        '+set', 'r_dynamiclight', '0',
+        '+set', 'r_ext_multitexture', '0',
+        '+set', 'r_picmip', '0',
+        '+set', 'r_vertexLight', '0',
+        '+set', 'r_lodbias', '0',
+        '+set', 'r_subdivisions', '4',
+        '+set', 'r_detailtextures', '1',
+        '+set', 'r_textureMode', 'GL_LINEAR_MIPMAP_NEAREST',
+        '+set', 'cg_draw2D', '1',
+        '+set', 'cg_shadows', '1',
+        '+set', 'r_dynamiclight', '1',
         '+set', 'r_drawfog', '0',
         '+set', 'r_noportals', '1',
         '+set', 'in_InteractiveMode', '0',
