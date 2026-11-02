@@ -885,7 +885,11 @@ qboolean RE_RegisterImages_LevelLoadEnd(void)
 		image_t *pImage = (*itImage).second;
 
 		// don't un-register system shaders (*fog, *dlight, *white, *default), but DO de-register lightmaps ("*<mapname>/lightmap%d")
+#ifdef __EMSCRIPTEN__
+		if (pImage->imgName[0] == '*' && strchr(pImage->imgName,'/'))
+#else
 		if (pImage->imgName[0] != '*' || strchr(pImage->imgName,'/'))
+#endif
 		{
 			// image used on this level?
 			//

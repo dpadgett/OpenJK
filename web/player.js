@@ -13,6 +13,14 @@
   const MIN_SPEED = 0.05;
   const MAX_SPEED = 20.0;
 
+  const BOOT_START_MS = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const WASM_PK3_CHUNK_SIZE = 256 * 1024;
+  const IDB_NAME = 'openjk-cache-v1';
+  const IDB_VERSION = 1;
+  const LS_MANIFEST_KEY = 'openjk_pk3_manifest_v1';
+  const LS_HOT_CHUNKS_KEY = 'openjk_hot_chunks_v1';
+  const LS_PREFS_KEY = 'openjk_player_prefs_v1';
+
   const state = {
     ready: false,
     interactiveMode: false,
@@ -26,20 +34,89 @@
     demoCompletedCount: 0,
     pk3BytesTransferred: 0,
     pk3RangeRequests: 0,
+    pk3CacheHits: 0,
+    pk3CacheBytes: 0,
     completionListeners: [],
     audioContexts: [],
     masterGains: [],
     engineStarted: false,
+    prewarmed: false,
+    preloadOnly: false,
+    bypassCache: false,
     forceSoftwareRenderer: false,
+    pendingCommands: [],
     loadChain: Promise.resolve(true),
+    metrics: {
+      bootStartMs: BOOT_START_MS,
+      idbHydrateDurationMs: 0,
+      idbHydratedChunks: 0,
+      idbHydratedBytes: 0,
+      runtimeInitMs: 0,
+      prewarmCompleteMs: 0,
+      demoLoadStartMs: 0,
+      firstActiveFrameMs: 0,
+      startupDurationMs: 0,
+      demoLoadDurationMs: 0,
+    },
   };
+
+  function loadSavedPrefs() {
+    try {
+      const raw = localStorage.getItem(LS_PREFS_KEY);
+      if (!raw) return;
+      const prefs = JSON.parse(raw);
+      if (prefs && typeof prefs === 'object') {
+        if (typeof prefs.speed === 'number' && Number.isFinite(prefs.speed)) {
+          state.speed = Math.min(MAX_SPEED, Math.max(MIN_SPEED, prefs.speed));
+        }
+        if (typeof prefs.muted === 'boolean') {
+          state.muted = prefs.muted;
+        }
+        if (typeof prefs.volume === 'number' && Number.isFinite(prefs.volume)) {
+          state.volume = Math.min(1.0, Math.max(0.0, prefs.volume));
+        }
+      }
+    } catch (_) {}
+  }
+
+  function savePlayerPrefs() {
+    try {
+      localStorage.setItem(
+        LS_PREFS_KEY,
+        JSON.stringify({
+          speed: state.speed,
+          muted: state.muted,
+          volume: state.volume,
+        })
+      );
+    } catch (_) {}
+  }
+
+  loadSavedPrefs();
 
   // Parse initial configuration from window.JKDemoConfig or URL query string
   function parseQueryConfig(searchStr) {
     const rawSearch = typeof searchStr === 'string' ? searchStr : (window.location.search || '');
     const params = new URLSearchParams(rawSearch);
     const cfg = window.JKDemoConfig || {};
-    const demo = params.get('demo') || cfg.demo || state.demoName || '1.51ef9.dm_26';
+    const rawDemoParam = params.get('demo');
+    const preloadParam = String(params.get('preload') || '').toLowerCase();
+    const autoPlayParam = String(params.get('autoplay') || '').toLowerCase();
+    const noCacheParam = String(params.get('nocache') || '').toLowerCase();
+    const bypassCache =
+      noCacheParam === '1' || noCacheParam === 'true' || Boolean(cfg.bypassCache);
+    const preloadOnly =
+      preloadParam === '1' ||
+      preloadParam === 'true' ||
+      autoPlayParam === '0' ||
+      autoPlayParam === 'false' ||
+      rawDemoParam === 'none' ||
+      Boolean(cfg.preload) ||
+      cfg.autoPlay === false;
+    const demo =
+      rawDemoParam && rawDemoParam !== 'none'
+        ? rawDemoParam
+        : cfg.demo || state.demoName || '1.51ef9.dm_26';
     let speed = state.speed;
     if (params.has('speed')) {
       const sp = parseFloat(params.get('speed'));
@@ -74,7 +151,7 @@
       const r = cfg.renderer.toLowerCase();
       forceSoftwareRenderer = r === 'software' || r === 'sw' || r === 'cpu';
     }
-    return { demo, speed, muted, volume, forceSoftwareRenderer };
+    return { demo, speed, muted, volume, forceSoftwareRenderer, preloadOnly, bypassCache };
   }
 
   const initialCfg = parseQueryConfig(window.location.search);
@@ -83,6 +160,8 @@
   state.muted = initialCfg.muted;
   state.volume = initialCfg.volume;
   state.forceSoftwareRenderer = Boolean(initialCfg.forceSoftwareRenderer);
+  state.preloadOnly = Boolean(initialCfg.preloadOnly);
+  state.bypassCache = Boolean(initialCfg.bypassCache);
   state.savedVolume = state.volume > 0 ? state.volume : 0.8;
 
   function normalizeDemoFileName(input) {
@@ -1591,6 +1670,256 @@
     return true;
   }
 
+  // =========================================================================
+  // IndexedDB + localStorage + In-Memory Asset & Demo Cache
+  // =========================================================================
+  const pk3ChunkCache = new Map(); // "<pk3Name>:<chunkIdx>" -> Uint8Array
+  const pk3CdCache = new Map(); // "<pk3Name>:<start>-<end>" -> Uint8Array
+  const demoByteCache = new Map(); // "<fileName>" -> Uint8Array
+  const hotChunkSet = new Set(); // "<pk3Name>:<chunkIdx>"
+  let idbInstance = null;
+  let idbOpenPromise = null;
+  let idbWriteQueue = [];
+  let idbFlushTimer = 0;
+  let hotChunksSaveTimer = 0;
+
+  window.__jkPk3ChunkCache = pk3ChunkCache;
+  window.__jkPk3CdCache = pk3CdCache;
+  window.__jkDemoCache = demoByteCache;
+
+  function loadHotChunkList() {
+    try {
+      const raw = localStorage.getItem(LS_HOT_CHUNKS_KEY);
+      if (!raw) return;
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          if (typeof item === 'string' && item.includes(':')) {
+            hotChunkSet.add(item);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  function recordHotChunk(pk3Name, chunkIdx) {
+    const key = pk3Name + ':' + chunkIdx;
+    if (hotChunkSet.has(key)) return;
+    if (hotChunkSet.size >= 512) return;
+    hotChunkSet.add(key);
+    if (!hotChunksSaveTimer) {
+      hotChunksSaveTimer = setTimeout(() => {
+        hotChunksSaveTimer = 0;
+        try {
+          localStorage.setItem(LS_HOT_CHUNKS_KEY, JSON.stringify(Array.from(hotChunkSet)));
+        } catch (_) {}
+      }, 500);
+    }
+  }
+
+  loadHotChunkList();
+
+  function openCacheDB() {
+    if (state.bypassCache || typeof indexedDB === 'undefined') {
+      return Promise.resolve(null);
+    }
+    if (idbInstance) return Promise.resolve(idbInstance);
+    if (idbOpenPromise) return idbOpenPromise;
+
+    idbOpenPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+        req.onupgradeneeded = function (ev) {
+          const db = ev.target.result;
+          if (!db.objectStoreNames.contains('chunks')) {
+            db.createObjectStore('chunks', { keyPath: 'key' });
+          }
+          if (!db.objectStoreNames.contains('demos')) {
+            db.createObjectStore('demos', { keyPath: 'name' });
+          }
+        };
+        req.onsuccess = function (ev) {
+          idbInstance = ev.target.result;
+          resolve(idbInstance);
+        };
+        req.onerror = function () {
+          resolve(null);
+        };
+        req.onblocked = function () {
+          resolve(null);
+        };
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    return idbOpenPromise;
+  }
+
+  function flushIdbWriteQueue() {
+    idbFlushTimer = 0;
+    if (state.bypassCache || idbWriteQueue.length === 0) return;
+    const batch = idbWriteQueue;
+    idbWriteQueue = [];
+    openCacheDB().then((db) => {
+      if (!db) return;
+      try {
+        const tx = db.transaction(['chunks'], 'readwrite');
+        const store = tx.objectStore('chunks');
+        const now = Date.now();
+        for (const item of batch) {
+          store.put({ key: item.key, data: item.data, ts: now });
+        }
+      } catch (_) {}
+    });
+  }
+
+  function queueIdbChunkWrite(key, uint8Data) {
+    if (state.bypassCache) return;
+    idbWriteQueue.push({ key, data: uint8Data });
+    if (!idbFlushTimer) {
+      idbFlushTimer = setTimeout(flushIdbWriteQueue, 120);
+    }
+  }
+
+  async function hydrateCacheFromIndexedDB() {
+    if (state.bypassCache) {
+      try {
+        delete window.__jkPk3Manifest;
+        localStorage.removeItem(LS_MANIFEST_KEY);
+      } catch (_) {}
+      return;
+    }
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // Kick off async manifest refresh in parallel if not already in localStorage
+    const manifestPromise = (async () => {
+      try {
+        const cachedRaw = localStorage.getItem(LS_MANIFEST_KEY);
+        if (cachedRaw) {
+          window.__jkPk3Manifest = JSON.parse(cachedRaw);
+          return;
+        }
+        const resp = await fetch('/base/manifest.json');
+        if (resp.ok) {
+          const data = await resp.json();
+          window.__jkPk3Manifest = data;
+          try {
+            localStorage.setItem(LS_MANIFEST_KEY, JSON.stringify(data));
+          } catch (_) {}
+        }
+      } catch (_) {}
+    })();
+
+    const db = await openCacheDB();
+    if (db) {
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(['chunks', 'demos'], 'readonly');
+          const chunkStore = tx.objectStore('chunks');
+          const demoStore = tx.objectStore('demos');
+          const chunkReq = chunkStore.getAll();
+          const demoReq = demoStore.getAll();
+          let hydratedChunks = 0;
+          let hydratedBytes = 0;
+
+          chunkReq.onsuccess = function () {
+            const rows = chunkReq.result || [];
+            for (const row of rows) {
+              if (!row || !row.key || !row.data) continue;
+              const bytes =
+                row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
+              if (row.key.startsWith('chunk:')) {
+                const subKey = row.key.slice(6);
+                pk3ChunkCache.set(subKey, bytes);
+                hydratedChunks++;
+                hydratedBytes += bytes.byteLength;
+              } else if (row.key.startsWith('cd:')) {
+                const subKey = row.key.slice(3);
+                pk3CdCache.set(subKey, bytes);
+                hydratedBytes += bytes.byteLength;
+              }
+            }
+            state.metrics.idbHydratedChunks = hydratedChunks;
+            state.metrics.idbHydratedBytes = hydratedBytes;
+          };
+          demoReq.onsuccess = function () {
+            const rows = demoReq.result || [];
+            for (const row of rows) {
+              if (!row || !row.name || !row.data) continue;
+              const bytes =
+                row.data instanceof Uint8Array ? row.data : new Uint8Array(row.data);
+              demoByteCache.set(row.name, bytes);
+            }
+          };
+          tx.oncomplete = function () {
+            resolve();
+          };
+          tx.onerror = function () {
+            resolve();
+          };
+        } catch (_) {
+          resolve();
+        }
+      });
+    }
+    await manifestPromise;
+    const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    state.metrics.idbHydrateDurationMs = Math.round((t1 - t0) * 100) / 100;
+  }
+
+  // Hooks called by C++ EM_JS in codemp/qcommon/files.cpp
+  window.__jkPk3GetCachedCD = function (name, start, end, dst) {
+    if (state.bypassCache) return 0;
+    const key = name + ':' + start + '-' + end;
+    const bytes = pk3CdCache.get(key);
+    if (!bytes || !window.Module || !window.Module.HEAPU8) return 0;
+    const expected = end - start + 1;
+    const copyLen = Math.min(bytes.byteLength, expected);
+    window.Module.HEAPU8.set(bytes.subarray(0, copyLen), dst);
+    state.pk3CacheHits++;
+    state.pk3CacheBytes += copyLen;
+    return copyLen;
+  };
+
+  window.__jkPk3HasCachedChunk = function (name, chunkIdx) {
+    if (state.bypassCache) return false;
+    return pk3ChunkCache.has(name + ':' + chunkIdx);
+  };
+
+  window.__jkPk3GetCachedChunk = function (name, chunkIdx, dst, maxLen) {
+    if (state.bypassCache) return 0;
+    const key = name + ':' + chunkIdx;
+    const bytes = pk3ChunkCache.get(key);
+    if (!bytes || !window.Module || !window.Module.HEAPU8) return 0;
+    const copyLen = Math.min(bytes.byteLength, maxLen);
+    window.Module.HEAPU8.set(bytes.subarray(0, copyLen), dst);
+    state.pk3CacheHits++;
+    state.pk3CacheBytes += copyLen;
+    recordHotChunk(name, chunkIdx);
+    return copyLen;
+  };
+
+  window.__jkPk3OnRangeFetched = function (name, start, end, subarray) {
+    if (!subarray || subarray.byteLength === 0) return;
+    if (start % WASM_PK3_CHUNK_SIZE === 0) {
+      let c = (start / WASM_PK3_CHUNK_SIZE) | 0;
+      for (let off = 0; off < subarray.byteLength; off += WASM_PK3_CHUNK_SIZE, c++) {
+        const len = Math.min(WASM_PK3_CHUNK_SIZE, subarray.byteLength - off);
+        const copy = new Uint8Array(len);
+        copy.set(subarray.subarray(off, off + len));
+        const mapKey = name + ':' + c;
+        pk3ChunkCache.set(mapKey, copy);
+        queueIdbChunkWrite('chunk:' + mapKey, copy);
+        recordHotChunk(name, c);
+      }
+    } else {
+      const copy = new Uint8Array(subarray.byteLength);
+      copy.set(subarray);
+      const cdKey = name + ':' + start + '-' + end;
+      pk3CdCache.set(cdKey, copy);
+      queueIdbChunkWrite('cd:' + cdKey, copy);
+    }
+  };
+
   async function fetchAndValidateDemoBytes(nameOrUrl) {
     if (typeof nameOrUrl !== 'string') return null;
     const raw = nameOrUrl.trim();
@@ -1598,6 +1927,17 @@
 
     const fileName = normalizeDemoFileName(raw);
     if (!fileName) return null;
+
+    if (!state.bypassCache && demoByteCache.has(fileName)) {
+      const cachedBytes = demoByteCache.get(fileName);
+      if (cachedBytes && cachedBytes.byteLength >= 16) {
+        return {
+          fileName,
+          shortName: stripDemoExt(fileName),
+          bytes: cachedBytes,
+        };
+      }
+    }
 
     let url = '/demos/' + encodeURIComponent(fileName);
     if (
@@ -1619,10 +1959,21 @@
       if (firstMsgLen < -1 || firstMsgLen > 131072) {
         return null;
       }
+      const bytes = new Uint8Array(ab);
+      demoByteCache.set(fileName, bytes);
+      if (!state.bypassCache) {
+        openCacheDB().then((db) => {
+          if (!db) return;
+          try {
+            const tx = db.transaction(['demos'], 'readwrite');
+            tx.objectStore('demos').put({ name: fileName, data: bytes, ts: Date.now() });
+          } catch (_) {}
+        });
+      }
       return {
         fileName,
         shortName: stripDemoExt(fileName),
-        bytes: new Uint8Array(ab),
+        bytes,
       };
     } catch (e) {
       return null;
@@ -1711,6 +2062,19 @@
     );
     const serverTime = typeof cServerTime === 'number' ? cServerTime : 0;
     const frameCount = typeof cFrameCount === 'number' ? cFrameCount : 0;
+    if (state.engineStarted && ((cPlaying === 1 && frameCount >= 1) || demoEnded)) {
+      if (!state.metrics.firstActiveFrameMs && cPlaying === 1) {
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        state.metrics.firstActiveFrameMs = Math.round(nowMs * 100) / 100;
+        state.metrics.startupDurationMs =
+          Math.round((nowMs - state.metrics.bootStartMs) * 100) / 100;
+        if (state.metrics.demoLoadStartMs > 0) {
+          state.metrics.demoLoadDurationMs =
+            Math.round((nowMs - state.metrics.demoLoadStartMs) * 100) / 100;
+        }
+        flushIdbWriteQueue();
+      }
+    }
     if (state.engineStarted && ((cPlaying === 1 && frameCount >= 10) || demoEnded)) {
       state.ready = true;
     }
@@ -1753,6 +2117,8 @@
 
     return {
       ready: Boolean(state.ready),
+      engineStarted: Boolean(state.engineStarted),
+      prewarmed: Boolean(state.prewarmed),
       isPlaying: Boolean(isPlaying),
       isPaused: Boolean(isPaused),
       demoEnded: Boolean(demoEnded),
@@ -1769,6 +2135,8 @@
       audioSamplesMixed: Number(typeof cAudioSamples === 'number' ? cAudioSamples : 0),
       pk3BytesTransferred: Number(pk3BytesTransferred),
       pk3RangeRequests: Number(pk3RangeRequests),
+      pk3CacheHits: Number(state.pk3CacheHits),
+      pk3CacheBytes: Number(state.pk3CacheBytes),
       canvasWidth: Number(canvasWidth),
       canvasHeight: Number(canvasHeight),
       viewportWidth: Number(viewportWidth),
@@ -1776,6 +2144,7 @@
       renderer: canvas && canvas.__jkUsingSoftwareWebGL ? 'software' : 'webgl',
       usingSoftwareRenderer: Boolean(canvas && canvas.__jkUsingSoftwareWebGL),
       forceSoftwareRenderer: Boolean(state.forceSoftwareRenderer),
+      metrics: Object.assign({}, state.metrics),
     };
   }
 
@@ -1835,6 +2204,7 @@
     const clamped = Math.round(Math.min(MAX_SPEED, Math.max(MIN_SPEED, num)) * 1000) / 1000;
     state.speed = clamped;
     callWasm('JK_DemoSetSpeed', 'number', ['number'], [clamped]);
+    savePlayerPrefs();
     updateUIControls();
     return clamped;
   }
@@ -1876,6 +2246,7 @@
     state.muted = true;
     callWasm('JK_DemoMute', 'number', [], []);
     syncAudioContextGain();
+    savePlayerPrefs();
     updateUIControls();
     return true;
   }
@@ -1887,6 +2258,7 @@
       callWasm('JK_DemoSetVolume', 'number', ['number'], [state.volume]);
     }
     syncAudioContextGain();
+    savePlayerPrefs();
     updateUIControls();
     return false;
   }
@@ -1927,6 +2299,7 @@
     }
     callWasm('JK_DemoSetVolume', 'number', ['number'], [clamped]);
     syncAudioContextGain();
+    savePlayerPrefs();
     updateUIControls();
     return clamped;
   }
@@ -1939,8 +2312,230 @@
     return state.volume;
   }
 
+  // Inject console command(s) into the OpenJK command buffer
+  function execCommand(command) {
+    if (Array.isArray(command)) {
+      let ok = true;
+      for (const item of command) {
+        if (!execCommand(item)) ok = false;
+      }
+      return ok;
+    }
+    if (typeof command !== 'string') return false;
+    const trimmed = command.trim();
+    if (!trimmed) return false;
+
+    if (!state.engineStarted) {
+      state.pendingCommands.push(trimmed);
+      return true;
+    }
+    const res = callWasm('JK_DemoExecCommand', 'number', ['string'], [trimmed]);
+    return res === 1;
+  }
+
+  function flushPendingCommands() {
+    if (!state.engineStarted || state.pendingCommands.length === 0) return;
+    const queued = state.pendingCommands.splice(0, state.pendingCommands.length);
+    for (const cmd of queued) {
+      callWasm('JK_DemoExecCommand', 'number', ['string'], [cmd]);
+    }
+  }
+
+  // Async parallel range prefetching for common PK3 chunks (_humanoid.gla + hot chunks)
+  async function fetchPk3SpanIntoCache(pk3Name, cStart, cEnd, archSize) {
+    const byteStart = cStart * WASM_PK3_CHUNK_SIZE;
+    let byteEnd = (cEnd + 1) * WASM_PK3_CHUNK_SIZE;
+    if (archSize && byteEnd > archSize) byteEnd = archSize;
+    if (byteEnd <= byteStart) return 0;
+    try {
+      const resp = await fetch('/base/' + pk3Name, {
+        headers: { Range: 'bytes=' + byteStart + '-' + (byteEnd - 1) },
+      });
+      if (resp.status !== 200 && resp.status !== 206) return 0;
+      const ab = await resp.arrayBuffer();
+      const bytes = new Uint8Array(ab);
+      if (bytes.byteLength > 0) {
+        window.__jkPk3OnRangeFetched(pk3Name, byteStart, byteEnd - 1, bytes);
+      }
+      return bytes.byteLength;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  async function prefetchCommonChunksAsync() {
+    if (state.bypassCache) return;
+    const manifest = window.__jkPk3Manifest;
+    const sizeMap = new Map();
+    if (manifest && Array.isArray(manifest.pk3s)) {
+      for (const p of manifest.pk3s) {
+        if (p && p.name && p.size) sizeMap.set(p.name, p.size);
+      }
+    }
+
+    // Always ensure _humanoid.gla (assets1.pk3 chunks 195..225) is in the prefetch target set
+    const byArchive = new Map();
+    const addTarget = (pk3Name, cIdx) => {
+      if (pk3ChunkCache.has(pk3Name + ':' + cIdx)) return;
+      if (!byArchive.has(pk3Name)) byArchive.set(pk3Name, new Set());
+      byArchive.get(pk3Name).add(cIdx);
+    };
+
+    for (let c = 195; c <= 225; c++) {
+      addTarget('assets1.pk3', c);
+    }
+    for (const key of hotChunkSet) {
+      const sep = key.lastIndexOf(':');
+      if (sep <= 0) continue;
+      const pk3Name = key.slice(0, sep);
+      const cIdx = parseInt(key.slice(sep + 1), 10);
+      if (Number.isFinite(cIdx) && cIdx >= 0) {
+        addTarget(pk3Name, cIdx);
+      }
+    }
+
+    const spans = [];
+    for (const [pk3Name, idxSet] of byArchive.entries()) {
+      const sorted = Array.from(idxSet).sort((a, b) => a - b);
+      let i = 0;
+      while (i < sorted.length) {
+        const cStart = sorted[i];
+        let cEnd = cStart;
+        while (
+          i + 1 < sorted.length &&
+          sorted[i + 1] === cEnd + 1 &&
+          cEnd - cStart < 31
+        ) {
+          i++;
+          cEnd = sorted[i];
+        }
+        spans.push({ pk3Name, cStart, cEnd, archSize: sizeMap.get(pk3Name) || 0 });
+        i++;
+      }
+    }
+
+    // Run with bounded concurrency (6 parallel range fetches)
+    const CONCURRENCY = 6;
+    let cursor = 0;
+    const workers = [];
+    for (let w = 0; w < Math.min(CONCURRENCY, spans.length); w++) {
+      workers.push(
+        (async () => {
+          while (cursor < spans.length) {
+            const item = spans[cursor++];
+            await fetchPk3SpanIntoCache(item.pk3Name, item.cStart, item.cEnd, item.archSize);
+          }
+        })()
+      );
+    }
+    await Promise.all(workers);
+  }
+
+  let prewarmPromise = null;
+  function prewarmEngineInBackground() {
+    if (state.prewarmed) return Promise.resolve(true);
+    if (prewarmPromise) return prewarmPromise;
+
+    prewarmPromise = (async () => {
+      const waitStart = Date.now();
+      while (!state.engineStarted && Date.now() - waitStart < 30000) {
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (!state.engineStarted) return false;
+
+      await prefetchCommonChunksAsync();
+      const res = callWasm('JK_DemoPrewarmAssets', 'number', [], []);
+      if (res === 1) {
+        state.prewarmed = true;
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        state.metrics.prewarmCompleteMs = Math.round(nowMs * 100) / 100;
+        flushIdbWriteQueue();
+        try {
+          window.dispatchEvent(
+            new CustomEvent('jkdemo:prewarmed', { detail: getStartupMetrics() })
+          );
+        } catch (_) {}
+      }
+      return state.prewarmed;
+    })();
+    return prewarmPromise;
+  }
+
+  function getCacheStats() {
+    let chunkBytes = 0;
+    for (const b of pk3ChunkCache.values()) {
+      chunkBytes += b.byteLength;
+    }
+    let cdBytes = 0;
+    for (const b of pk3CdCache.values()) {
+      cdBytes += b.byteLength;
+    }
+    let demoBytes = 0;
+    for (const b of demoByteCache.values()) {
+      demoBytes += b.byteLength;
+    }
+    return {
+      cachedChunks: pk3ChunkCache.size,
+      cachedChunkBytes: chunkBytes,
+      cachedCentralDirs: pk3CdCache.size,
+      cachedCentralDirBytes: cdBytes,
+      cachedDemos: demoByteCache.size,
+      cachedDemoBytes: demoBytes,
+      hotChunksRecorded: hotChunkSet.size,
+      pk3CacheHits: state.pk3CacheHits,
+      pk3CacheBytes: state.pk3CacheBytes,
+      pk3NetworkRequests: getStatus().pk3RangeRequests,
+      pk3NetworkBytes: getStatus().pk3BytesTransferred,
+    };
+  }
+
+  async function clearCache() {
+    pk3ChunkCache.clear();
+    pk3CdCache.clear();
+    demoByteCache.clear();
+    hotChunkSet.clear();
+    try {
+      localStorage.removeItem(LS_MANIFEST_KEY);
+      localStorage.removeItem(LS_HOT_CHUNKS_KEY);
+      delete window.__jkPk3Manifest;
+    } catch (_) {}
+    const db = await openCacheDB();
+    if (db) {
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(['chunks', 'demos'], 'readwrite');
+          tx.objectStore('chunks').clear();
+          tx.objectStore('demos').clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+    }
+    return true;
+  }
+
+  function getStartupMetrics() {
+    const st = getStatus();
+    return Object.assign({}, state.metrics, {
+      engineStarted: state.engineStarted,
+      prewarmed: state.prewarmed,
+      preloadOnly: state.preloadOnly,
+      pk3NetworkRequests: st.pk3RangeRequests,
+      pk3NetworkBytes: st.pk3BytesTransferred,
+      pk3CacheHits: state.pk3CacheHits,
+      pk3CacheBytes: state.pk3CacheBytes,
+    });
+  }
+
   function loadDemo(nameOrUrl) {
     const runLoad = async () => {
+      const loadStartNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      state.metrics.demoLoadStartMs = Math.round(loadStartNow * 100) / 100;
+      state.metrics.firstActiveFrameMs = 0;
+      state.metrics.demoLoadDurationMs = 0;
+
       const demoData = await fetchAndValidateDemoBytes(nameOrUrl);
       if (!demoData) {
         return false;
@@ -1952,6 +2547,13 @@
         await new Promise((r) => setTimeout(r, 50));
       }
       if (!state.engineStarted) return false;
+
+      // If prewarming is currently in flight, wait for it so assets are ready
+      if (prewarmPromise && !state.prewarmed) {
+        try {
+          await prewarmPromise;
+        } catch (_) {}
+      }
 
       writeDemoToFS(demoData.fileName, demoData.bytes);
       const prevStatus = getStatus();
@@ -2205,9 +2807,17 @@
     isMuted,
     setVolume,
     getVolume,
+    execCommand,
+    sendCommand: execCommand,
+    exec: execCommand,
     loadDemo,
     playDemo,
     restartDemo,
+    preload: prewarmEngineInBackground,
+    prewarm: prewarmEngineInBackground,
+    getCacheStats,
+    clearCache,
+    getStartupMetrics,
     onDemoComplete,
     onDemoEnded,
     getStatus,
@@ -2309,10 +2919,13 @@
       if (!statusBar) return;
       const st = getStatus();
       const mb = (st.pk3BytesTransferred / (1024 * 1024)).toFixed(2);
+      const cacheMb = (st.pk3CacheBytes / (1024 * 1024)).toFixed(2);
       const rLabel = st.usingSoftwareRenderer
         ? (st.forceSoftwareRenderer ? 'SW (Forced)' : 'SW')
         : 'GPU';
-      statusBar.textContent = `Demo: ${st.demoName} | Time: ${st.serverTime}ms | Frame: ${st.frameCount} | Speed: ${st.speed}x | Renderer: ${rLabel} | PK3: ${mb} MB (${st.pk3RangeRequests} reqs)`;
+      const cacheLabel =
+        st.pk3CacheHits > 0 ? ` | Cache: ${cacheMb} MB (${st.pk3CacheHits} hits)` : '';
+      statusBar.textContent = `Demo: ${st.demoName} | Time: ${st.serverTime}ms | Frame: ${st.frameCount} | Speed: ${st.speed}x | Renderer: ${rLabel} | Net: ${mb} MB (${st.pk3RangeRequests} reqs)${cacheLabel}`;
     }, 250);
   }
 
@@ -2323,44 +2936,54 @@
 
     const canvas = document.getElementById('jk-canvas');
     const initialDims = resize();
-    const bootDemoData = await fetchAndValidateDemoBytes(state.demoName);
+    const [bootDemoData] = await Promise.all([
+      state.preloadOnly ? Promise.resolve(null) : fetchAndValidateDemoBytes(state.demoName),
+      hydrateCacheFromIndexedDB(),
+    ]);
     const bootShortName = bootDemoData ? bootDemoData.shortName : stripDemoExt(state.demoName);
+
+    const engineArgs = [
+      '+set', 'fs_basepath', '.',
+      '+set', 'fs_homepath', '.',
+      '+set', 'sv_pure', '0',
+      '+set', 'com_bootlogo', '0',
+      '+set', 'ui_bypassMainMenuLoad', '1',
+      '+set', 'cl_skipMenu', '1',
+      '+set', 'r_primitives', '2',
+      '+set', 'r_fullscreen', '0',
+      '+set', 'r_mode', '-1',
+      '+set', 'r_customwidth', String(initialDims.width || 640),
+      '+set', 'r_customheight', String(initialDims.height || 360),
+      '+set', 'cg_fovAspectAdjust', '1',
+      '+set', 'r_ext_multitexture', state.forceSoftwareRenderer ? '0' : '1',
+      '+set', 'r_picmip', '0',
+      '+set', 'r_vertexLight', '0',
+      '+set', 'r_lodbias', '0',
+      '+set', 'r_subdivisions', '4',
+      '+set', 'r_detailtextures', '1',
+      '+set', 'r_textureMode', 'GL_LINEAR_MIPMAP_NEAREST',
+      '+set', 'cg_draw2D', '1',
+      '+set', 'cg_shadows', '1',
+      '+set', 'r_dynamiclight', '1',
+      '+set', 'r_drawfog', '0',
+      '+set', 'r_noportals', '1',
+      '+set', 'in_InteractiveMode', '0',
+      '+set', 'in_nograb', '1',
+      '+set', 'timescale', String(state.speed),
+      '+set', 's_khz', '22',
+      '+set', 's_volume', String(state.muted ? 0.0 : state.volume),
+    ];
+
+    if (!state.preloadOnly) {
+      const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      state.metrics.demoLoadStartMs = Math.round(nowMs * 100) / 100;
+      engineArgs.push('+demo', bootShortName);
+    }
 
     window.Module = {
       canvas: canvas,
       noInitialRun: false,
-      arguments: [
-        '+set', 'fs_basepath', '.',
-        '+set', 'fs_homepath', '.',
-        '+set', 'sv_pure', '0',
-        '+set', 'com_bootlogo', '0',
-        '+set', 'ui_bypassMainMenuLoad', '1',
-        '+set', 'cl_skipMenu', '1',
-        '+set', 'r_primitives', '2',
-        '+set', 'r_fullscreen', '0',
-        '+set', 'r_mode', '-1',
-        '+set', 'r_customwidth', String(initialDims.width || 640),
-        '+set', 'r_customheight', String(initialDims.height || 360),
-        '+set', 'cg_fovAspectAdjust', '1',
-        '+set', 'r_ext_multitexture', state.forceSoftwareRenderer ? '0' : '1',
-        '+set', 'r_picmip', '0',
-        '+set', 'r_vertexLight', '0',
-        '+set', 'r_lodbias', '0',
-        '+set', 'r_subdivisions', '4',
-        '+set', 'r_detailtextures', '1',
-        '+set', 'r_textureMode', 'GL_LINEAR_MIPMAP_NEAREST',
-        '+set', 'cg_draw2D', '1',
-        '+set', 'cg_shadows', '1',
-        '+set', 'r_dynamiclight', '1',
-        '+set', 'r_drawfog', '0',
-        '+set', 'r_noportals', '1',
-        '+set', 'in_InteractiveMode', '0',
-        '+set', 'in_nograb', '1',
-        '+set', 'timescale', String(state.speed),
-        '+set', 's_khz', '22',
-        '+set', 's_volume', String(state.muted ? 0.0 : state.volume),
-        '+demo', bootShortName,
-      ],
+      arguments: engineArgs,
       preRun: [
         function () {
           if (bootDemoData) {
@@ -2370,7 +2993,14 @@
       ],
       onRuntimeInitialized: function () {
         state.engineStarted = true;
+        const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        state.metrics.runtimeInitMs =
+          Math.round((nowMs - state.metrics.bootStartMs) * 100) / 100;
+        flushPendingCommands();
         resize();
+        if (state.preloadOnly) {
+          prewarmEngineInBackground();
+        }
         setTimeout(() => {
           resize();
           if (state.speed !== 1.0) setSpeed(state.speed);

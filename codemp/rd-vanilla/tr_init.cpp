@@ -1768,7 +1768,11 @@ Ghoul2 Insert Start
 /*
 Ghoul2 Insert End
 */
+#ifdef __EMSCRIPTEN__
+	r_modelpoolmegs = ri.Cvar_Get("r_modelpoolmegs", "64", CVAR_ARCHIVE, "" );
+#else
 	r_modelpoolmegs = ri.Cvar_Get("r_modelpoolmegs", "20", CVAR_ARCHIVE, "" );
+#endif
 	if (ri.Sys_LowPhysicalMemory() )
 		ri.Cvar_Set("r_modelpoolmegs", "0");
 

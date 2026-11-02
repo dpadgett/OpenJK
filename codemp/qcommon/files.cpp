@@ -361,11 +361,24 @@ static unsigned long g_wasmPk3ReadHint = 0;
 
 EM_JS(int, wasm_js_fetch_manifest, (char *buf, int maxLen), {
 	try {
-		var xhr = new XMLHttpRequest();
-		xhr.open('GET', '/base/manifest.json', false);
-		xhr.send(null);
-		if (xhr.status < 200 || xhr.status >= 300) return 0;
-		var data = JSON.parse(xhr.responseText);
+		var data = (typeof window !== 'undefined' && window.__jkPk3Manifest) ? window.__jkPk3Manifest : null;
+		if (!data && typeof localStorage !== 'undefined') {
+			try {
+				var raw = localStorage.getItem('openjk_pk3_manifest_v1');
+				if (raw) data = JSON.parse(raw);
+			} catch (e0) {}
+		}
+		if (!data) {
+			var xhr = new XMLHttpRequest();
+			xhr.open('GET', '/base/manifest.json', false);
+			xhr.send(null);
+			if (xhr.status < 200 || xhr.status >= 300) return 0;
+			data = JSON.parse(xhr.responseText);
+			if (typeof window !== 'undefined') window.__jkPk3Manifest = data;
+			if (typeof localStorage !== 'undefined') {
+				try { localStorage.setItem('openjk_pk3_manifest_v1', JSON.stringify(data)); } catch (e1) {}
+			}
+		}
 		var list = (data && data.pk3s) ? data.pk3s : [];
 		var lines = list.map(function(p) {
 			return p.name + '|' + p.size + '|' + p.cd_offset + '|' + p.cd_size;
@@ -379,6 +392,33 @@ EM_JS(int, wasm_js_fetch_manifest, (char *buf, int maxLen), {
 		console.error('wasm_js_fetch_manifest failed:', e);
 		return 0;
 	}
+});
+
+EM_JS(int, wasm_js_get_cached_cd, (const char *namePtr, int start, int end, unsigned char *dst), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkPk3GetCachedCD === 'function') {
+			return window.__jkPk3GetCachedCD(UTF8ToString(namePtr), start, end, dst) | 0;
+		}
+	} catch (e) {}
+	return 0;
+});
+
+EM_JS(int, wasm_js_has_cached_chunk, (const char *namePtr, int chunkIdx), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkPk3HasCachedChunk === 'function') {
+			return window.__jkPk3HasCachedChunk(UTF8ToString(namePtr), chunkIdx) ? 1 : 0;
+		}
+	} catch (e) {}
+	return 0;
+});
+
+EM_JS(int, wasm_js_get_cached_chunk, (const char *namePtr, int chunkIdx, unsigned char *dst, int maxLen), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkPk3GetCachedChunk === 'function') {
+			return window.__jkPk3GetCachedChunk(UTF8ToString(namePtr), chunkIdx, dst, maxLen) | 0;
+		}
+	} catch (e) {}
+	return 0;
 });
 
 EM_JS(int, wasm_js_fetch_range, (const char *namePtr, int start, int end, unsigned char *dst), {
@@ -398,6 +438,11 @@ EM_JS(int, wasm_js_fetch_range, (const char *namePtr, int start, int end, unsign
 		var copyLen = Math.min(text.length, expected);
 		for (var i = 0; i < copyLen; i++) {
 			HEAPU8[dst + i] = text.charCodeAt(i) & 0xff;
+		}
+		if (typeof window !== 'undefined' && typeof window.__jkPk3OnRangeFetched === 'function' && copyLen > 0) {
+			try {
+				window.__jkPk3OnRangeFetched(name, start, end, HEAPU8.subarray(dst, dst + copyLen));
+			} catch (e2) {}
 		}
 		if (typeof Module !== 'undefined') {
 			Module._pk3BytesTransferred = (Module._pk3BytesTransferred || 0) + copyLen;
@@ -470,6 +515,22 @@ static uLong ZCALLBACK wasm_pk3_read(voidpf opaque, voidpf stream, void *buf, uL
 
 	unsigned long c_start = st->pos / WASM_PK3_CHUNK_SIZE;
 	unsigned long c_end = (target_end - 1) / WASM_PK3_CHUNK_SIZE;
+
+	for (unsigned long c = c_start; c <= c_end; c++) {
+		if (!arch->chunks[c] && wasm_js_has_cached_chunk(arch->name, (int)c)) {
+			unsigned long c_byte_start = c * WASM_PK3_CHUNK_SIZE;
+			unsigned long c_byte_end = c_byte_start + WASM_PK3_CHUNK_SIZE;
+			if (c_byte_end > arch->size) c_byte_end = arch->size;
+			unsigned long c_len = c_byte_end - c_byte_start;
+			arch->chunks[c] = (unsigned char *)malloc(c_len);
+			if (arch->chunks[c]) {
+				if (wasm_js_get_cached_chunk(arch->name, (int)c, arch->chunks[c], (int)c_len) <= 0) {
+					free(arch->chunks[c]);
+					arch->chunks[c] = NULL;
+				}
+			}
+		}
+	}
 
 	for (unsigned long c = c_start; c <= c_end; c++) {
 		if (!arch->chunks[c]) {
@@ -3871,10 +3932,13 @@ static void WasmPK3_InitManifest(const char *gameName) {
 					arch->cd_size = size - tail_offset;
 					arch->cd_data = (unsigned char *)malloc(arch->cd_size);
 					if (arch->cd_data) {
-						int fetched = wasm_js_fetch_range(arch->name, (int)arch->cd_offset, (int)(arch->size - 1), arch->cd_data);
-						if (fetched > 0) {
-							g_jkPk3BytesTransferred += fetched;
-							g_jkPk3RangeRequests += 1;
+						int cached = wasm_js_get_cached_cd(arch->name, (int)arch->cd_offset, (int)(arch->size - 1), arch->cd_data);
+						if (cached <= 0) {
+							int fetched = wasm_js_fetch_range(arch->name, (int)arch->cd_offset, (int)(arch->size - 1), arch->cd_data);
+							if (fetched > 0) {
+								g_jkPk3BytesTransferred += fetched;
+								g_jkPk3RangeRequests += 1;
+							}
 						}
 					}
 					arch->num_chunks = (arch->size + WASM_PK3_CHUNK_SIZE - 1) / WASM_PK3_CHUNK_SIZE;

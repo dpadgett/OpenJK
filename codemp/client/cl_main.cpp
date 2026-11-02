@@ -4484,4 +4484,65 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoGetViewportHeight( void ) {
 	return cls.glconfig.vidHeight;
 }
 
+EMSCRIPTEN_KEEPALIVE int JK_DemoExecCommand( const char *cmd ) {
+	if ( !cmd || !cmd[0] ) {
+		return 0;
+	}
+	Cbuf_AddText( cmd );
+	Cbuf_AddText( "\n" );
+	return 1;
+}
+
+static qboolean g_jkAssetsPrewarmed = qfalse;
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoPrewarmAssets( void ) {
+	if ( g_jkAssetsPrewarmed ) {
+		return 1;
+	}
+	if ( !cls.rendererStarted || !re || !re->RegisterModel || !re->RegisterShaderNoMip ) {
+		return 0;
+	}
+	g_jkAssetsPrewarmed = qtrue;
+
+	// Pre-register the 21.8MB shared humanoid animation skeleton (.gla) and common MP models/HUD shaders
+	// so they stay resident in CachedModels and AllocatedImages before a demo is clicked.
+	re->RegisterModel( "models/players/_humanoid/_humanoid.gla" );
+	if ( re->RegisterFont ) {
+		re->RegisterFont( "ocr_a" );
+		re->RegisterFont( "ergoec" );
+	}
+	static const char * const prewarmShaders[] = {
+		"gfx/2d/charsgrid_med",
+		"gfx/2d/crosshaira",
+		"gfx/2d/crosshairb",
+		"gfx/hud/background",
+		"gfx/hud/background_f",
+		"gfx/hud/load_tick",
+		"gfx/hud/load_tick_cap",
+		"gfx/hud/saber_stylesFast",
+		"gfx/hud/saber_stylesMed",
+		"gfx/hud/saber_stylesStrong",
+		"gfx/hud/mpi_rflag",
+		"gfx/hud/mpi_bflag",
+		"gfx/hud/mpi_rflag_x",
+		"gfx/hud/mpi_bflag_x",
+		"gfx/hud/mpi_rflag_ys",
+		"gfx/hud/mpi_bflag_ys",
+		"gfx/mp/chat_icon"
+	};
+	for ( size_t i = 0; i < sizeof( prewarmShaders ) / sizeof( prewarmShaders[0] ); i++ ) {
+		re->RegisterShaderNoMip( prewarmShaders[i] );
+	}
+	static const char * const prewarmModels[] = {
+		"models/players/kyle/model.glm",
+		"models/weapons2/saber/saber_w.glm",
+		"models/flags/r_flag.md3",
+		"models/flags/b_flag.md3"
+	};
+	for ( size_t i = 0; i < sizeof( prewarmModels ) / sizeof( prewarmModels[0] ); i++ ) {
+		re->RegisterModel( prewarmModels[i] );
+	}
+	return 1;
+}
+
 } // extern "C"

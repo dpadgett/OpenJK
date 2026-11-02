@@ -1034,6 +1034,16 @@ sfxHandle_t	S_RegisterSound( const char *name)
 		}
 	}
 
+#ifdef __EMSCRIPTEN__
+	if ( !S_SoundFileExists( sfx ) ) {
+		sfx->bDefaultSound = qtrue;
+		sfx->bInMemory = qtrue;
+		return 0;
+	}
+	sfx->bDefaultSound = qfalse;
+	sfx->bInMemory = qfalse;
+	return sfx - s_knownSfx;
+#else
 	sfx->bInMemory = qfalse;
 
 	S_memoryLoad(sfx);
@@ -1049,6 +1059,7 @@ sfxHandle_t	S_RegisterSound( const char *name)
 	}
 
 	return sfx - s_knownSfx;
+#endif
 }
 
 void S_memoryLoad(sfx_t	*sfx)
@@ -1456,6 +1467,9 @@ void S_StartAmbientSound( const vec3_t origin, int entityNum, unsigned char volu
 	if (sfx->bInMemory == qfalse){
 		S_memoryLoad(sfx);
 	}
+	if (sfx->bDefaultSound) {
+		return;
+	}
 	SND_TouchSFX(sfx);
 
 #ifdef USE_OPENAL
@@ -1563,6 +1577,9 @@ void S_StartSound(const vec3_t origin, int entityNum, int entchannel, sfxHandle_
 	sfx = &s_knownSfx[ sfxHandle ];
 	if (sfx->bInMemory == qfalse){
 		S_memoryLoad(sfx);
+	}
+	if (sfx->bDefaultSound) {
+		return;
 	}
 	SND_TouchSFX(sfx);
 
@@ -2012,6 +2029,9 @@ void S_AddAmbientLoopingSound( const vec3_t origin, unsigned char volume, sfxHan
 	sfx = &s_knownSfx[ sfxHandle ];
 	if (sfx->bInMemory == qfalse){
 		S_memoryLoad(sfx);
+	}
+	if (sfx->bDefaultSound || !sfx->iSoundLengthInSamples) {
+		return;
 	}
 	SND_TouchSFX(sfx);
 
@@ -4546,6 +4566,14 @@ void S_StartBackgroundTrack( const char *intro, const char *loop, qboolean bCall
 	{	//we have no sound, so don't even bother trying
 		return;
 	}
+
+#ifdef __EMSCRIPTEN__
+	if (bCalledByCGameStart)
+	{
+		S_StopBackgroundTrack();
+		return;
+	}
+#endif
 
 	if ( !intro ) {
 		intro = "";
