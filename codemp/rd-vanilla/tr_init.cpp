@@ -2022,6 +2022,15 @@ static void GetRealRes( int *w, int *h ) {
 	*h = glConfig.vidHeight;
 }
 
+extern "C" void R_UpdateVideoSize( int width, int height ) {
+	if ( width < 64 ) width = 64;
+	if ( height < 64 ) height = 64;
+	if ( glConfig.vidWidth > 0 ) {
+		glConfig.vidWidth = width;
+		glConfig.vidHeight = height;
+	}
+}
+
 extern void R_SVModelInit( void ); //tr_model.cpp
 extern void R_AutomapElevationAdjustment( float newHeight ); //tr_world.cpp
 extern qboolean R_InitializeWireframeAutomap( void ); //tr_world.cpp

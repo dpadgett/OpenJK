@@ -208,6 +208,11 @@ static void CG_CalcVrect (void) {
 		}
 
 	}
+#ifdef __EMSCRIPTEN__
+	trap->GetGlconfig( &cgs.glconfig );
+	cgs.screenXScale = cgs.glconfig.vidWidth / 640.0f;
+	cgs.screenYScale = cgs.glconfig.vidHeight / 480.0f;
+#endif
 	cg.refdef.width = cgs.glconfig.vidWidth*size/100;
 	cg.refdef.width &= ~1;
 

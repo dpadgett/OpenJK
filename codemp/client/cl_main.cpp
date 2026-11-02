@@ -4450,4 +4450,38 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoGetPk3RangeRequests( void ) {
 	return g_jkPk3RangeRequests;
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void R_UpdateVideoSize( int width, int height );
+#endif
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoResizeViewport( int width, int height ) {
+	if ( width < 64 || height < 64 ) {
+		return 0;
+	}
+	width &= ~1;
+	height &= ~1;
+	if ( width > 8192 ) width = 8192;
+	if ( height > 8192 ) height = 8192;
+
+	if ( cls.glconfig.vidWidth > 0 ) {
+		cls.glconfig.vidWidth = width;
+		cls.glconfig.vidHeight = height;
+
+#ifdef __EMSCRIPTEN__
+		R_UpdateVideoSize( width, height );
+#endif
+
+		Con_CheckResize();
+	}
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetViewportWidth( void ) {
+	return cls.glconfig.vidWidth;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetViewportHeight( void ) {
+	return cls.glconfig.vidHeight;
+}
+
 } // extern "C"

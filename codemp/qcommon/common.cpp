@@ -1375,7 +1375,11 @@ void Com_WriteConfiguration( void ) {
 	}
 	cvar_modifiedFlags &= ~CVAR_ARCHIVE;
 
+#ifdef __EMSCRIPTEN__
+	return;
+#else
 	Com_WriteConfigToFile( Q3CONFIG_CFG );
+#endif
 }
 
 

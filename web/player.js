@@ -117,8 +117,13 @@
         imageData = ctx2d.createImageData(fbWidth, fbHeight);
         colorBuf8 = imageData.data;
         colorBuf32 = new Uint32Array(colorBuf8.buffer);
+        colorBuf32.fill(0xFF000000);
         depthBuf = new Float32Array(fbWidth * fbHeight);
         depthBuf.fill(1.0);
+        if (gl) {
+          gl.drawingBufferWidth = fbWidth;
+          gl.drawingBufferHeight = fbHeight;
+        }
       }
     }
 
@@ -303,7 +308,6 @@
     }
 
     function executeDraw(numTris, getTriIndices) {
-      ensureFramebufferSize();
       const prog = gl.currentProgram;
       if (!prog) return;
       if (prog.mvpDirty) {
@@ -726,7 +730,6 @@
       },
 
       viewport(x, y, w, h) {
-        ensureFramebufferSize();
         vpX = x | 0; vpY = y | 0; vpW = w | 0; vpH = h | 0;
         this.drawingBufferWidth = fbWidth;
         this.drawingBufferHeight = fbHeight;
@@ -778,11 +781,13 @@
       clearStencil(s) { clearStencilVal = s; },
 
       clear(mask) {
-        ensureFramebufferSize();
         if (mask & 0x00004000) {
           presentCompletedFrame();
+          ensureFramebufferSize();
           const packed = (255 << 24) | (clearB << 16) | (clearG << 8) | clearR;
           colorBuf32.fill(packed);
+        } else {
+          ensureFramebufferSize();
         }
         if (mask & 0x00000100) {
           depthBuf.fill(clearDepthVal);
@@ -1387,6 +1392,7 @@
   function callWasm(fnName, returnType, argTypes, args) {
     const mod = window.Module;
     if (!mod || !state.engineStarted) return null;
+    if (mod.Asyncify && mod.Asyncify.state !== 0) return null;
     try {
       const cName = '_' + fnName;
       if (typeof mod[cName] === 'function') {
@@ -1576,6 +1582,19 @@
     const audioActive =
       !muted && (cAudioActive === 1 || state.audioContexts.length > 0 || state.ready);
 
+    const canvas = document.getElementById('jk-canvas');
+    let cVpW = callWasm('JK_DemoGetViewportWidth', 'number', [], []);
+    let cVpH = callWasm('JK_DemoGetViewportHeight', 'number', [], []);
+    const canvasWidth = canvas ? canvas.width : 640;
+    const canvasHeight = canvas ? canvas.height : 360;
+    if (typeof cVpW === 'number' && cVpW > 0 && (cVpW !== canvasWidth || cVpH !== canvasHeight)) {
+      callWasm('JK_DemoResizeViewport', 'number', ['number', 'number'], [canvasWidth, canvasHeight]);
+      cVpW = callWasm('JK_DemoGetViewportWidth', 'number', [], []);
+      cVpH = callWasm('JK_DemoGetViewportHeight', 'number', [], []);
+    }
+    const viewportWidth = typeof cVpW === 'number' && cVpW > 0 ? cVpW : canvasWidth;
+    const viewportHeight = typeof cVpH === 'number' && cVpH > 0 ? cVpH : canvasHeight;
+
     return {
       ready: Boolean(state.ready),
       isPlaying: Boolean(isPlaying),
@@ -1594,6 +1613,10 @@
       audioSamplesMixed: Number(typeof cAudioSamples === 'number' ? cAudioSamples : 0),
       pk3BytesTransferred: Number(pk3BytesTransferred),
       pk3RangeRequests: Number(pk3RangeRequests),
+      canvasWidth: Number(canvasWidth),
+      canvasHeight: Number(canvasHeight),
+      viewportWidth: Number(viewportWidth),
+      viewportHeight: Number(viewportHeight),
     };
   }
 
@@ -1847,6 +1870,109 @@
     return state.interactiveMode;
   }
 
+  function computeTargetRenderDimensions(customW, customH) {
+    if (
+      typeof customW === 'number' &&
+      typeof customH === 'number' &&
+      Number.isFinite(customW) &&
+      Number.isFinite(customH) &&
+      customW >= 64 &&
+      customH >= 64
+    ) {
+      return {
+        width: Math.min(4096, Math.max(64, Math.round(customW))) & ~1,
+        height: Math.min(4096, Math.max(64, Math.round(customH))) & ~1,
+      };
+    }
+
+    const canvas = document.getElementById('jk-canvas');
+    const pane = document.getElementById('jk-player-pane') || (canvas && canvas.parentElement) || canvas;
+    let cssW = 640;
+    let cssH = 360;
+    if (pane && typeof pane.getBoundingClientRect === 'function') {
+      const rect = pane.getBoundingClientRect();
+      if (rect.width >= 64 && rect.height >= 64) {
+        cssW = Math.round(rect.width);
+        cssH = Math.round(rect.height);
+      }
+    }
+
+    // Scale internal render buffer to match the exact container aspect ratio
+    // while keeping render dimensions >= 640x360 (when container is >= 640x360) and bounded for smooth FPS
+    let scale = Math.min(1.0, Math.max(640 / Math.max(cssW, 1), 360 / Math.max(cssH, 1)));
+    let width = Math.max(64, Math.round(cssW * scale)) & ~1;
+    let height = Math.max(64, Math.round(cssH * scale)) & ~1;
+    if (cssW >= 640 && width < 640) width = 640;
+    if (cssH >= 360 && height < 360) height = 360;
+    return { width, height, cssW, cssH };
+  }
+
+  function resize(customW, customH) {
+    const canvas = document.getElementById('jk-canvas');
+    if (!canvas) return { width: 640, height: 360 };
+
+    // Ensure #jk-canvas always fills 100% of its parent container
+    if (canvas.style.width !== '100%') canvas.style.width = '100%';
+    if (canvas.style.height !== '100%') canvas.style.height = '100%';
+
+    const dims = computeTargetRenderDimensions(customW, customH);
+    const changed = canvas.width !== dims.width || canvas.height !== dims.height;
+    if (changed) {
+      canvas.width = dims.width;
+      canvas.height = dims.height;
+    }
+    if (state.engineStarted) {
+      callWasm('JK_DemoResizeViewport', 'number', ['number', 'number'], [dims.width, dims.height]);
+    }
+    if (changed) {
+      try {
+        window.dispatchEvent(
+          new CustomEvent('jkdemo:resize', {
+            detail: { width: dims.width, height: dims.height, cssWidth: dims.cssW, cssHeight: dims.cssH },
+          })
+        );
+      } catch (_) {}
+    }
+    return { width: dims.width, height: dims.height };
+  }
+
+  function setResolution(width, height) {
+    return resize(width, height);
+  }
+
+  function setupDynamicResizeObservers() {
+    const canvas = document.getElementById('jk-canvas');
+    const pane = document.getElementById('jk-player-pane') || (canvas && canvas.parentElement);
+
+    let rafId = 0;
+    const scheduleSync = () => {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        resize();
+      });
+    };
+
+    origWinAddEventListener.call(window, 'resize', scheduleSync);
+
+    if (typeof ResizeObserver === 'function') {
+      const ro = new ResizeObserver(scheduleSync);
+      if (pane) ro.observe(pane);
+      if (canvas && canvas !== pane) ro.observe(canvas);
+    }
+
+    // Prevent SDL2 _emscripten_set_element_css_size from locking #jk-canvas inline style to fixed px
+    if (canvas && typeof MutationObserver === 'function') {
+      const mo = new MutationObserver(() => {
+        if (canvas.style.width !== '100%' || canvas.style.height !== '100%') {
+          canvas.style.width = '100%';
+          canvas.style.height = '100%';
+        }
+      });
+      mo.observe(canvas, { attributes: true, attributeFilter: ['style'] });
+    }
+  }
+
   function applyQueryConfig(searchStr) {
     const cfg = parseQueryConfig(searchStr);
     if (typeof cfg.speed === 'number') setSpeed(cfg.speed);
@@ -1889,6 +2015,8 @@
     onDemoEnded,
     getStatus,
     setInteractiveMode,
+    resize,
+    setResolution,
     applyQueryConfig,
     _onInternalDemoCompleted: handleInternalDemoCompleted,
   };
@@ -1960,8 +2088,10 @@
   async function bootEngine() {
     bindHostControls();
     updateUIControls();
+    setupDynamicResizeObservers();
 
     const canvas = document.getElementById('jk-canvas');
+    const initialDims = resize();
     const bootDemoData = await fetchAndValidateDemoBytes(state.demoName);
     const bootShortName = bootDemoData ? bootDemoData.shortName : stripDemoExt(state.demoName);
 
@@ -1978,8 +2108,9 @@
         '+set', 'r_primitives', '2',
         '+set', 'r_fullscreen', '0',
         '+set', 'r_mode', '-1',
-        '+set', 'r_customwidth', '640',
-        '+set', 'r_customheight', '360',
+        '+set', 'r_customwidth', String(initialDims.width || 640),
+        '+set', 'r_customheight', String(initialDims.height || 360),
+        '+set', 'cg_fovAspectAdjust', '1',
         '+set', 'r_picmip', '3',
         '+set', 'r_vertexLight', '1',
         '+set', 'r_lodbias', '2',
@@ -2005,7 +2136,9 @@
       ],
       onRuntimeInitialized: function () {
         state.engineStarted = true;
+        resize();
         setTimeout(() => {
+          resize();
           if (state.speed !== 1.0) setSpeed(state.speed);
           if (state.muted) mute();
           else setVolume(state.volume);
