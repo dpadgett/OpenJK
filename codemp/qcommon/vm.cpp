@@ -151,6 +151,11 @@ vm_t *VM_CreateLegacy( vmSlots_t vmSlot, intptr_t( *systemCalls )(intptr_t *) ) 
 	return NULL;
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void * QDECL GetCGameAPI_Static( int apiVersion, void *import );
+extern "C" void * QDECL GetUIAPI_Static( int apiVersion, void *import );
+#endif
+
 vm_t *VM_Create( vmSlots_t vmSlot ) {
 	vm_t *vm = NULL;
 
@@ -171,6 +176,18 @@ vm_t *VM_Create( vmSlots_t vmSlot ) {
 	vm->isLegacy = qfalse;
 	vm->slot = vmSlot;
 	Q_strncpyz( vm->name, vmNames[vmSlot], sizeof(vm->name) );
+
+#ifdef __EMSCRIPTEN__
+	if ( vmSlot == VM_CGAME ) {
+		vm->GetModuleAPI = (GetModuleAPIProc *)GetCGameAPI_Static;
+		vm->dllHandle = (void *)1;
+		return vm;
+	} else if ( vmSlot == VM_UI ) {
+		vm->GetModuleAPI = (GetModuleAPIProc *)GetUIAPI_Static;
+		vm->dllHandle = (void *)1;
+		return vm;
+	}
+#endif
 
 	// find the module api
 	FS_FindPureDLL( vm->name );
@@ -197,8 +214,10 @@ void VM_Free( vm_t *vm ) {
 	// mark the slot as free
 	vmTable[vm->slot] = NULL;
 
+#ifndef __EMSCRIPTEN__
 	if ( vm->dllHandle )
 		Sys_UnloadDll( vm->dllHandle );
+#endif
 
 	memset( vm, 0, sizeof(*vm) );
 

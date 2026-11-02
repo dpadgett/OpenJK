@@ -116,7 +116,13 @@ endif()
 #=============================================================================
 # ${Architecture} must match ARCH_STRING in q_platform.h,
 # and is used in DLL names (jagamex86.dll, jagamex86.dylib, jagamei386.so).
-if(WIN32)
+if(EMSCRIPTEN)
+	set(X86 OFF)
+	set(Architecture "wasm32")
+	set(UseInternalZlib ON CACHE BOOL "If set, use bundled zlib." FORCE)
+	set(UseInternalPNG ON CACHE BOOL "If set, use bundled libpng." FORCE)
+	set(UseInternalJPEG ON CACHE BOOL "If set, use bundled libjpeg." FORCE)
+elseif(WIN32)
 	set(X86 ON)
 	if(CMAKE_SIZEOF_VOID_P MATCHES "8")
 		set(Architecture "x86_64")
@@ -412,7 +418,9 @@ endif()
 add_subdirectory(lib/minizip)
 
 # Add projects
-add_subdirectory(${SPDir})
+if(BuildSPEngine OR BuildSPGame OR BuildSPRdVanilla OR BuildJK2SPEngine OR BuildJK2SPRdVanilla)
+	add_subdirectory(${SPDir})
+endif()
 if(BuildJK2SPGame)
 	add_subdirectory("${JK2SPDir}/game")
 endif()

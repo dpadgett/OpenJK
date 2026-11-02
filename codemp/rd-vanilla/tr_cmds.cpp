@@ -412,6 +412,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 	}
 
 	// check for errors
+#ifndef __EMSCRIPTEN__
 	if ( !r_ignoreGLErrors->integer ) {
 		R_IssuePendingRenderCommands();
 
@@ -420,6 +421,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 			Com_Error( ERR_FATAL, "RE_BeginFrame() - glGetError() failed (0x%x)!\n", err );
 		}
 	}
+#endif
 
 	//
 	// draw buffer stuff

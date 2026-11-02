@@ -194,3 +194,14 @@ compile_commands.json
 #############
 [Bb]uild*/
 cmake-build-*
+
+#############
+## Agent / Test Scratch
+#############
+__pycache__/
+.agents/
+ORIGINAL_REQUEST.md
+PROJECT.md
+TEST_INFRA.md
+TEST_READY.md
+

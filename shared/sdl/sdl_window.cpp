@@ -151,10 +151,12 @@ void WIN_Present( window_t *window )
 		if ( r_swapInterval->modified )
 		{
 			r_swapInterval->modified = qfalse;
+#ifndef __EMSCRIPTEN__
 			if ( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
 			{
 				Com_DPrintf( "SDL_GL_SetSwapInterval failed: %s\n", SDL_GetError() );
 			}
+#endif
 		}
 	}
 
@@ -225,6 +227,9 @@ GLimp_DetectAvailableModes
 */
 static bool GLimp_DetectAvailableModes(void)
 {
+#ifdef __EMSCRIPTEN__
+	return true;
+#endif
 	int i, j;
 	char buf[ MAX_STRING_CHARS ] = { 0 };
 	SDL_Rect *modes;
@@ -569,12 +574,16 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 			}
 
 			SDL_GL_SetAttribute( SDL_GL_DOUBLEBUFFER, 1 );
+#ifdef __EMSCRIPTEN__
+			SDL_GL_SetAttribute( SDL_GL_ACCELERATED_VISUAL, 0 );
+#else
 			SDL_GL_SetAttribute( SDL_GL_ACCELERATED_VISUAL, !r_allowSoftwareGL->integer );
+#endif
 
 			if( ( screen = SDL_CreateWindow( windowTitle, x, y,
 					glConfig->vidWidth, glConfig->vidHeight, flags ) ) == NULL )
 			{
-				Com_DPrintf( "SDL_CreateWindow failed: %s\n", SDL_GetError( ) );
+				Com_Printf( "SDL_CreateWindow failed: %s\n", SDL_GetError( ) );
 				continue;
 			}
 
@@ -590,7 +599,7 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 				{
 					case 16: mode.format = SDL_PIXELFORMAT_RGB565; break;
 					case 24: mode.format = SDL_PIXELFORMAT_RGB24;  break;
-					default: Com_DPrintf( "testColorBits is %d, can't fullscreen\n", testColorBits ); continue;
+					default: Com_DPrintf( "testColorBits is %d, can't fullscreen\n", testColorBits ); SDL_DestroyWindow( screen ); screen = NULL; continue;
 				}
 
 				mode.w = glConfig->vidWidth;
@@ -601,6 +610,8 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 				if( SDL_SetWindowDisplayMode( screen, &mode ) < 0 )
 				{
 					Com_DPrintf( "SDL_SetWindowDisplayMode failed: %s\n", SDL_GetError( ) );
+					SDL_DestroyWindow( screen );
+					screen = NULL;
 					continue;
 				}
 			}
@@ -608,13 +619,17 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 			if( ( opengl_context = SDL_GL_CreateContext( screen ) ) == NULL )
 			{
 				Com_Printf( "SDL_GL_CreateContext failed: %s\n", SDL_GetError( ) );
+				SDL_DestroyWindow( screen );
+				screen = NULL;
 				continue;
 			}
 
+#ifndef __EMSCRIPTEN__
 			if ( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
 			{
 				Com_DPrintf( "SDL_GL_SetSwapInterval failed: %s\n", SDL_GetError() );
 			}
+#endif
 
 			glConfig->colorBits = testColorBits;
 			glConfig->depthBits = testDepthBits;
@@ -694,10 +709,12 @@ static qboolean GLimp_StartDriverAndSetMode(glconfig_t *glConfig, const windowDe
 		Cvar_Set( "r_sdlDriver", driverName );
 	}
 
+#ifndef __EMSCRIPTEN__
 	if (SDL_GetNumVideoDisplays() <= 0)
 	{
 		Com_Error( ERR_FATAL, "SDL_GetNumVideoDisplays() FAILED (%s)", SDL_GetError() );
 	}
+#endif
 
 	if (fullscreen && Cvar_VariableIntegerValue( "in_nograb" ) )
 	{

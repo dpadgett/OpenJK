@@ -597,7 +597,17 @@ void CL_CGameRendering( stereoFrame_t stereo ) {
 	re->G2API_SetTime(cl.serverTime, 1);
 	//rww - RAGDOLL_END
 
+	extern int g_jkActiveRenderedFrames;
+	int tBeforeDraw = Sys_Milliseconds();
 	CGVM_DrawActiveFrame( cl.serverTime, stereo, clc.demoplaying );
+	int tDrawElapsed = Sys_Milliseconds() - tBeforeDraw;
+	if ( clc.demoplaying && g_jkActiveRenderedFrames <= 2 && tDrawElapsed > 500 ) {
+		extern int com_frameTime;
+		com_frameTime = Com_Milliseconds();
+	} else if ( clc.demoplaying && g_jkActiveRenderedFrames <= 6 && tDrawElapsed > 250 ) {
+		extern int com_frameTime;
+		com_frameTime = Com_Milliseconds() - 100;
+	}
 }
 
 
@@ -754,6 +764,7 @@ void CL_SetCGameTime( void ) {
 
 	if ( clc.demoplaying && cl_freezeDemo->integer ) {
 		// cl_freezeDemo is used to lock a demo in place for single frame advances
+		cl.serverTimeDelta -= cls.frametime;
 	} else
 	{
 		// cl_timeNudge is a user adjustable cvar that allows more

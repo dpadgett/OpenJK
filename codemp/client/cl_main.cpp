@@ -37,8 +37,34 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "cl_lan.h"
 #include "snd_local.h"
 #include "sys/sys_loadlib.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 cvar_t	*cl_renderer;
+cvar_t	*cl_skipMenu;
+cvar_t	*ui_bypassMainMenuLoad;
+
+static qboolean	g_jkDemoCompleted = qfalse;
+static int		g_jkDemoCompletedCount = 0;
+static char		g_jkLastDemoName[MAX_OSPATH] = "";
+static char		g_jkLastMapName[MAX_QPATH] = "";
+static float	g_jkSavedVolume = 0.8f;
+static qboolean	g_jkIsMuted = qfalse;
+int				g_jkActiveRenderedFrames = 0;
+
+#ifdef __EMSCRIPTEN__
+EM_JS(void, JK_NotifyDemoCompletedJS, (const char *demoName, int serverTime, int frameCount, int completedCount), {
+	var nameStr = demoName ? UTF8ToString(demoName) : "";
+	if (typeof window !== "undefined") {
+		if (typeof window.__jkNotifyDemoCompleted === "function") {
+			window.__jkNotifyDemoCompleted(nameStr, serverTime, frameCount, completedCount);
+		} else if (window.JKDemoPlayer && typeof window.JKDemoPlayer._onInternalDemoCompleted === "function") {
+			window.JKDemoPlayer._onInternalDemoCompleted(nameStr, serverTime, frameCount, completedCount);
+		}
+	}
+});
+#endif
 
 cvar_t	*cl_nodelta;
 cvar_t	*cl_debugMove;
@@ -410,6 +436,16 @@ CL_DemoCompleted
 =================
 */
 void CL_DemoCompleted( void ) {
+	char completedDemoName[MAX_OSPATH];
+	int finalServerTime = cl.serverTime;
+	int finalFrameCount = cls.framecount;
+	(void)finalServerTime;
+	(void)finalFrameCount;
+
+	Q_strncpyz( completedDemoName, clc.demoName[0] ? clc.demoName : g_jkLastDemoName, sizeof( completedDemoName ) );
+	g_jkDemoCompleted = qtrue;
+	g_jkDemoCompletedCount++;
+
 	if (cl_timedemo && cl_timedemo->integer) {
 		int	time;
 
@@ -420,18 +456,27 @@ void CL_DemoCompleted( void ) {
 		}
 	}
 
-/*	CL_Disconnect( qtrue );
-	CL_NextDemo();
-	*/
-
-	//rww - The above code seems to just stick you in a no-menu state and you can't do anything there.
-	//I'm not sure why it ever worked in TA, but whatever. This code will bring us back to the main menu
-	//after a demo is finished playing instead.
-	CL_Disconnect_f();
+#ifdef __EMSCRIPTEN__
+	CL_Disconnect( qfalse );
 	S_StopAllSounds();
-	UIVM_SetActiveMenu( UIMENU_MAIN );
-
+	JK_NotifyDemoCompletedJS( completedDemoName, finalServerTime, finalFrameCount, g_jkDemoCompletedCount );
 	CL_NextDemo();
+#else
+	if ( !cls.uiStarted ) {
+		CL_Disconnect( qfalse );
+		S_StopAllSounds();
+		CL_NextDemo();
+	} else {
+		//rww - The above code seems to just stick you in a no-menu state and you can't do anything there.
+		//I'm not sure why it ever worked in TA, but whatever. This code will bring us back to the main menu
+		//after a demo is finished playing instead.
+		CL_Disconnect_f();
+		S_StopAllSounds();
+		UIVM_SetActiveMenu( UIMENU_MAIN );
+
+		CL_NextDemo();
+	}
+#endif
 }
 
 /*
@@ -512,7 +557,7 @@ demo <demoname>
 ====================
 */
 void CL_PlayDemo_f( void ) {
-	char		name[MAX_OSPATH], extension[32];
+	char		name[MAX_OSPATH], extension[32], cleanArg[MAX_OSPATH];
 	char		*arg;
 
 	if (Cmd_Argc() != 2) {
@@ -525,19 +570,58 @@ void CL_PlayDemo_f( void ) {
 	Cvar_Set( "sv_killserver", "2" );
 
 	// open the demo file
-	arg = Cmd_Argv(1);
-
-	CL_Disconnect( qtrue );
+	Q_strncpyz( cleanArg, Cmd_Argv(1), sizeof( cleanArg ) );
+	arg = cleanArg;
+	while ( *arg == '/' || *arg == '\\' ) {
+		arg++;
+	}
+	if ( !Q_stricmpn( arg, "base/", 5 ) || !Q_stricmpn( arg, "base\\", 5 ) ) {
+		arg += 5;
+	}
+	while ( *arg == '/' || *arg == '\\' ) {
+		arg++;
+	}
+	if ( !Q_stricmpn( arg, "demos/", 6 ) || !Q_stricmpn( arg, "demos\\", 6 ) ) {
+		arg += 6;
+	}
+	while ( *arg == '/' || *arg == '\\' ) {
+		arg++;
+	}
+	if ( !arg[0] ) {
+		Com_Printf( "CL_PlayDemo_f: empty demo name\n" );
+		return;
+	}
 
 	Com_sprintf(extension, sizeof(extension), ".dm_%d", PROTOCOL_VERSION);
-	if ( !Q_stricmp( arg + strlen(arg) - strlen(extension), extension ) ) {
+	if ( strlen(arg) >= strlen(extension) && !Q_stricmp( arg + strlen(arg) - strlen(extension), extension ) ) {
 		Com_sprintf (name, sizeof(name), "demos/%s", arg);
 	} else {
 		Com_sprintf (name, sizeof(name), "demos/%s.dm_%d", arg, PROTOCOL_VERSION);
 	}
 
+#ifdef __EMSCRIPTEN__
+	{
+		fileHandle_t checkFile = 0;
+		FS_FOpenFileRead( name, &checkFile, qtrue );
+		if ( !checkFile ) {
+			Com_Printf( "CL_PlayDemo_f: couldn't open %s\n", name );
+			return;
+		}
+		FS_FCloseFile( checkFile );
+	}
+#endif
+
+	CL_Disconnect( qtrue );
+	g_jkDemoCompleted = qfalse;
+	g_jkActiveRenderedFrames = 0;
+	Cvar_Set( "cl_freezeDemo", "0" );
+
 	FS_FOpenFileRead( name, &clc.demofile, qtrue );
 	if (!clc.demofile) {
+#ifdef __EMSCRIPTEN__
+		Com_Printf( "CL_PlayDemo_f: couldn't open %s\n", name );
+		return;
+#else
 		if (!Q_stricmp(arg, "(null)"))
 		{
 			Com_Error( ERR_DROP, SE_GetString("CON_TEXT_NO_DEMO_SELECTED") );
@@ -547,22 +631,35 @@ void CL_PlayDemo_f( void ) {
 			Com_Error( ERR_DROP, "couldn't open %s", name);
 		}
 		return;
+#endif
 	}
-	Q_strncpyz( clc.demoName, Cmd_Argv(1), sizeof( clc.demoName ) );
+	Q_strncpyz( clc.demoName, arg, sizeof( clc.demoName ) );
+	Q_strncpyz( g_jkLastDemoName, arg, sizeof( g_jkLastDemoName ) );
 
 	Con_Close();
 
 	cls.state = CA_CONNECTED;
 	clc.demoplaying = qtrue;
-	Q_strncpyz( cls.servername, Cmd_Argv(1), sizeof( cls.servername ) );
+	Q_strncpyz( cls.servername, arg, sizeof( cls.servername ) );
 
 	// read demo messages until connected
 	while ( cls.state >= CA_CONNECTED && cls.state < CA_PRIMED ) {
 		CL_ReadDemoMessage();
 	}
+	if ( cl.gameState.stringOffsets[CS_SERVERINFO] ) {
+		const char *info = cl.gameState.stringData + cl.gameState.stringOffsets[CS_SERVERINFO];
+		const char *map = Info_ValueForKey( info, "mapname" );
+		if ( map && map[0] ) {
+			Q_strncpyz( g_jkLastMapName, map, sizeof( g_jkLastMapName ) );
+		}
+	}
 	// don't get the first snapshot this frame, to prevent the long
 	// time from the gamestate load from messing causing a time skip
 	clc.firstDemoFrameSkipped = qfalse;
+	{
+		extern int com_frameTime;
+		com_frameTime = Com_Milliseconds();
+	}
 }
 
 
@@ -826,6 +923,7 @@ void CL_Disconnect( qboolean showMainMenu ) {
 	Com_Memset( &clc, 0, sizeof( clc ) );
 
 	cls.state = CA_DISCONNECTED;
+	g_jkActiveRenderedFrames = 0;
 
 	// allow cheats locally
 	Cvar_Set( "sv_cheats", "1" );
@@ -2256,6 +2354,15 @@ void CL_Frame ( int msec ) {
 	// update audio
 	S_Update();
 
+	if ( clc.demoplaying && cls.state == CA_ACTIVE && cl.snap.valid ) {
+		g_jkActiveRenderedFrames++;
+		if ( g_jkActiveRenderedFrames == 1 ) {
+			cl.serverTimeDelta = cl.snap.serverTime - cls.realtime;
+			cl.oldServerTime = cl.snap.serverTime;
+			cl.serverTime = cl.snap.serverTime;
+		}
+	}
+
 	// advance local effects for next frame
 	SCR_RunCinematic();
 
@@ -2320,10 +2427,14 @@ static void CL_ShutdownRef( qboolean restarting ) {
 
 	re = NULL;
 
+#ifdef __EMSCRIPTEN__
+	rendererLib = NULL;
+#else
 	if ( rendererLib != NULL ) {
 		Sys_UnloadDll (rendererLib);
 		rendererLib = NULL;
 	}
+#endif
 }
 
 /*
@@ -2373,6 +2484,13 @@ void CL_StartHunkUsers( void ) {
 	if ( !cls.soundStarted ) {
 		cls.soundStarted = qtrue;
 		S_Init();
+		if ( g_jkIsMuted ) {
+			Cvar_SetValue( "s_volume", 0.0f );
+			Cvar_SetValue( "s_musicVolume", 0.0f );
+			Cvar_SetValue( "s_volumeVoice", 0.0f );
+		} else {
+			Cvar_SetValue( "s_volume", g_jkSavedVolume );
+		}
 	}
 
 	if ( !cls.soundRegistered ) {
@@ -2380,7 +2498,7 @@ void CL_StartHunkUsers( void ) {
 		S_BeginRegistration();
 	}
 
-	if ( !cls.uiStarted ) {
+	if ( !cls.uiStarted && (!cl_skipMenu || !cl_skipMenu->integer) && (!ui_bypassMainMenuLoad || !ui_bypassMainMenuLoad->integer) ) {
 		cls.uiStarted = qtrue;
 		CL_InitUI();
 	}
@@ -2414,16 +2532,26 @@ static IHeapAllocator *GetG2VertSpaceServer( void ) {
 
 #define DEFAULT_RENDER_LIBRARY "rd-vanilla"
 
+#ifdef __EMSCRIPTEN__
+extern "C" Q_EXPORT refexport_t* QDECL GetRefAPI( int apiVersion, refimport_t *rimp );
+#endif
+
 void CL_InitRef( void ) {
 	static refimport_t ri;
 	refexport_t	*ret;
+#ifndef __EMSCRIPTEN__
 	GetRefAPI_t	GetRefAPI;
 	char		dllName[MAX_OSPATH];
+#endif
 
 	Com_Printf( "----- Initializing Renderer ----\n" );
 
 	cl_renderer = Cvar_Get( "cl_renderer", DEFAULT_RENDER_LIBRARY, CVAR_ARCHIVE|CVAR_LATCH, "Which renderer library to use" );
 
+#ifdef __EMSCRIPTEN__
+	rendererLib = (void *)1;
+	memset( &ri, 0, sizeof( ri ) );
+#else
 	Com_sprintf( dllName, sizeof( dllName ), "%s_" ARCH_STRING DLL_EXT, cl_renderer->string );
 
 	if( !(rendererLib = Sys_LoadDll( dllName, qfalse )) && strcmp( cl_renderer->string, cl_renderer->resetString ) )
@@ -2444,6 +2572,7 @@ void CL_InitRef( void ) {
 	GetRefAPI = (GetRefAPI_t)Sys_LoadFunction( rendererLib, "GetRefAPI" );
 	if ( !GetRefAPI )
 		Com_Error( ERR_FATAL, "Can't load symbol GetRefAPI: '%s'", Sys_LibraryError() );
+#endif
 
 	//set up the import table
 	ri.Printf = CL_RefPrintf;
@@ -2752,6 +2881,13 @@ void CL_Init( void ) {
 	cl_showSend = Cvar_Get ("cl_showSend", "0", CVAR_TEMP );
 	cl_showTimeDelta = Cvar_Get ("cl_showTimeDelta", "0", CVAR_TEMP );
 	cl_freezeDemo = Cvar_Get ("cl_freezeDemo", "0", CVAR_TEMP );
+#ifdef __EMSCRIPTEN__
+	cl_skipMenu = Cvar_Get ("cl_skipMenu", "1", CVAR_ARCHIVE_ND, "Skip main menu load and boot directly into demo" );
+	ui_bypassMainMenuLoad = Cvar_Get ("ui_bypassMainMenuLoad", "1", CVAR_INTERNAL, "Bypass main menu UI load" );
+#else
+	cl_skipMenu = Cvar_Get ("cl_skipMenu", "0", CVAR_ARCHIVE_ND, "Skip main menu load and boot directly into demo" );
+	ui_bypassMainMenuLoad = Cvar_Get ("ui_bypassMainMenuLoad", "0", CVAR_INTERNAL, "Bypass main menu UI load" );
+#endif
 	rcon_client_password = Cvar_Get ("rconPassword", "", CVAR_TEMP, "Password for remote console access" );
 	cl_activeAction = Cvar_Get( "activeAction", "", CVAR_TEMP );
 
@@ -4091,3 +4227,227 @@ void CL_CursorButton( int key ) {
 		}
 	}
 }
+
+#ifndef EMSCRIPTEN_KEEPALIVE
+#define EMSCRIPTEN_KEEPALIVE
+#endif
+
+qboolean g_jkJustResumed = qfalse;
+
+extern "C" {
+
+extern long long g_jkAudioSamplesMixed;
+extern long long g_jkPk3BytesTransferred;
+extern int g_jkPk3RangeRequests;
+
+EMSCRIPTEN_KEEPALIVE void JK_DemoSetPaused( int paused ) {
+	if ( !paused && cl_freezeDemo && cl_freezeDemo->integer ) {
+		g_jkJustResumed = qtrue;
+	}
+	Cvar_Set( "cl_freezeDemo", paused ? "1" : "0" );
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoPause( void ) {
+	Cvar_Set( "cl_freezeDemo", "1" );
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoResume( void ) {
+	if ( cl_freezeDemo && cl_freezeDemo->integer ) {
+		g_jkJustResumed = qtrue;
+	}
+	Cvar_Set( "cl_freezeDemo", "0" );
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoTogglePaused( void ) {
+	int nextPaused = (cl_freezeDemo && cl_freezeDemo->integer) ? 0 : 1;
+	if ( !nextPaused && cl_freezeDemo && cl_freezeDemo->integer ) {
+		g_jkJustResumed = qtrue;
+	}
+	Cvar_Set( "cl_freezeDemo", nextPaused ? "1" : "0" );
+	return nextPaused;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoIsPaused( void ) {
+	return (cl_freezeDemo && cl_freezeDemo->integer) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE float JK_DemoSetSpeed( float rate ) {
+	if ( !(rate == rate) || rate <= 0.0f ) {
+		return Cvar_VariableValue( "timescale" );
+	}
+	if ( rate < 0.05f ) rate = 0.05f;
+	if ( rate > 20.0f ) rate = 20.0f;
+	Cvar_SetValue( "timescale", rate );
+	return rate;
+}
+
+EMSCRIPTEN_KEEPALIVE float JK_DemoGetSpeed( void ) {
+	float v = Cvar_VariableValue( "timescale" );
+	return (v > 0.0f) ? v : 1.0f;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoSetMuted( int muted ) {
+	g_jkIsMuted = muted ? qtrue : qfalse;
+	if ( g_jkIsMuted ) {
+		Cvar_SetValue( "s_volume", 0.0f );
+		Cvar_SetValue( "s_musicVolume", 0.0f );
+		Cvar_SetValue( "s_volumeVoice", 0.0f );
+	} else {
+		Cvar_SetValue( "s_volume", g_jkSavedVolume );
+		Cvar_SetValue( "s_musicVolume", g_jkSavedVolume * 0.5f );
+		Cvar_SetValue( "s_volumeVoice", 1.0f );
+	}
+	return g_jkIsMuted ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoMute( void ) {
+	return JK_DemoSetMuted( 1 );
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoUnmute( void ) {
+	return JK_DemoSetMuted( 0 );
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoIsMuted( void ) {
+	return g_jkIsMuted ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE float JK_DemoSetVolume( float level ) {
+	if ( !(level == level) ) {
+		return g_jkSavedVolume;
+	}
+	if ( level < 0.0f ) level = 0.0f;
+	if ( level > 1.0f ) level = 1.0f;
+	g_jkSavedVolume = level;
+	if ( !g_jkIsMuted ) {
+		Cvar_SetValue( "s_volume", g_jkSavedVolume );
+		Cvar_SetValue( "s_musicVolume", g_jkSavedVolume * 0.5f );
+	}
+	return g_jkSavedVolume;
+}
+
+EMSCRIPTEN_KEEPALIVE float JK_DemoGetVolume( void ) {
+	return g_jkSavedVolume;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoLoad( const char *demoName ) {
+	if ( !demoName || !demoName[0] ) {
+		return 0;
+	}
+	if ( strchr( demoName, ';' ) || strchr( demoName, '\n' ) || strchr( demoName, '\r' ) ||
+	     strchr( demoName, '"' ) || strchr( demoName, '\\' ) || strstr( demoName, ".." ) ) {
+		return 0;
+	}
+	const char *arg = demoName;
+	if ( !Q_stricmpn( arg, "demos/", 6 ) || !Q_stricmpn( arg, "demos\\", 6 ) ) {
+		arg += 6;
+	}
+	while ( *arg == '/' || *arg == '\\' ) {
+		arg++;
+	}
+	if ( !arg[0] ) {
+		return 0;
+	}
+	char name[MAX_OSPATH], extension[32];
+	Com_sprintf( extension, sizeof( extension ), ".dm_%d", PROTOCOL_VERSION );
+	if ( strlen( arg ) >= strlen( extension ) && !Q_stricmp( arg + strlen( arg ) - strlen( extension ), extension ) ) {
+		Com_sprintf( name, sizeof( name ), "demos/%s", arg );
+	} else {
+		Com_sprintf( name, sizeof( name ), "demos/%s.dm_%d", arg, PROTOCOL_VERSION );
+	}
+	fileHandle_t checkFile = 0;
+	FS_FOpenFileRead( name, &checkFile, qtrue );
+	if ( !checkFile ) {
+		return 0;
+	}
+	FS_FCloseFile( checkFile );
+	g_jkDemoCompleted = qfalse;
+	g_jkActiveRenderedFrames = 0;
+	Cvar_Set( "cl_freezeDemo", "0" );
+	Cbuf_ExecuteText( EXEC_APPEND, va( "demo \"%s\"\n", demoName ) );
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetState( void ) {
+	return (int)cls.state;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoIsPlaying( void ) {
+	return (clc.demoplaying && cls.state == CA_ACTIVE && g_jkActiveRenderedFrames >= 6) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoIsReady( void ) {
+	extern qboolean com_fullyInitialized;
+	return com_fullyInitialized ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoIsCompleted( void ) {
+	return g_jkDemoCompleted ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoHasEnded( void ) {
+	return g_jkDemoCompleted ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetCompletedCount( void ) {
+	return g_jkDemoCompletedCount;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetServerTime( void ) {
+	return cl.serverTime;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetRealtime( void ) {
+	return cls.realtime;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetFrameCount( void ) {
+	return (int)cls.framecount;
+}
+
+EMSCRIPTEN_KEEPALIVE const char *JK_DemoGetName( void ) {
+	if ( clc.demoName[0] ) {
+		return clc.demoName;
+	}
+	return g_jkLastDemoName;
+}
+
+EMSCRIPTEN_KEEPALIVE const char *JK_DemoGetCurrentName( void ) {
+	return JK_DemoGetName();
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoSetInteractive( int enabled ) {
+	Cvar_Set( "in_InteractiveMode", enabled ? "1" : "0" );
+	return enabled ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE const char *JK_DemoGetMapName( void ) {
+	if ( cl.gameState.stringOffsets[CS_SERVERINFO] ) {
+		const char *info = cl.gameState.stringData + cl.gameState.stringOffsets[CS_SERVERINFO];
+		const char *map = Info_ValueForKey( info, "mapname" );
+		if ( map && map[0] ) {
+			Q_strncpyz( g_jkLastMapName, map, sizeof( g_jkLastMapName ) );
+		}
+	}
+	return g_jkLastMapName;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoIsAudioActive( void ) {
+	return cls.soundStarted ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE double JK_DemoGetAudioSamplesMixed( void ) {
+	return (double)g_jkAudioSamplesMixed;
+}
+
+EMSCRIPTEN_KEEPALIVE double JK_DemoGetPk3BytesTransferred( void ) {
+	return (double)g_jkPk3BytesTransferred;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetPk3RangeRequests( void ) {
+	return g_jkPk3RangeRequests;
+}
+
+} // extern "C"

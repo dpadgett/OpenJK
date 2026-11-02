@@ -1695,6 +1695,9 @@ static bool RB_TestZFlare( vec3_t point) {
 	if ( r_flares->integer !=1 ) {	//skipping the the z-test
 		return true;
 	}
+#ifdef __EMSCRIPTEN__
+	return true;
+#else
 	// doing a readpixels is as good as doing a glFinish(), so
 	// don't bother with another sync
 	glState.finishCalled = qfalse;
@@ -1705,6 +1708,7 @@ static bool RB_TestZFlare( vec3_t point) {
 
 	visible = ( -eye[2] - -screenZ ) < 24;
 	return visible;
+#endif
 }
 
 void RB_SurfaceFlare( srfFlare_t *surf ) {

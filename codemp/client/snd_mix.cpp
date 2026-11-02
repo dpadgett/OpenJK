@@ -367,6 +367,10 @@ void ChannelPaint(channel_t *ch, sfx_t *sc, int count, int sampleOffset, int buf
 
 
 
+extern "C" {
+	long long g_jkAudioSamplesMixed = 0;
+}
+
 void S_PaintChannels( int endtime ) {
 	int 	i;
 	int 	end;
@@ -504,6 +508,9 @@ void S_PaintChannels( int endtime ) {
 */
 		// transfer out according to DMA format
 		S_TransferPaintBuffer( end );
+		if ( end > s_paintedtime ) {
+			g_jkAudioSamplesMixed += ( end - s_paintedtime );
+		}
 		s_paintedtime = end;
 	}
 }

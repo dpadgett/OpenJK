@@ -38,6 +38,14 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #endif
 #endif
 #include <minizip/unzip.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
+extern "C" {
+long long g_jkPk3BytesTransferred = 0;
+int g_jkPk3RangeRequests = 0;
+}
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -270,6 +278,7 @@ typedef struct fileHandleData_s {
 	int			zipFilePos;
 	int			zipFileLen;
 	qboolean	zipFile;
+	qboolean	zipEntryOpened;
 	char		name[MAX_ZPATH];
 } fileHandleData_t;
 
@@ -324,6 +333,282 @@ const char *get_filename_ext(const char *filename) {
 	const char *dot = strrchr(filename, '.');
 	if (!dot || dot == filename) return "";
 	return dot + 1;
+}
+
+#ifdef __EMSCRIPTEN__
+#define WASM_PK3_CHUNK_SIZE 262144
+
+typedef struct WasmPk3Archive_s {
+	char			name[64];
+	unsigned long	size;
+	unsigned long	cd_offset;
+	unsigned long	cd_size;
+	unsigned char	*cd_data;
+	unsigned long	num_chunks;
+	unsigned char	**chunks;
+} WasmPk3Archive;
+
+typedef struct WasmPk3Stream_s {
+	WasmPk3Archive	*archive;
+	unsigned long	pos;
+	int				err;
+} WasmPk3Stream;
+
+static WasmPk3Archive g_wasmPk3Archives[32];
+static int g_numWasmPk3Archives = 0;
+static qboolean g_wasmPk3Initialized = qfalse;
+static unsigned long g_wasmPk3ReadHint = 0;
+
+EM_JS(int, wasm_js_fetch_manifest, (char *buf, int maxLen), {
+	try {
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', '/base/manifest.json', false);
+		xhr.send(null);
+		if (xhr.status < 200 || xhr.status >= 300) return 0;
+		var data = JSON.parse(xhr.responseText);
+		var list = (data && data.pk3s) ? data.pk3s : [];
+		var lines = list.map(function(p) {
+			return p.name + '|' + p.size + '|' + p.cd_offset + '|' + p.cd_size;
+		}).join('\n');
+		var bytes = new TextEncoder().encode(lines);
+		var copyLen = Math.min(bytes.length, maxLen - 1);
+		HEAPU8.set(bytes.subarray(0, copyLen), buf);
+		HEAPU8[buf + copyLen] = 0;
+		return list.length;
+	} catch (e) {
+		console.error('wasm_js_fetch_manifest failed:', e);
+		return 0;
+	}
+});
+
+EM_JS(int, wasm_js_fetch_range, (const char *namePtr, int start, int end, unsigned char *dst), {
+	try {
+		var name = UTF8ToString(namePtr);
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', '/base/' + name, false);
+		xhr.setRequestHeader('Range', 'bytes=' + start + '-' + end);
+		xhr.overrideMimeType('text/plain; charset=x-user-defined');
+		xhr.send(null);
+		if (xhr.status !== 200 && xhr.status !== 206) {
+			console.error('Range fetch failed for', name, start, end, xhr.status);
+			return -1;
+		}
+		var text = xhr.responseText || "";
+		var expected = (end - start) + 1;
+		var copyLen = Math.min(text.length, expected);
+		for (var i = 0; i < copyLen; i++) {
+			HEAPU8[dst + i] = text.charCodeAt(i) & 0xff;
+		}
+		if (typeof Module !== 'undefined') {
+			Module._pk3BytesTransferred = (Module._pk3BytesTransferred || 0) + copyLen;
+			Module._pk3RangeRequests = (Module._pk3RangeRequests || 0) + 1;
+		}
+		return copyLen;
+	} catch (e) {
+		console.error('wasm_js_fetch_range exception:', e);
+		return -1;
+	}
+});
+
+static WasmPk3Archive *WasmPK3_FindArchive(const char *path) {
+	const char *slash1 = strrchr(path, '/');
+	const char *slash2 = strrchr(path, '\\');
+	const char *base = path;
+	if (slash1 && slash2) base = (slash1 > slash2 ? slash1 : slash2) + 1;
+	else if (slash1) base = slash1 + 1;
+	else if (slash2) base = slash2 + 1;
+
+	for (int i = 0; i < g_numWasmPk3Archives; i++) {
+		if (!Q_stricmp(g_wasmPk3Archives[i].name, base)) {
+			return &g_wasmPk3Archives[i];
+		}
+	}
+	return NULL;
+}
+
+static voidpf ZCALLBACK wasm_pk3_open(voidpf opaque, const char *filename, int mode) {
+	(void)opaque;
+	(void)mode;
+	WasmPk3Archive *arch = WasmPK3_FindArchive(filename);
+	if (!arch) return NULL;
+	WasmPk3Stream *st = (WasmPk3Stream *)malloc(sizeof(WasmPk3Stream));
+	if (!st) return NULL;
+	st->archive = arch;
+	st->pos = 0;
+	st->err = 0;
+	return (voidpf)st;
+}
+
+static uLong ZCALLBACK wasm_pk3_read(voidpf opaque, voidpf stream, void *buf, uLong size) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	if (!st || !st->archive || size == 0) return 0;
+	WasmPk3Archive *arch = st->archive;
+	if (st->pos >= arch->size) return 0;
+	if (st->pos + size > arch->size) {
+		size = arch->size - st->pos;
+	}
+
+	if (arch->cd_data && st->pos >= arch->cd_offset && (st->pos + size) <= (arch->cd_offset + arch->cd_size)) {
+		memcpy(buf, arch->cd_data + (st->pos - arch->cd_offset), size);
+		st->pos += size;
+		return size;
+	}
+
+	unsigned long hint = g_wasmPk3ReadHint;
+	g_wasmPk3ReadHint = 0;
+	unsigned long target_end = st->pos + size;
+	if (hint > 0) {
+		if (hint > 8 * 1024 * 1024) hint = 8 * 1024 * 1024;
+		if (st->pos + size + hint > target_end) {
+			target_end = st->pos + size + hint;
+		}
+		if (target_end > arch->size) {
+			target_end = arch->size;
+		}
+	}
+
+	unsigned long c_start = st->pos / WASM_PK3_CHUNK_SIZE;
+	unsigned long c_end = (target_end - 1) / WASM_PK3_CHUNK_SIZE;
+
+	for (unsigned long c = c_start; c <= c_end; c++) {
+		if (!arch->chunks[c]) {
+			unsigned long miss_start = c;
+			unsigned long miss_end = c;
+			while (miss_end + 1 <= c_end && !arch->chunks[miss_end + 1]) {
+				miss_end++;
+			}
+			unsigned long byte_start = miss_start * WASM_PK3_CHUNK_SIZE;
+			unsigned long byte_end = (miss_end + 1) * WASM_PK3_CHUNK_SIZE;
+			if (byte_end > arch->size) byte_end = arch->size;
+			unsigned long span_len = byte_end - byte_start;
+			unsigned char *temp_buf = (unsigned char *)malloc(span_len);
+			if (!temp_buf) {
+				st->err = 1;
+				return 0;
+			}
+			int fetched = wasm_js_fetch_range(arch->name, (int)byte_start, (int)(byte_end - 1), temp_buf);
+			if (fetched <= 0) {
+				free(temp_buf);
+				st->err = 1;
+				return 0;
+			}
+			g_jkPk3BytesTransferred += fetched;
+			g_jkPk3RangeRequests += 1;
+
+			for (unsigned long mc = miss_start; mc <= miss_end; mc++) {
+				unsigned long c_byte_start = mc * WASM_PK3_CHUNK_SIZE;
+				unsigned long c_byte_end = c_byte_start + WASM_PK3_CHUNK_SIZE;
+				if (c_byte_end > arch->size) c_byte_end = arch->size;
+				unsigned long c_len = c_byte_end - c_byte_start;
+				arch->chunks[mc] = (unsigned char *)malloc(c_len);
+				if (arch->chunks[mc]) {
+					unsigned long off_in_temp = c_byte_start - byte_start;
+					if (off_in_temp + c_len <= (unsigned long)fetched) {
+						memcpy(arch->chunks[mc], temp_buf + off_in_temp, c_len);
+					} else if (off_in_temp < (unsigned long)fetched) {
+						memcpy(arch->chunks[mc], temp_buf + off_in_temp, (unsigned long)fetched - off_in_temp);
+					}
+				}
+			}
+			free(temp_buf);
+			c = miss_end;
+		}
+	}
+
+	unsigned char *out = (unsigned char *)buf;
+	unsigned long remaining = size;
+	while (remaining > 0) {
+		unsigned long c_idx = st->pos / WASM_PK3_CHUNK_SIZE;
+		unsigned long c_off = st->pos % WASM_PK3_CHUNK_SIZE;
+		unsigned long c_avail = WASM_PK3_CHUNK_SIZE - c_off;
+		if (st->pos + c_avail > arch->size) {
+			c_avail = arch->size - st->pos;
+		}
+		unsigned long to_copy = (remaining < c_avail) ? remaining : c_avail;
+		if (!arch->chunks[c_idx]) {
+			st->err = 1;
+			break;
+		}
+		memcpy(out, arch->chunks[c_idx] + c_off, to_copy);
+		out += to_copy;
+		st->pos += to_copy;
+		remaining -= to_copy;
+	}
+
+	return size - remaining;
+}
+
+static uLong ZCALLBACK wasm_pk3_write(voidpf opaque, voidpf stream, const void *buf, uLong size) {
+	(void)opaque; (void)stream; (void)buf; (void)size;
+	return 0;
+}
+
+static long ZCALLBACK wasm_pk3_tell(voidpf opaque, voidpf stream) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	return st ? (long)st->pos : -1;
+}
+
+static long ZCALLBACK wasm_pk3_seek(voidpf opaque, voidpf stream, uLong offset, int origin) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	if (!st || !st->archive) return -1;
+	long newPos = 0;
+	if (origin == ZLIB_FILEFUNC_SEEK_SET) newPos = (long)offset;
+	else if (origin == ZLIB_FILEFUNC_SEEK_CUR) newPos = (long)st->pos + (long)offset;
+	else if (origin == ZLIB_FILEFUNC_SEEK_END) newPos = (long)st->archive->size + (long)offset;
+	else return -1;
+	if (newPos < 0 || (unsigned long)newPos > st->archive->size) return -1;
+	st->pos = (unsigned long)newPos;
+	return 0;
+}
+
+static int ZCALLBACK wasm_pk3_close(voidpf opaque, voidpf stream) {
+	(void)opaque;
+	if (stream) free(stream);
+	return 0;
+}
+
+static int ZCALLBACK wasm_pk3_error(voidpf opaque, voidpf stream) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	return st ? st->err : 1;
+}
+
+static zlib_filefunc_def g_wasmPk3FileFunc = {
+	wasm_pk3_open,
+	wasm_pk3_read,
+	wasm_pk3_write,
+	wasm_pk3_tell,
+	wasm_pk3_seek,
+	wasm_pk3_close,
+	wasm_pk3_error,
+	NULL
+};
+#endif
+
+static unzFile FS_UnzOpen(const char *zipfile) {
+#ifdef __EMSCRIPTEN__
+	if (WasmPK3_FindArchive(zipfile)) {
+		return unzOpen2(zipfile, &g_wasmPk3FileFunc);
+	}
+#endif
+	return unzOpen(zipfile);
+}
+
+static void FS_EnsureZipEntryOpened(fileHandle_t f) {
+	if (fsh[f].zipFile == qtrue && !fsh[f].zipEntryOpened) {
+		unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
+#ifdef __EMSCRIPTEN__
+		unz_file_info fi;
+		if (unzGetCurrentFileInfo(fsh[f].handleFiles.file.z, &fi, NULL, 0, NULL, 0, NULL, 0) == UNZ_OK) {
+			g_wasmPk3ReadHint = fi.compressed_size + 256;
+		}
+#endif
+		unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+		fsh[f].zipEntryOpened = qtrue;
+	}
 }
 
 /*
@@ -1040,7 +1325,10 @@ void FS_FCloseFile( fileHandle_t f ) {
 	FS_AssertInitialised();
 
 	if (fsh[f].zipFile == qtrue) {
-		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
+		if (fsh[f].zipEntryOpened) {
+			unzCloseCurrentFile( fsh[f].handleFiles.file.z );
+			fsh[f].zipEntryOpened = qfalse;
+		}
 		if ( fsh[f].handleFiles.unique ) {
 			unzClose( fsh[f].handleFiles.file.z );
 		}
@@ -1453,7 +1741,7 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 
 						if ( uniqueFILE ) {
 							// open a new file on the pakfile
-							fsh[*file].handleFiles.file.z = unzOpen (pak->pakFilename);
+							fsh[*file].handleFiles.file.z = FS_UnzOpen (pak->pakFilename);
 							if (fsh[*file].handleFiles.file.z == NULL) {
 								Com_Error (ERR_FATAL, "Couldn't open %s", pak->pakFilename);
 							}
@@ -1462,28 +1750,19 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 						}
 						Q_strncpyz( fsh[*file].name, filename, sizeof( fsh[*file].name ) );
 						fsh[*file].zipFile = qtrue;
+						fsh[*file].zipFilePos = pakFile->pos;
+						fsh[*file].zipFileLen = pakFile->len;
 
+#ifdef __EMSCRIPTEN__
+						fsh[*file].zipEntryOpened = qfalse;
+#else
 						// set the file position in the zip file (also sets the current file info)
 						unzSetOffset(fsh[*file].handleFiles.file.z, pakFile->pos);
 
 						// open the file in the zip
 						unzOpenCurrentFile(fsh[*file].handleFiles.file.z);
-
-#if 0
-						zfi = (unz_s *)fsh[*file].handleFiles.file.z;
-						// in case the file was new
-						temp = zfi->filestream;
-						// set the file position in the zip file (also sets the current file info)
-						unzSetOffset(pak->handle, pakFile->pos);
-						// copy the file info into the unzip structure
-						Com_Memcpy( zfi, pak->handle, sizeof(unz_s) );
-						// we copy this back into the structure
-						zfi->filestream = temp;
-						// open the file in the zip
-						unzOpenCurrentFile( fsh[*file].handleFiles.file.z );
+						fsh[*file].zipEntryOpened = qtrue;
 #endif
-						fsh[*file].zipFilePos = pakFile->pos;
-						fsh[*file].zipFileLen = pakFile->len;
 
 						if ( fs_debug->integer ) {
 							Com_Printf( "FS_FOpenFileRead: %s (found in '%s')\n",
@@ -1712,6 +1991,7 @@ int FS_Read( void *buffer, int len, fileHandle_t f ) {
 		}
 		return len;
 	} else {
+		FS_EnsureZipEntryOpened(f);
 		return unzReadCurrentFile(fsh[f].handleFiles.file.z, buffer, len);
 	}
 }
@@ -1832,12 +2112,16 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 				if ( remainder == currentPosition ) {
 					return offset;
 				}
-				unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
-				unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+				if ( fsh[f].zipEntryOpened ) {
+					unzCloseCurrentFile(fsh[f].handleFiles.file.z);
+					fsh[f].zipEntryOpened = qfalse;
+				}
+				FS_EnsureZipEntryOpened(f);
 				//fallthrough
 
 			case FS_SEEK_END:
 			case FS_SEEK_CUR:
+				FS_EnsureZipEntryOpened(f);
 				while( remainder > PK3_SEEK_BUFFER_SIZE ) {
 					FS_Read( buffer, PK3_SEEK_BUFFER_SIZE, f );
 					remainder -= PK3_SEEK_BUFFER_SIZE;
@@ -2129,7 +2413,7 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 
 	fs_numHeaderLongs = 0;
 
-	uf = unzOpen(zipfile);
+	uf = FS_UnzOpen(zipfile);
 	err = unzGetGlobalInfo (uf,&gi);
 
 	if (err != UNZ_OK)
@@ -3561,6 +3845,59 @@ void FS_LoadReflists( void ) {
 	}
 }
 
+#ifdef __EMSCRIPTEN__
+static void WasmPK3_InitManifest(const char *gameName) {
+	if (!g_wasmPk3Initialized) {
+		char manifestBuf[8192];
+		manifestBuf[0] = '\0';
+		int count = wasm_js_fetch_manifest(manifestBuf, sizeof(manifestBuf));
+		if (count > 0 && manifestBuf[0]) {
+			char *line = manifestBuf;
+			while (line && *line && g_numWasmPk3Archives < 32) {
+				char *nextLine = strchr(line, '\n');
+				if (nextLine) *nextLine++ = '\0';
+				char name[64];
+				unsigned long size = 0, cd_offset = 0, cd_size = 0;
+				if (sscanf(line, "%63[^|]|%lu|%lu|%lu", name, &size, &cd_offset, &cd_size) == 4 && size > 0) {
+					WasmPk3Archive *arch = &g_wasmPk3Archives[g_numWasmPk3Archives++];
+					Com_Memset(arch, 0, sizeof(*arch));
+					Q_strncpyz(arch->name, name, sizeof(arch->name));
+					arch->size = size;
+					unsigned long tail_offset = cd_offset;
+					if (size - tail_offset < 2048) {
+						tail_offset = (size > 2048) ? (size - 2048) : 0;
+					}
+					arch->cd_offset = tail_offset;
+					arch->cd_size = size - tail_offset;
+					arch->cd_data = (unsigned char *)malloc(arch->cd_size);
+					if (arch->cd_data) {
+						int fetched = wasm_js_fetch_range(arch->name, (int)arch->cd_offset, (int)(arch->size - 1), arch->cd_data);
+						if (fetched > 0) {
+							g_jkPk3BytesTransferred += fetched;
+							g_jkPk3RangeRequests += 1;
+						}
+					}
+					arch->num_chunks = (arch->size + WASM_PK3_CHUNK_SIZE - 1) / WASM_PK3_CHUNK_SIZE;
+					arch->chunks = (unsigned char **)calloc(arch->num_chunks, sizeof(unsigned char *));
+				}
+				line = nextLine;
+			}
+		}
+		g_wasmPk3Initialized = qtrue;
+	}
+
+	for (int i = 0; i < g_numWasmPk3Archives; i++) {
+		char *ospath = FS_BuildOSPath(fs_basepath->string, gameName, g_wasmPk3Archives[i].name);
+		FS_CreatePath(ospath);
+		FILE *fp = fopen(ospath, "rb");
+		if (!fp) {
+			fp = fopen(ospath, "wb");
+		}
+		if (fp) fclose(fp);
+	}
+}
+#endif
+
 void FS_Startup( const char *gameName ) {
 	const char *homePath;
 
@@ -3583,6 +3920,10 @@ void FS_Startup( const char *gameName ) {
 	fs_dirbeforepak = Cvar_Get("fs_dirbeforepak", "0", CVAR_INIT|CVAR_PROTECTED, "Prioritize directories before paks if not pure" );
 
 	fs_forcegame = Cvar_Get ("fs_forcegame", "", CVAR_INIT, "Folder to use for overriding of fs_game (can not be set by the server)." );
+
+#ifdef __EMSCRIPTEN__
+	WasmPK3_InitManifest( gameName );
+#endif
 
 	// add search path elements in reverse priority order (lowest priority first)
 	if (fs_cdpath->string[0]) {
@@ -4108,6 +4449,12 @@ restart if necessary
 =================
 */
 qboolean FS_ConditionalRestart( int checksumFeed ) {
+#ifdef __EMSCRIPTEN__
+	if ( !fs_gamedirvar->modified ) {
+		fs_checksumFeed = checksumFeed;
+		return qfalse;
+	}
+#endif
 	if( fs_gamedirvar->modified || checksumFeed != fs_checksumFeed ) {
 		FS_Restart( checksumFeed );
 		return qtrue;
@@ -4189,7 +4536,10 @@ int		FS_FOpenFileByMode( const char *qpath, fileHandle_t *f, fsMode_t mode ) {
 int		FS_FTell( fileHandle_t f ) {
 	int pos;
 	if (fsh[f].zipFile == qtrue) {
-		pos = unztell(fsh[f].handleFiles.file.z);
+		if (!fsh[f].zipEntryOpened) {
+			return 0;
+		}
+		pos = (int)unztell64(fsh[f].handleFiles.file.z);
 	} else {
 		pos = ftell(fsh[f].handleFiles.file.o);
 	}

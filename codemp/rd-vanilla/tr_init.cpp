@@ -211,7 +211,11 @@ cvar_t	*broadsword_dircap=0;
 Ghoul2 Insert End
 */
 
+#ifdef __EMSCRIPTEN__
+extern cvar_t *se_language;
+#else
 cvar_t *se_language;
+#endif
 
 cvar_t *r_aviMotionJpegQuality;
 cvar_t *r_screenshotJpegQuality;
@@ -325,6 +329,10 @@ void R_Splash()
 
 static void GLW_InitTextureCompression( void )
 {
+#ifdef __EMSCRIPTEN__
+	glConfig.textureCompression = TC_NONE;
+	return;
+#endif
 	bool newer_tc, old_tc;
 
 	// Check for available tc methods.
@@ -474,6 +482,7 @@ static void GLimp_InitExtensions( void )
 
 	// GL_EXT_texture_filter_anisotropic
 	glConfig.maxTextureFilterAnisotropy = 0;
+#ifndef __EMSCRIPTEN__
 	if ( ri.GL_ExtensionSupported( "GL_EXT_texture_filter_anisotropic" ) )
 	{
 		qglGetFloatv( GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &glConfig.maxTextureFilterAnisotropy );
@@ -494,6 +503,7 @@ static void GLimp_InitExtensions( void )
 		}
 	}
 	else
+#endif
 	{
 		Com_Printf ("...GL_EXT_texture_filter_anisotropic not found\n" );
 		ri.Cvar_Set( "r_ext_texture_filter_anisotropic_avail", "0" );
@@ -823,7 +833,9 @@ static void InitOpenGL( void )
 
 		// set default state
 		GL_SetDefaultState();
+#ifndef __EMSCRIPTEN__
 		R_Splash();	//get something on screen asap
+#endif
 	}
 	else
 	{
@@ -1340,7 +1352,9 @@ void GL_SetDefaultState( void )
 	//
 	glState.glStateBits = GLS_DEPTHTEST_DISABLE | GLS_DEPTHMASK_TRUE;
 
+#ifndef __EMSCRIPTEN__
 	qglPolygonMode (GL_FRONT_AND_BACK, GL_FILL);
+#endif
 	qglDepthMask( GL_TRUE );
 	qglDisable( GL_DEPTH_TEST );
 	qglEnable( GL_SCISSOR_TEST );
@@ -1581,27 +1595,53 @@ void R_Register( void )
 	r_DynamicGlowSoft					= ri.Cvar_Get( "r_DynamicGlowSoft",				"1",						CVAR_ARCHIVE_ND, "" );
 	r_DynamicGlowWidth					= ri.Cvar_Get( "r_DynamicGlowWidth",				"320",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_DynamicGlowHeight					= ri.Cvar_Get( "r_DynamicGlowHeight",				"240",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#ifdef __EMSCRIPTEN__
+	r_picmip							= ri.Cvar_Get( "r_picmip",							"3",						CVAR_ARCHIVE|CVAR_LATCH, "" );
+#else
 	r_picmip							= ri.Cvar_Get( "r_picmip",							"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
+#endif
 	ri.Cvar_CheckRange( r_picmip, 0, 16, qtrue );
 	r_colorMipLevels					= ri.Cvar_Get( "r_colorMipLevels",					"0",						CVAR_LATCH, "" );
+#ifdef __EMSCRIPTEN__
+	r_detailTextures					= ri.Cvar_Get( "r_detailtextures",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#else
 	r_detailTextures					= ri.Cvar_Get( "r_detailtextures",					"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#endif
 	r_texturebits						= ri.Cvar_Get( "r_texturebits",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_texturebitslm						= ri.Cvar_Get( "r_texturebitslm",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_overBrightBits					= ri.Cvar_Get( "r_overBrightBits",					"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#ifdef __EMSCRIPTEN__
+	r_mapOverBrightBits					= ri.Cvar_Get( "r_mapOverBrightBits",				"2",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#else
 	r_mapOverBrightBits					= ri.Cvar_Get( "r_mapOverBrightBits",				"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#endif
 	r_simpleMipMaps						= ri.Cvar_Get( "r_simpleMipMaps",					"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#ifdef __EMSCRIPTEN__
+	r_vertexLight						= ri.Cvar_Get( "r_vertexLight",					"1",						CVAR_ARCHIVE|CVAR_LATCH, "" );
+#else
 	r_vertexLight						= ri.Cvar_Get( "r_vertexLight",					"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
+#endif
 	r_uiFullScreen						= ri.Cvar_Get( "r_uifullscreen",					"0",						CVAR_NONE, "" );
+#ifdef __EMSCRIPTEN__
+	r_subdivisions						= ri.Cvar_Get( "r_subdivisions",					"20",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#else
 	r_subdivisions						= ri.Cvar_Get( "r_subdivisions",					"4",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
+#endif
 	ri.Cvar_CheckRange( r_subdivisions, 0, 80, qfalse );
 
 	r_fullbright						= ri.Cvar_Get( "r_fullbright",						"0",						CVAR_CHEAT, "" );
 	r_intensity							= ri.Cvar_Get( "r_intensity",						"1",						CVAR_LATCH, "" );
 	r_singleShader						= ri.Cvar_Get( "r_singleShader",					"0",						CVAR_CHEAT|CVAR_LATCH, "" );
 	r_lodCurveError						= ri.Cvar_Get( "r_lodCurveError",					"250",						CVAR_ARCHIVE_ND, "" );
+#ifdef __EMSCRIPTEN__
+	r_lodbias							= ri.Cvar_Get( "r_lodbias",						"2",						CVAR_ARCHIVE_ND, "" );
+	r_autolodscalevalue					= ri.Cvar_Get( "r_autolodscalevalue",				"0",						CVAR_ROM, "" );
+	r_flares							= ri.Cvar_Get( "r_flares",							"0",						CVAR_ARCHIVE_ND, "" );
+#else
 	r_lodbias							= ri.Cvar_Get( "r_lodbias",						"0",						CVAR_ARCHIVE_ND, "" );
 	r_autolodscalevalue					= ri.Cvar_Get( "r_autolodscalevalue",				"0",						CVAR_ROM, "" );
 	r_flares							= ri.Cvar_Get( "r_flares",							"1",						CVAR_ARCHIVE_ND, "" );
+#endif
 
 	r_znear								= ri.Cvar_Get( "r_znear",							"4",						CVAR_ARCHIVE_ND, "" );
 	ri.Cvar_CheckRange( r_znear, 0.001f, 10, qfalse );
@@ -1609,18 +1649,30 @@ void R_Register( void )
 	r_fastsky							= ri.Cvar_Get( "r_fastsky",						"0",						CVAR_ARCHIVE_ND, "" );
 	r_inGameVideo						= ri.Cvar_Get( "r_inGameVideo",					"1",						CVAR_ARCHIVE_ND, "" );
 	r_drawSun							= ri.Cvar_Get( "r_drawSun",						"0",						CVAR_ARCHIVE_ND, "" );
+#ifdef __EMSCRIPTEN__
+	r_dynamiclight						= ri.Cvar_Get( "r_dynamiclight",					"0",						CVAR_ARCHIVE, "" );
+#else
 	r_dynamiclight						= ri.Cvar_Get( "r_dynamiclight",					"1",						CVAR_ARCHIVE, "" );
+#endif
 	// rjr - removed for hacking
 //	r_dlightBacks						= ri.Cvar_Get( "r_dlightBacks",					"1",						CVAR_CHEAT, "" );
 	r_finish							= ri.Cvar_Get( "r_finish",							"0",						CVAR_ARCHIVE_ND, "" );
+#ifdef __EMSCRIPTEN__
+	r_textureMode						= ri.Cvar_Get( "r_textureMode",					"GL_NEAREST_MIPMAP_NEAREST",	CVAR_ARCHIVE, "" );
+#else
 	r_textureMode						= ri.Cvar_Get( "r_textureMode",					"GL_LINEAR_MIPMAP_NEAREST",	CVAR_ARCHIVE, "" );
+#endif
 	r_markcount							= ri.Cvar_Get( "r_markcount",						"100",						CVAR_ARCHIVE_ND, "" );
 	r_gamma								= ri.Cvar_Get( "r_gamma",							"1",						CVAR_ARCHIVE_ND, "" );
 	r_facePlaneCull						= ri.Cvar_Get( "r_facePlaneCull",					"1",						CVAR_ARCHIVE_ND, "" );
 	r_cullRoofFaces						= ri.Cvar_Get( "r_cullRoofFaces",					"0",						CVAR_CHEAT, "" ); //attempted smart method of culling out upwards facing surfaces on roofs for automap shots -rww
 	r_roofCullCeilDist					= ri.Cvar_Get( "r_roofCullCeilDist",				"256",						CVAR_CHEAT, "" ); //attempted smart method of culling out upwards facing surfaces on roofs for automap shots -rww
 	r_roofCullFloorDist					= ri.Cvar_Get( "r_roofCeilFloorDist",				"128",						CVAR_CHEAT, "" ); //attempted smart method of culling out upwards facing surfaces on roofs for automap shots -rww
+#ifdef __EMSCRIPTEN__
+	r_primitives						= ri.Cvar_Get( "r_primitives",						"2",						CVAR_ARCHIVE_ND, "" );
+#else
 	r_primitives						= ri.Cvar_Get( "r_primitives",						"0",						CVAR_ARCHIVE_ND, "" );
+#endif
 	ri.Cvar_CheckRange( r_primitives, MIN_PRIMITIVES, MAX_PRIMITIVES, qtrue );
 	r_ambientScale						= ri.Cvar_Get( "r_ambientScale",					"0.6",						CVAR_CHEAT, "" );
 	r_directedScale						= ri.Cvar_Get( "r_directedScale",					"1",						CVAR_CHEAT, "" );
@@ -1631,7 +1683,11 @@ void R_Register( void )
 	r_debugLight						= ri.Cvar_Get( "r_debuglight",						"0",						CVAR_TEMP, "" );
 	r_debugSort							= ri.Cvar_Get( "r_debugSort",						"0",						CVAR_CHEAT, "" );
 	r_dlightStyle						= ri.Cvar_Get( "r_dlightStyle",					"1",						CVAR_TEMP, "" );
+#ifdef __EMSCRIPTEN__
+	r_surfaceSprites					= ri.Cvar_Get( "r_surfaceSprites",					"0",						CVAR_ARCHIVE_ND, "" );
+#else
 	r_surfaceSprites					= ri.Cvar_Get( "r_surfaceSprites",					"1",						CVAR_ARCHIVE_ND, "" );
+#endif
 	r_surfaceWeather					= ri.Cvar_Get( "r_surfaceWeather",					"0",						CVAR_TEMP, "" );
 	r_windSpeed							= ri.Cvar_Get( "r_windSpeed",						"0",						CVAR_NONE, "" );
 	r_windAngle							= ri.Cvar_Get( "r_windAngle",						"0",						CVAR_NONE, "" );
@@ -1642,7 +1698,11 @@ void R_Register( void )
 	r_windPointY						= ri.Cvar_Get( "r_windPointY",						"0",						CVAR_NONE, "" );
 	r_nocurves							= ri.Cvar_Get( "r_nocurves",						"0",						CVAR_CHEAT, "" );
 	r_drawworld							= ri.Cvar_Get( "r_drawworld",						"1",						CVAR_CHEAT, "" );
+#ifdef __EMSCRIPTEN__
+	r_drawfog							= ri.Cvar_Get( "r_drawfog",						"0",						CVAR_CHEAT, "" );
+#else
 	r_drawfog							= ri.Cvar_Get( "r_drawfog",						"2",						CVAR_CHEAT, "" );
+#endif
 	r_lightmap							= ri.Cvar_Get( "r_lightmap",						"0",						CVAR_CHEAT, "" );
 	r_portalOnly						= ri.Cvar_Get( "r_portalOnly",						"0",						CVAR_CHEAT, "" );
 	r_skipBackEnd						= ri.Cvar_Get( "r_skipBackEnd",					"0",						CVAR_CHEAT, "" );
@@ -1666,8 +1726,13 @@ void R_Register( void )
 	r_offsetFactor						= ri.Cvar_Get( "r_offsetfactor",					"-1",						CVAR_CHEAT, "" );
 	r_offsetUnits						= ri.Cvar_Get( "r_offsetunits",					"-2",						CVAR_CHEAT, "" );
 	r_lockpvs							= ri.Cvar_Get( "r_lockpvs",						"0",						CVAR_CHEAT, "" );
+#ifdef __EMSCRIPTEN__
+	r_noportals							= ri.Cvar_Get( "r_noportals",						"1",						CVAR_CHEAT, "" );
+	r_shadows							= ri.Cvar_Get( "cg_shadows",						"0",						CVAR_NONE, "" );
+#else
 	r_noportals							= ri.Cvar_Get( "r_noportals",						"0",						CVAR_CHEAT, "" );
 	r_shadows							= ri.Cvar_Get( "cg_shadows",						"1",						CVAR_NONE, "" );
+#endif
 	r_shadowRange						= ri.Cvar_Get( "r_shadowRange",					"1000",						CVAR_NONE, "" );
 	r_marksOnTriangleMeshes				= ri.Cvar_Get( "r_marksOnTriangleMeshes",			"0",						CVAR_ARCHIVE_ND, "" );
 	r_aspectCorrectFonts				= ri.Cvar_Get( "r_aspectCorrectFonts",				"0",						CVAR_ARCHIVE, "" );
@@ -1899,9 +1964,11 @@ Touch all images to make sure they are resident
 */
 void RE_EndRegistration( void ) {
 	R_IssuePendingRenderCommands();
+#ifndef __EMSCRIPTEN__
 	if (!ri.Sys_LowPhysicalMemory()) {
 		RB_ShowImages();
 	}
+#endif
 }
 
 void RE_GetLightStyle(int style, color4ub_t color)
@@ -2161,4 +2228,14 @@ Q_EXPORT refexport_t* QDECL GetRefAPI( int apiVersion, refimport_t *rimp ) {
 	return &re;
 }
 
+#ifdef __EMSCRIPTEN__
+GLAPI void GLAPIENTRY glCallList( GLuint list ) { (void)list; }
+GLAPI void GLAPIENTRY glDeleteLists( GLuint list, GLsizei range ) { (void)list; (void)range; }
+GLAPI GLuint GLAPIENTRY glGenLists( GLsizei range ) { (void)range; return 0; }
+GLAPI void GLAPIENTRY glNewList( GLuint list, GLenum mode ) { (void)list; (void)mode; }
+GLAPI void GLAPIENTRY glEndList( void ) {}
+GLAPI void GLAPIENTRY glArrayElement( GLint i ) { (void)i; }
+#endif
+
 } //extern "C"
+

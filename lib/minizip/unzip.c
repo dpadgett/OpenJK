@@ -627,7 +627,11 @@ local unzFile unzOpenInternal (const void *path,
     if (us.filestream==NULL)
         return NULL;
 
+#ifdef __EMSCRIPTEN__
+    central_pos = 0;
+#else
     central_pos = unz64local_SearchCentralDir64(&us.z_filefunc,us.filestream);
+#endif
     if (central_pos)
     {
         uLong uS;

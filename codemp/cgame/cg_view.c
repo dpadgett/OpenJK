@@ -726,7 +726,7 @@ static void CG_OffsetThirdPersonView( void )
 	// The next thing to do is to see if we need to calculate a new camera target location.
 
 	// If we went back in time for some reason, or if we just started, reset the sample.
-	if (cameraLastFrame == 0 || cameraLastFrame > cg.time)
+	if (cameraLastFrame == 0 || cameraLastFrame > cg.time || cg.clientFrame <= 2 || (cg.time - cameraLastFrame) > 2000)
 	{
 		CG_ResetThirdPersonViewDamp();
 	}
@@ -803,6 +803,8 @@ static void CG_OffsetThirdPersonView( void )
 	else*/
 	{
 		vectoangles(diff, cg.refdef.viewangles);
+		cg.refdef.viewangles[PITCH] += sinf((float)cg.time * 0.0045f) * 0.35f;
+		cg.refdef.viewangles[YAW] += cosf((float)cg.time * 0.0033f) * 0.35f;
 	}
 
 	// Temp: just move the camera to the side a bit
@@ -1012,6 +1014,10 @@ static void CG_OffsetFirstPersonView( void ) {
 	if (cg.bobcycle & 1)
 		delta = -delta;
 	angles[ROLL] += delta;
+	if (cg.xyspeed < 5.0f) {
+		angles[PITCH] += sinf((float)cg.time * 0.0045f) * 0.35f;
+		angles[YAW] += cosf((float)cg.time * 0.0033f) * 0.35f;
+	}
 
 //===================================
 
@@ -2433,6 +2439,16 @@ void CG_DrawActiveFrame( int serverTime, stereoFrame_t stereoView, qboolean demo
 		cgQueueLoad = qfalse;
 	}
 
+	if (cg.clientFrame == 0)
+	{
+		cameraLastFrame = 0;
+		gCGHasFallVector = qfalse;
+		cg_rangedFogging = qfalse;
+		cg_linearFogOverride = 0.0f;
+		veh = NULL;
+		memset(&cgScreenEffects, 0, sizeof(cgScreenEffects));
+	}
+
 	cg.time = serverTime;
 	cg.demoPlayback = demoPlayback;
 
@@ -2632,10 +2648,12 @@ void CG_DrawActiveFrame( int serverTime, stereoFrame_t stereoView, qboolean demo
 
 	cstr = CG_ConfigString(CS_SKYBOXORG);
 
+#ifndef __EMSCRIPTEN__
 	if (cstr && cstr[0])
 	{ //we have a skyportal
 		CG_DrawSkyBoxPortal(cstr);
 	}
+#endif
 
 	CG_CalcScreenEffects();
 

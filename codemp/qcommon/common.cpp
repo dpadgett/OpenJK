@@ -317,6 +317,8 @@ void NORETURN QDECL Com_Error( int code, const char *fmt, ... ) {
 		Cvar_Set("com_errorMessage", com_errorMessage);
 	}
 
+	Com_Printf( "Com_Error(code=%d): %s\n", code, com_errorMessage );
+
 	if ( code == ERR_DISCONNECT || code == ERR_SERVERDISCONNECT || code == ERR_DROP || code == ERR_NEED_CD ) {
 		throw code;
 	} else {
@@ -1271,7 +1273,11 @@ void Com_Init( char *commandLine ) {
 		com_affinity = Cvar_Get( "com_affinity", "0", CVAR_ARCHIVE_ND );
 		com_busyWait = Cvar_Get( "com_busyWait", "0", CVAR_ARCHIVE_ND );
 
+#ifdef __EMSCRIPTEN__
+		com_bootlogo = Cvar_Get( "com_bootlogo", "0", CVAR_ARCHIVE_ND, "Show intro movies" );
+#else
 		com_bootlogo = Cvar_Get( "com_bootlogo", "1", CVAR_ARCHIVE_ND, "Show intro movies" );
+#endif
 
 		com_timestamps = Cvar_Get( "com_timestamps", "1", CVAR_ARCHIVE_ND, "Show timestamps in terminal and qconsole.log" );
 
@@ -1415,19 +1421,39 @@ Com_ModifyMsec
 int Com_ModifyMsec( int msec ) {
 	int		clampTime;
 
+	if ( msec < 0 ) {
+		msec = 0;
+	}
+#ifdef __EMSCRIPTEN__
+	extern qboolean g_jkJustResumed;
+	if ( g_jkJustResumed ) {
+		g_jkJustResumed = qfalse;
+		if ( msec < 100 ) {
+			msec = 100;
+		}
+	}
+	if ( msec > 500 ) {
+		msec = 500;
+	}
+#endif
+
 	//
 	// modify time for debugging values
 	//
 	if ( com_fixedtime->integer ) {
 		msec = com_fixedtime->integer;
 	} else if ( com_timescale->value ) {
-		msec *= com_timescale->value;
+		static float fracCarry = 0.0f;
+		float scaled = (float)msec * com_timescale->value + fracCarry;
+		int whole = (int)scaled;
+		fracCarry = scaled - (float)whole;
+		msec = whole;
 	} else if (com_cameraMode->integer) {
 		msec *= com_timescale->value;
 	}
 
 	// don't let it scale below 1 msec
-	if ( msec < 1 && com_timescale->value) {
+	if ( msec < 1 && com_timescale->value >= 1.0f ) {
 		msec = 1;
 	}
 
@@ -1548,6 +1574,7 @@ void Com_Frame( void ) {
 		else
 			minMsec = 1;
 
+#ifndef __EMSCRIPTEN__
 		timeVal = Com_TimeVal(minMsec);
 		do {
 			// Busy sleep the last millisecond for better timeout precision
@@ -1556,6 +1583,7 @@ void Com_Frame( void ) {
 			else
 				NET_Sleep(timeVal - 1);
 		} while( (timeVal = Com_TimeVal(minMsec)) != 0 );
+#endif
 		IN_Frame();
 
 		lastTime = com_frameTime;

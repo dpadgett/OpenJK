@@ -34,6 +34,7 @@ static qboolean mouseActive = qfalse;
 
 static cvar_t *in_mouse             = NULL;
 static cvar_t *in_nograb;
+static cvar_t *in_InteractiveMode   = NULL;
 
 cvar_t *in_joystick          		= NULL;
 static cvar_t *in_joystickThreshold = NULL;
@@ -627,6 +628,11 @@ void IN_Init( void *windowData )
 	// mouse variables
 	in_mouse = Cvar_Get( "in_mouse", "1", CVAR_ARCHIVE );
 	in_nograb = Cvar_Get( "in_nograb", "0", CVAR_ARCHIVE_ND );
+#ifdef __EMSCRIPTEN__
+	in_InteractiveMode = Cvar_Get( "in_InteractiveMode", "0", CVAR_TEMP );
+#else
+	in_InteractiveMode = Cvar_Get( "in_InteractiveMode", "1", CVAR_TEMP );
+#endif
 
 	SDL_StartTextInput( );
 
@@ -926,7 +932,9 @@ static void IN_ProcessEvents( void )
 					case SDL_WINDOWEVENT_FOCUS_LOST:
 					{
 						Cvar_SetValue( "com_unfocused", 1 );
+#ifndef __EMSCRIPTEN__
 						SNDDMA_Activate( qfalse );
+#endif
 						break;
 					}
 
@@ -1158,7 +1166,11 @@ void IN_Frame (void) {
 	// If not DISCONNECTED (main menu) or ACTIVE (in game), we're loading
 	loading = (qboolean)( cls.state != CA_DISCONNECTED && cls.state != CA_ACTIVE );
 
-	if( !cls.glconfig.isFullscreen && ( Key_GetCatcher( ) & KEYCATCH_CONSOLE ) )
+	if( in_InteractiveMode && !in_InteractiveMode->integer )
+	{
+		IN_DeactivateMouse( );
+	}
+	else if( !cls.glconfig.isFullscreen && ( Key_GetCatcher( ) & KEYCATCH_CONSOLE ) )
 	{
 		// Console is down in windowed mode
 		IN_DeactivateMouse( );

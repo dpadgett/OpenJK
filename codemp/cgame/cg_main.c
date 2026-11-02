@@ -2302,6 +2302,9 @@ void CG_LoadHudMenu()
 
 	Menu_Reset();
 
+	trap->PC_RemoveAllGlobalDefines();
+	trap->PC_LoadGlobalDefines( "ui/jamp/menudef.h" );
+
 	hudSet = cg_hudFiles.string;
 	if (hudSet[0] == '\0')
 	{
@@ -2566,7 +2569,11 @@ Ghoul2 Insert End
 	// check version
 	s = CG_ConfigString( CS_GAME_VERSION );
 	if ( strcmp( s, GAME_VERSION ) ) {
+#ifdef __EMSCRIPTEN__
+		trap->Print( "Note: demo CS_GAME_VERSION is '%s' (client '%s')\n", s, GAME_VERSION );
+#else
 		trap->Error( ERR_DROP, "Client/Server game mismatch: %s/%s", GAME_VERSION, s );
+#endif
 	}
 
 	s = CG_ConfigString( CS_LEVEL_START_TIME );

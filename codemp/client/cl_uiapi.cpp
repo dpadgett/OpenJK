@@ -41,6 +41,7 @@ static vm_t *uivm; // ui vm, valid for legacy and new api
 //
 
 void UIVM_Init( qboolean inGameLoad ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_INIT, inGameLoad );
 		return;
@@ -51,6 +52,7 @@ void UIVM_Init( qboolean inGameLoad ) {
 }
 
 void UIVM_Shutdown( void ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_SHUTDOWN );
 		VM_Call( uivm, UI_MENU_RESET );
@@ -63,6 +65,7 @@ void UIVM_Shutdown( void ) {
 }
 
 void UIVM_KeyEvent( int key, qboolean down ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_KEY_EVENT, key, down );
 		return;
@@ -73,6 +76,7 @@ void UIVM_KeyEvent( int key, qboolean down ) {
 }
 
 void UIVM_MouseEvent( int dx, int dy ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_MOUSE_EVENT, dx, dy );
 		return;
@@ -83,6 +87,7 @@ void UIVM_MouseEvent( int dx, int dy ) {
 }
 
 void UIVM_Refresh( int realtime ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_REFRESH, realtime );
 		return;
@@ -93,6 +98,7 @@ void UIVM_Refresh( int realtime ) {
 }
 
 qboolean UIVM_IsFullscreen( void ) {
+	if ( !uivm ) return qfalse;
 	if ( uivm->isLegacy ) {
 		return (qboolean)VM_Call( uivm, UI_IS_FULLSCREEN );
 	}
@@ -102,6 +108,7 @@ qboolean UIVM_IsFullscreen( void ) {
 }
 
 void UIVM_SetActiveMenu( uiMenuCommand_t menu ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_SET_ACTIVE_MENU, menu );
 		return;
@@ -112,6 +119,7 @@ void UIVM_SetActiveMenu( uiMenuCommand_t menu ) {
 }
 
 qboolean UIVM_ConsoleCommand( int realTime ) {
+	if ( !uivm ) return qfalse;
 	if ( uivm->isLegacy ) {
 		return (qboolean)VM_Call( uivm, UI_CONSOLE_COMMAND, realTime );
 	}
@@ -120,6 +128,7 @@ qboolean UIVM_ConsoleCommand( int realTime ) {
 	return uie->ConsoleCommand( realTime );
 }
 void UIVM_DrawConnectScreen( qboolean overlay ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_DRAW_CONNECT_SCREEN, overlay );
 		return;

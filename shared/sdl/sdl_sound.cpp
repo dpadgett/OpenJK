@@ -42,6 +42,10 @@ cvar_t *s_sdlMixSamps;
 /* The audio callback. All the magic happens here. */
 static int dmapos = 0;
 static int dmasize = 0;
+#ifdef __EMSCRIPTEN__
+static int s_lastAudioCallbackMs = 0;
+static int s_lastDmaUpdateMs = 0;
+#endif
 
 /*
 ===============
@@ -50,6 +54,10 @@ SNDDMA_AudioCallback
 */
 static void SNDDMA_AudioCallback(void *userdata, Uint8 *stream, int len)
 {
+#ifdef __EMSCRIPTEN__
+	s_lastAudioCallbackMs = Sys_Milliseconds();
+	s_lastDmaUpdateMs = s_lastAudioCallbackMs;
+#endif
 	int pos = (dmapos * (dma.samplebits/8));
 	if (pos >= dmasize)
 		dmapos = pos = 0;
@@ -195,6 +203,9 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz)
 		desired.samples = s_sdlDevSamps->value;
 	else
 	{
+#ifdef __EMSCRIPTEN__
+		desired.samples = 4096;
+#else
 		// just pick a sane default.
 		if (desired.freq <= 11025)
 			desired.samples = 256;
@@ -204,6 +215,7 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz)
 			desired.samples = 1024;
 		else
 			desired.samples = 2048;  // (*shrug*)
+#endif
 	}
 
 	desired.channels = (int) s_sdlChannels->value;
@@ -263,6 +275,26 @@ SNDDMA_GetDMAPos
 */
 int SNDDMA_GetDMAPos(void)
 {
+#ifdef __EMSCRIPTEN__
+	if (snd_inited && dma.samples > 0 && dma.speed > 0 && dma.channels > 0) {
+		int now = Sys_Milliseconds();
+		if (now - s_lastAudioCallbackMs > 80) {
+			if (s_lastDmaUpdateMs <= 0) {
+				s_lastDmaUpdateMs = now;
+			}
+			int dt = now - s_lastDmaUpdateMs;
+			if (dt > 0) {
+				if (dt > 250) dt = 250;
+				int advance = (dt * dma.speed * dma.channels) / 1000;
+				advance &= ~(dma.channels - 1);
+				if (advance > 0) {
+					dmapos = (dmapos + advance) % dma.samples;
+					s_lastDmaUpdateMs = now;
+				}
+			}
+		}
+	}
+#endif
 	return dmapos;
 }
 

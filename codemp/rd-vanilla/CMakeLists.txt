@@ -127,12 +127,27 @@ list(APPEND MPVanillaRendererLibraries          ${ZLIB_LIBRARIES})
 list(APPEND MPVanillaRendererIncludeDirectories ${MINIZIP_INCLUDE_DIRS})
 list(APPEND MPVanillaRendererLibraries          ${MINIZIP_LIBRARIES})
 
-find_package(OpenGL REQUIRED)
-set(MPVanillaRendererIncludeDirectories ${MPVanillaRendererIncludeDirectories} ${OPENGL_INCLUDE_DIR})
-set(MPVanillaRendererLibraries ${MPVanillaRendererLibraries} ${OPENGL_LIBRARIES})
+if(NOT EMSCRIPTEN)
+	find_package(OpenGL REQUIRED)
+	set(MPVanillaRendererIncludeDirectories ${MPVanillaRendererIncludeDirectories} ${OPENGL_INCLUDE_DIR})
+	set(MPVanillaRendererLibraries ${MPVanillaRendererLibraries} ${OPENGL_LIBRARIES})
+else()
+	set(MPVanillaRendererIncludeDirectories ${MPVanillaRendererIncludeDirectories} "${OpenJKLibDir}/SDL2/include")
+	list(REMOVE_ITEM MPVanillaRendererFiles
+		"${MPDir}/rd-vanilla/tr_subs.cpp"
+		"${MPDir}/qcommon/matcomp.cpp"
+		"${MPDir}/qcommon/q_shared.cpp"
+		${SharedCommonFiles}
+		${SharedCommonSafeFiles}
+	)
+endif()
 
 set(MPVanillaRendererIncludeDirectories ${MPVanillaRendererIncludeDirectories} ${OpenJKLibDir})
-add_library(${MPVanillaRenderer} SHARED ${MPVanillaRendererFiles})
+if(EMSCRIPTEN)
+	add_library(${MPVanillaRenderer} STATIC ${MPVanillaRendererFiles})
+else()
+	add_library(${MPVanillaRenderer} SHARED ${MPVanillaRendererFiles})
+endif()
 
 if(NOT MSVC)
 	# remove "lib" prefix for .so/.dylib files

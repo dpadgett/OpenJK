@@ -357,7 +357,7 @@ if(BuildMPEngine)
 
 	#    Dependencies
 
-	if (NOT WIN32)
+	if (NOT WIN32 AND NOT EMSCRIPTEN)
 		# OpenGL
 		find_package(OpenGL REQUIRED)
 		set(MPEngineIncludeDirectories ${MPEngineIncludeDirectories} ${OPENGL_INCLUDE_DIR})
@@ -381,7 +381,12 @@ if(BuildMPEngine)
 		endif(UseInternalOpenAL)
 	endif()
 
-	if(UseInternalSDL2)
+	if(EMSCRIPTEN)
+		set(MPEngineIncludeDirectories
+			${MPEngineIncludeDirectories}
+			${OpenJKLibDir}/SDL2/include
+			)
+	elseif(UseInternalSDL2)
 		if(CMAKE_SIZEOF_VOID_P EQUAL 4)
 			set(MPEngineLibraries
 				${MPEngineLibraries}
@@ -401,12 +406,17 @@ if(BuildMPEngine)
 			${OpenJKLibDir}/SDL2/include
 			)
 	else()
-		find_package(SDL2 REQUIRED CONFIG)
+		find_package(SDL2 CONFIG QUIET)
 		if (TARGET SDL2::SDL2)
 			set(SDL2_INCLUDE_DIRS "")
 			set(SDL2_LIBRARIES SDL2::SDL2)
+		elseif(SDL2_INCLUDE_DIR AND SDL2_LIBRARY)
+			set(SDL2_INCLUDE_DIRS "${SDL2_INCLUDE_DIR}")
+			set(SDL2_LIBRARIES "${SDL2_LIBRARY}")
+		else()
+			find_package(SDL2 REQUIRED CONFIG)
 		endif()
-		string(STRIP ${SDL2_LIBRARIES} SDL2_LIBRARIES)
+		string(STRIP "${SDL2_LIBRARIES}" SDL2_LIBRARIES)
 		set(MPEngineIncludeDirectories ${MPEngineIncludeDirectories} ${SDL2_INCLUDE_DIRS})
 		set(MPEngineLibraries ${MPEngineLibraries} ${SDL2_LIBRARIES})
 	endif()
@@ -544,6 +554,12 @@ if(BuildMPEngine)
 			"${SharedDir}/sys/sys_win32.cpp"
 			"${SharedDir}/sys/con_passive.cpp"
 			)
+	elseif(EMSCRIPTEN)
+		set(MPEngineSysFiles
+			${MPEngineSysFiles}
+			"${SharedDir}/sys/sys_unix.cpp"
+			"${SharedDir}/sys/con_passive.cpp"
+			)
 	else(WIN32)
 		set(MPEngineSysFiles
 			${MPEngineSysFiles}
@@ -617,7 +633,14 @@ if(BuildMPEngine)
 
 	set_target_properties(${MPEngine} PROPERTIES INCLUDE_DIRECTORIES "${MPEngineIncludeDirectories}")
 	set_target_properties(${MPEngine} PROPERTIES PROJECT_LABEL "MP Client")
-	target_link_libraries(${MPEngine} ${MPEngineLibraries})
+	if(EMSCRIPTEN)
+		set_target_properties(${MPEngine} PROPERTIES OUTPUT_NAME "openjk" SUFFIX ".js")
+		target_link_libraries(${MPEngine} ${MPEngineLibraries} ${MPVanillaRenderer} ${MPCGame} ${MPUI} ${JPEG_LIBRARIES} ${PNG_LIBRARIES} ${ZLIB_LIBRARIES} ${MINIZIP_LIBRARIES})
+		target_compile_options(${MPEngine} PRIVATE -sUSE_SDL=2)
+		set_target_properties(${MPEngine} PROPERTIES LINK_FLAGS "--profiling-funcs -sUSE_SDL=2 -sASYNCIFY=1 -sASYNCIFY_ONLY=[] -sLEGACY_GL_EMULATION=1 -sGL_FFP_ONLY=1 -sGL_UNSAFE_OPTS=0 -sALLOW_MEMORY_GROWTH=1 -sINITIAL_MEMORY=268435456 -sSTACK_SIZE=5242880 -sDISABLE_EXCEPTION_CATCHING=0 -sEXPORTED_RUNTIME_METHODS=ccall,cwrap,UTF8ToString,stringToUTF8,FS,HEAPU8,Asyncify -sEXPORTED_FUNCTIONS=_main,_malloc,_free,_JK_DemoSetPaused,_JK_DemoPause,_JK_DemoResume,_JK_DemoTogglePaused,_JK_DemoIsPaused,_JK_DemoSetSpeed,_JK_DemoGetSpeed,_JK_DemoSetMuted,_JK_DemoMute,_JK_DemoUnmute,_JK_DemoIsMuted,_JK_DemoSetVolume,_JK_DemoGetVolume,_JK_DemoLoad,_JK_DemoGetState,_JK_DemoIsPlaying,_JK_DemoIsReady,_JK_DemoIsCompleted,_JK_DemoHasEnded,_JK_DemoGetCompletedCount,_JK_DemoGetServerTime,_JK_DemoGetRealtime,_JK_DemoGetFrameCount,_JK_DemoGetName,_JK_DemoGetCurrentName,_JK_DemoGetMapName,_JK_DemoIsAudioActive,_JK_DemoGetAudioSamplesMixed,_JK_DemoGetPk3BytesTransferred,_JK_DemoGetPk3RangeRequests,_JK_DemoSetInteractive")
+	else()
+		target_link_libraries(${MPEngine} ${MPEngineLibraries})
+	endif()
 endif(BuildMPEngine)
 
 #        Dedicated Server (Engine) (jampded.exe)

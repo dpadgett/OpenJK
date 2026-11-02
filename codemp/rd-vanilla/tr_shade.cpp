@@ -177,20 +177,85 @@ static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 
 	// default is to use triangles if compiled vertex arrays are present
 	if ( primitives == 0 ) {
+#ifdef __EMSCRIPTEN__
+		primitives = 2;
+#else
 		if ( qglLockArraysEXT ) {
 			primitives = 2;
 		} else {
 			primitives = 1;
 		}
+#endif
 	}
 
 
 	if ( primitives == 2 ) {
+#ifdef __EMSCRIPTEN__
+		struct EmVert {
+			float xyz[3];
+			byte color[4];
+			float st0[2];
+			float st1[2];
+		};
+		static EmVert s_emVerts[SHADER_MAX_VERTEXES];
+		static unsigned short s_emIndexes[SHADER_MAX_INDEXES];
+		int nv = tess.numVertexes;
+		if ( nv > SHADER_MAX_VERTEXES ) {
+			nv = SHADER_MAX_VERTEXES;
+		}
+		int savedTMU = glState.currenttmu;
+		if ( savedTMU == 1 ) {
+			for ( int i = 0; i < nv; i++ ) {
+				s_emVerts[i].xyz[0] = tess.xyz[i][0];
+				s_emVerts[i].xyz[1] = tess.xyz[i][1];
+				s_emVerts[i].xyz[2] = tess.xyz[i][2];
+				memcpy( s_emVerts[i].color, tess.svars.colors[i], 4 );
+				s_emVerts[i].st0[0] = tess.svars.texcoords[0][i][0];
+				s_emVerts[i].st0[1] = tess.svars.texcoords[0][i][1];
+				s_emVerts[i].st1[0] = tess.svars.texcoords[1][i][0];
+				s_emVerts[i].st1[1] = tess.svars.texcoords[1][i][1];
+			}
+		} else {
+			for ( int i = 0; i < nv; i++ ) {
+				s_emVerts[i].xyz[0] = tess.xyz[i][0];
+				s_emVerts[i].xyz[1] = tess.xyz[i][1];
+				s_emVerts[i].xyz[2] = tess.xyz[i][2];
+				memcpy( s_emVerts[i].color, tess.svars.colors[i], 4 );
+				s_emVerts[i].st0[0] = tess.svars.texcoords[0][i][0];
+				s_emVerts[i].st0[1] = tess.svars.texcoords[0][i][1];
+			}
+		}
+		int ni = numIndexes;
+		if ( ni > SHADER_MAX_INDEXES ) {
+			ni = SHADER_MAX_INDEXES;
+		}
+		for ( int i = 0; i < ni; i++ ) {
+			s_emIndexes[i] = (unsigned short)indexes[i];
+		}
+		qglVertexPointer( 3, GL_FLOAT, sizeof( EmVert ), s_emVerts[0].xyz );
+		qglColorPointer( 4, GL_UNSIGNED_BYTE, sizeof( EmVert ), s_emVerts[0].color );
+		if ( savedTMU != 0 ) {
+			GL_SelectTexture( 0 );
+		}
+		qglTexCoordPointer( 2, GL_FLOAT, sizeof( EmVert ), s_emVerts[0].st0 );
+		if ( savedTMU == 1 ) {
+			GL_SelectTexture( 1 );
+			qglTexCoordPointer( 2, GL_FLOAT, sizeof( EmVert ), s_emVerts[0].st1 );
+		}
+		glDrawRangeElements( GL_TRIANGLES,
+						0,
+						(nv > 1 ? nv - 1 : 1),
+						ni,
+						GL_UNSIGNED_SHORT,
+						s_emIndexes );
+		return;
+#else
 		qglDrawElements( GL_TRIANGLES,
 						numIndexes,
 						GL_INDEX_TYPE,
 						indexes );
 		return;
+#endif
 	}
 
 	if ( primitives == 1 ) {
@@ -393,9 +458,11 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 
 	// this is an ugly hack to work around a GeForce driver
 	// bug with multitexture and clip planes
+#ifndef __EMSCRIPTEN__
 	if ( backEnd.viewParms.isPortal ) {
 		qglPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
 	}
+#endif
 
 	//
 	// base
@@ -426,7 +493,7 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 	//
 	// disable texturing on TEXTURE1, then select TEXTURE0
 	//
-	//qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
+	qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
 	qglDisable( GL_TEXTURE_2D );
 
 	GL_SelectTexture( 0 );
@@ -1715,9 +1782,13 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 			if ( (tess.shader == tr.distortionShader) ||
 				 (backEnd.currentEntity && (backEnd.currentEntity->e.renderfx & RF_DISTORTION)) )
 			{ //special distortion effect -rww
+#ifdef __EMSCRIPTEN__
+				continue;
+#else
 				//tr.screenImage should have been set for this specific entity before we got in here.
 				GL_Bind( tr.screenImage );
 				GL_Cull(CT_TWO_SIDED);
+#endif
 			}
 			else if ( pStage->bundle[0].vertexLightmap && ( r_vertexLight->integer && !r_uiFullScreen->integer ) && r_lightmap->integer )
 			{
