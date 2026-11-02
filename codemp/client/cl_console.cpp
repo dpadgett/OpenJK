@@ -436,6 +436,11 @@ void Con_CheckResize (void)
 	assert(SMALLCHAR_HEIGHT >= SMALLCHAR_WIDTH);
 
 	scale = ((con_scale->value > 0.0f) ? con_scale->value : 1.0f);
+#ifdef __EMSCRIPTEN__
+	if (cls.glconfig.vidWidth > 0 && cls.glconfig.vidWidth < SCREEN_WIDTH && con_scale->value <= 1.0f) {
+		scale *= (float)cls.glconfig.vidWidth / (float)SCREEN_WIDTH;
+	}
+#endif
 	charWidth = scale * SMALLCHAR_WIDTH;
 
 	if (charWidth < 1) {
@@ -723,7 +728,7 @@ Draws the last few lines of output transparently over the game top
 void Con_DrawNotify (void)
 {
 	int		x, v;
-	int		lineLimit = con.linewidth;
+	int		lineLimit = con.linewidth + 1 - (con_timestamps->integer == 2 ? CON_TIMESTAMP_LEN : 0);
 	conChar_t		*text;
 	int		i;
 	int		time;
@@ -760,7 +765,6 @@ void Con_DrawNotify (void)
 		if (con_timestamps->integer == 0 || con_timestamps->integer == 2) {
 			// don't show timestamps in the notify lines
 			text += CON_TIMESTAMP_LEN;
-			lineLimit -= CON_TIMESTAMP_LEN;
 		}
 
 		if (cl.snap.ps.pm_type != PM_INTERMISSION && Key_GetCatcher( ) & (KEYCATCH_UI | KEYCATCH_CGAME) ) {

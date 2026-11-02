@@ -244,14 +244,21 @@ static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
 		for ( int i = 0; i < ni; i++ ) {
 			s_emIndexes[i] = (unsigned short)indexes[i];
 		}
+		static qboolean s_emTex1Init = qfalse;
+		if ( !s_emTex1Init && qglClientActiveTextureARB ) {
+			s_emTex1Init = qtrue;
+			qglClientActiveTextureARB( GL_TEXTURE1_ARB );
+			qglTexCoordPointer( 2, GL_FLOAT, sizeof( EmVert ), s_emVerts[0].st1 );
+			qglClientActiveTextureARB( savedTMU == 1 ? GL_TEXTURE1_ARB : GL_TEXTURE0_ARB );
+		}
 		qglVertexPointer( 3, GL_FLOAT, sizeof( EmVert ), s_emVerts[0].xyz );
 		qglColorPointer( 4, GL_UNSIGNED_BYTE, sizeof( EmVert ), s_emVerts[0].color );
-		if ( savedTMU != 0 ) {
-			GL_SelectTexture( 0 );
+		if ( savedTMU != 0 && qglClientActiveTextureARB ) {
+			qglClientActiveTextureARB( GL_TEXTURE0_ARB );
 		}
 		qglTexCoordPointer( 2, GL_FLOAT, sizeof( EmVert ), s_emVerts[0].st0 );
-		if ( savedTMU == 1 ) {
-			GL_SelectTexture( 1 );
+		if ( savedTMU == 1 && qglClientActiveTextureARB ) {
+			qglClientActiveTextureARB( GL_TEXTURE1_ARB );
 			qglTexCoordPointer( 2, GL_FLOAT, sizeof( EmVert ), s_emVerts[0].st1 );
 		}
 		glDrawRangeElements( GL_TRIANGLES,
@@ -480,7 +487,9 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 	// base
 	//
 	GL_SelectTexture( 0 );
+#ifndef __EMSCRIPTEN__
 	qglTexCoordPointer( 2, GL_FLOAT, 0, input->svars.texcoords[0] );
+#endif
 	R_BindAnimatedImage( &pStage->bundle[0] );
 
 	//
@@ -496,7 +505,9 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 		GL_TexEnv( tess.shader->multitextureEnv );
 	}
 
+#ifndef __EMSCRIPTEN__
 	qglTexCoordPointer( 2, GL_FLOAT, 0, input->svars.texcoords[1] );
+#endif
 
 	R_BindAnimatedImage( &pStage->bundle[1] );
 
@@ -764,13 +775,17 @@ static void ProjectDlightTexture2( void ) {
 				GLimp_LogComment( "glUnlockArraysEXT\n" );
 			}
 		}
+#ifndef __EMSCRIPTEN__
 		qglVertexPointer (3, GL_FLOAT, 16, vertCoordsArray);	// padded for SIMD
+#endif
 
 		if (dStage)
 		{
 			GL_SelectTexture( 0 );
 			GL_State(0);
+#ifndef __EMSCRIPTEN__
 			qglTexCoordPointer( 2, GL_FLOAT, 0, oldTexCoordsArray[0] );
+#endif
 			if (dStage->bundle[0].image && !dStage->bundle[0].isLightmap && !dStage->bundle[0].numTexMods && dStage->bundle[0].tcGen != TCGEN_ENVIRONMENT_MAPPED && dStage->bundle[0].tcGen != TCGEN_FOG)
 			{
 				R_BindAnimatedImage( &dStage->bundle[0] );
@@ -783,9 +798,13 @@ static void ProjectDlightTexture2( void ) {
 			GL_SelectTexture( 1 );
 			qglEnable( GL_TEXTURE_2D );
 			qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
+#ifndef __EMSCRIPTEN__
 			qglTexCoordPointer( 2, GL_FLOAT, 0, texCoordsArray[0] );
+#endif
 			qglEnableClientState( GL_COLOR_ARRAY );
+#ifndef __EMSCRIPTEN__
 			qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, colorArray );
+#endif
 			GL_Bind( tr.dlightImage );
 			GL_TexEnv( GL_MODULATE );
 
@@ -815,10 +834,14 @@ static void ProjectDlightTexture2( void ) {
 		else
 		{
 			qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
+#ifndef __EMSCRIPTEN__
 			qglTexCoordPointer( 2, GL_FLOAT, 0, texCoordsArray[0] );
+#endif
 
 			qglEnableClientState( GL_COLOR_ARRAY );
+#ifndef __EMSCRIPTEN__
 			qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, colorArray );
+#endif
 
 			GL_Bind( tr.dlightImage );
 			// include GLS_DEPTHFUNC_EQUAL so alpha tested surfaces don't add light
@@ -855,6 +878,7 @@ static void ProjectDlightTexture2( void ) {
 		backEnd.pc.c_totalIndexes += numIndexes;
 		backEnd.pc.c_dlightIndexes += numIndexes;
 	}
+#ifndef __EMSCRIPTEN__
 	if (needResetVerts)
 	{
 		qglVertexPointer (3, GL_FLOAT, 16, tess.xyz);	// padded for SIMD
@@ -864,6 +888,7 @@ static void ProjectDlightTexture2( void ) {
 			GLimp_LogComment( "glLockArraysEXT\n" );
 		}
 	}
+#endif
 }
 
 static void ProjectDlightTexture( void ) {
@@ -1239,10 +1264,14 @@ static void RB_FogPass( void ) {
 	int			i;
 
 	qglEnableClientState( GL_COLOR_ARRAY );
+#ifndef __EMSCRIPTEN__
 	qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, tess.svars.colors );
+#endif
 
 	qglEnableClientState( GL_TEXTURE_COORD_ARRAY);
+#ifndef __EMSCRIPTEN__
 	qglTexCoordPointer( 2, GL_FLOAT, 0, tess.svars.texcoords[0] );
+#endif
 
 	fog = tr.world->fogs + tess.fogNum;
 
@@ -1958,6 +1987,11 @@ void RB_StageIteratorGeneric( void )
 	// to avoid compiling those arrays since they will change
 	// during multipass rendering
 	//
+#ifdef __EMSCRIPTEN__
+	setArraysOnce = qtrue;
+	qglEnableClientState( GL_COLOR_ARRAY );
+	qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
+#else
 	if ( tess.numPasses > 1 || input->shader->multitextureEnv )
 	{
 		setArraysOnce = qfalse;
@@ -1993,6 +2027,7 @@ void RB_StageIteratorGeneric( void )
 		qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
 		qglEnableClientState( GL_COLOR_ARRAY );
 	}
+#endif
 
 	//
 	// call shader function

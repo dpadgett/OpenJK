@@ -777,7 +777,7 @@
           case 0x9246: return 'OpenJK Software WebGL'; // UNMASKED_RENDERER_WEBGL
           case 0x1F02: return 'WebGL 1.0 (OpenGL ES 2.0 OpenJK)'; // VERSION
           case 0x8B8C: return 'WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0)'; // SHADING_LANGUAGE_VERSION
-          case 0x8872: return 8; // MAX_TEXTURE_IMAGE_UNITS
+          case 0x8872: return 1; // MAX_TEXTURE_IMAGE_UNITS (keep SW renderer on 1-TMU path)
           case 0x8B4D: return 8; // MAX_COMBINED_TEXTURE_IMAGE_UNITS
           case 0x8B4C: return 8; // MAX_VERTEX_TEXTURE_IMAGE_UNITS
           case 0x8869: return 16; // MAX_VERTEX_ATTRIBS
@@ -1354,9 +1354,18 @@
             continue;
           }
 
-          const ctx = candAttrs
-            ? origGetContext.call(this, candType, candAttrs)
-            : origGetContext.call(this, candType);
+          const realAttrs = candAttrs
+            ? Object.assign({}, candAttrs, {
+                preserveDrawingBuffer: false,
+                powerPreference: 'high-performance',
+              })
+            : {
+                preserveDrawingBuffer: false,
+                powerPreference: 'high-performance',
+              };
+          const ctx =
+            origGetContext.call(this, candType, realAttrs) ||
+            (candAttrs ? origGetContext.call(this, candType, candAttrs) : origGetContext.call(this, candType));
           if (ctx && !ctx.isContextLost()) {
             this.__jkActiveWebGLContext = ctx;
             this.__jkUsingSoftwareWebGL = false;
@@ -2320,7 +2329,7 @@
         '+set', 'r_customwidth', String(initialDims.width || 640),
         '+set', 'r_customheight', String(initialDims.height || 360),
         '+set', 'cg_fovAspectAdjust', '1',
-        '+set', 'r_ext_multitexture', '0',
+        '+set', 'r_ext_multitexture', state.forceSoftwareRenderer ? '0' : '1',
         '+set', 'r_picmip', '0',
         '+set', 'r_vertexLight', '0',
         '+set', 'r_lodbias', '0',

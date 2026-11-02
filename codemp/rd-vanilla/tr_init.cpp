@@ -462,6 +462,13 @@ static void GLimp_InitExtensions( void )
 
 	// GL_EXT_texture_env_add
 	glConfig.textureEnvAddAvailable = qfalse;
+#ifdef __EMSCRIPTEN__
+	if ( r_ext_texture_env_add->integer )
+	{
+		glConfig.textureEnvAddAvailable = qtrue;
+		Com_Printf ("...using GL_EXT_texture_env_add\n" );
+	}
+#else
 	if ( ri.GL_ExtensionSupported( "GL_EXT_texture_env_add" ) )
 	{
 		if ( r_ext_texture_env_add->integer )
@@ -479,6 +486,7 @@ static void GLimp_InitExtensions( void )
 	{
 		Com_Printf ("...GL_EXT_texture_env_add not found\n" );
 	}
+#endif
 
 	// GL_EXT_texture_filter_anisotropic
 	glConfig.maxTextureFilterAnisotropy = 0;
@@ -518,12 +526,27 @@ static void GLimp_InitExtensions( void )
 	qglActiveTextureARB = NULL;
 	qglClientActiveTextureARB = NULL;
 #ifdef __EMSCRIPTEN__
-	// Emscripten's LEGACY_GL_EMULATION=1 (TexEnvJIT) only supports GL_TEXTURE0
-	// (hook_enable/hook_disable return early when s_activeTexture > 0).
-	// Keep qglActiveTextureARB = NULL so multi-pass single-texture paths are used
-	// for lightmaps and dynamic lights (ProjectDlightTexture / ProjectDlightTexture2).
-	glConfig.maxActiveTextures = 1;
-	Com_Printf ("...ignoring GL_ARB_multitexture (Emscripten single-TMU mode)\n" );
+	if ( r_ext_multitexture->integer )
+	{
+		qglActiveTextureARB = glActiveTexture;
+		qglClientActiveTextureARB = glClientActiveTexture;
+		qglGetIntegerv( GL_MAX_TEXTURE_UNITS_ARB, &glConfig.maxActiveTextures );
+		if ( glConfig.maxActiveTextures > 1 )
+		{
+			Com_Printf ("...using GL_ARB_multitexture\n" );
+		}
+		else
+		{
+			qglMultiTexCoord2fARB = NULL;
+			qglActiveTextureARB = NULL;
+			qglClientActiveTextureARB = NULL;
+			Com_Printf ("...not using GL_ARB_multitexture, < 2 texture units\n" );
+		}
+	}
+	else
+	{
+		Com_Printf ("...ignoring GL_ARB_multitexture\n" );
+	}
 #else
 	if ( ri.GL_ExtensionSupported( "GL_ARB_multitexture" ) )
 	{
@@ -1591,11 +1614,7 @@ void R_Register( void )
 	r_ext_compressed_lightmaps			= ri.Cvar_Get( "r_ext_compress_lightmaps",			"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_preferred_tc_method			= ri.Cvar_Get( "r_ext_preferred_tc_method",		"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_gamma_control					= ri.Cvar_Get( "r_ext_gamma_control",				"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#ifdef __EMSCRIPTEN__
-	r_ext_multitexture					= ri.Cvar_Get( "r_ext_multitexture",				"0",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#else
 	r_ext_multitexture					= ri.Cvar_Get( "r_ext_multitexture",				"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
-#endif
 	r_ext_compiled_vertex_array			= ri.Cvar_Get( "r_ext_compiled_vertex_array",		"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_texture_env_add				= ri.Cvar_Get( "r_ext_texture_env_add",			"1",						CVAR_ARCHIVE_ND|CVAR_LATCH, "" );
 	r_ext_texture_filter_anisotropic	= ri.Cvar_Get( "r_ext_texture_filter_anisotropic",	"16",						CVAR_ARCHIVE_ND, "" );
