@@ -451,18 +451,19 @@ void S_Init( void ) {
 	s_debugdynamic      = Cvar_Get( "s_debugdynamic",      "0",       CVAR_CHEAT );
 	s_doppler           = Cvar_Get( "s_doppler",           "1",       CVAR_ARCHIVE_ND );
 	s_initsound         = Cvar_Get( "s_initsound",         "1",       CVAR_ARCHIVE );
-#ifdef __EMSCRIPTEN__
-	s_khz               = Cvar_Get( "s_khz",               "22",      CVAR_ARCHIVE | CVAR_LATCH );
-#else
 	s_khz               = Cvar_Get( "s_khz",               "44",      CVAR_ARCHIVE | CVAR_LATCH );
-#endif
 	s_language          = Cvar_Get( "s_language",          "english", CVAR_ARCHIVE | CVAR_NORESTART, "Sound language" );
 	s_lip_threshold_1   = Cvar_Get( "s_threshold1",        "0.5",     0 );
 	s_lip_threshold_2   = Cvar_Get( "s_threshold2",        "4.0",     0 );
 	s_lip_threshold_3   = Cvar_Get( "s_threshold3",        "7.0",     0 );
 	s_lip_threshold_4   = Cvar_Get( "s_threshold4",        "8.0",     0 );
+#ifdef __EMSCRIPTEN__
+	s_mixahead          = Cvar_Get( "s_mixahead",          "0.14",    CVAR_ARCHIVE );
+	s_mixPreStep        = Cvar_Get( "s_mixPreStep",        "0.015",   CVAR_ARCHIVE );
+#else
 	s_mixahead          = Cvar_Get( "s_mixahead",          "0.2",     CVAR_ARCHIVE );
 	s_mixPreStep        = Cvar_Get( "s_mixPreStep",        "0.05",    CVAR_ARCHIVE );
+#endif
 	s_musicVolume       = Cvar_Get( "s_musicvolume",       "0.25",    CVAR_ARCHIVE, "Music Volume" );
 	s_separation        = Cvar_Get( "s_separation",        "0.5",     CVAR_ARCHIVE );
 	s_show              = Cvar_Get( "s_show",              "0",       CVAR_CHEAT );
@@ -2853,13 +2854,9 @@ void S_GetSoundtime(void)
 
 #ifdef __EMSCRIPTEN__
 	{
-		int minBase = s_soundtime & ~1023;
-		if ( s_paintedtime < minBase ) {
-			s_paintedtime = minBase;
-		}
-		int maxAhead = (int)(s_soundtime + s_mixahead->value * dma.speed);
-		if ( s_paintedtime > maxAhead ) {
-			s_paintedtime = maxAhead;
+		int target = (int)(s_soundtime + s_mixPreStep->value * dma.speed);
+		if ( s_paintedtime < s_soundtime || s_paintedtime > target ) {
+			s_paintedtime = target;
 		}
 	}
 #else

@@ -45,7 +45,6 @@ static int dmasize = 0;
 #ifdef __EMSCRIPTEN__
 static int s_lastAudioCallbackMs = 0;
 static int s_lastDmaUpdateMs = 0;
-static int s_callbackSamples = 0;
 #endif
 
 /*
@@ -211,7 +210,7 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz)
 	else
 	{
 #ifdef __EMSCRIPTEN__
-		desired.samples = 1024;
+		desired.samples = 512;
 #else
 		// just pick a sane default.
 		if (desired.freq <= 11025)
@@ -248,6 +247,10 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz)
 	tmp = s_sdlMixSamps->value;
 	if (!tmp)
 		tmp = (obtained.samples * obtained.channels) * 10;
+#ifdef __EMSCRIPTEN__
+	if (tmp < 65536)
+		tmp = 65536;
+#endif
 
 	if (tmp & (tmp - 1))  // not a power of two? Seems to confuse something.
 	{
@@ -267,7 +270,6 @@ qboolean SNDDMA_Init(int sampleFrequencyInKHz)
 	dmasize = (dma.samples * (dma.samplebits/8));
 	dma.buffer = (byte *)calloc(1, dmasize);
 #ifdef __EMSCRIPTEN__
-	s_callbackSamples = obtained.samples * obtained.channels;
 	s_lastAudioCallbackMs = Sys_Milliseconds();
 	s_lastDmaUpdateMs = s_lastAudioCallbackMs;
 #endif
@@ -290,24 +292,16 @@ int SNDDMA_GetDMAPos(void)
 #ifdef __EMSCRIPTEN__
 	if (snd_inited && dma.samples > 0 && dma.speed > 0 && dma.channels > 0) {
 		int now = Sys_Milliseconds();
-		int cbStep = (s_callbackSamples > dma.channels) ? s_callbackSamples : (1024 * dma.channels);
-		if (s_lastAudioCallbackMs > 0 && (now - s_lastAudioCallbackMs) <= 500) {
-			int dt = now - s_lastAudioCallbackMs;
-			if (dt < 0) dt = 0;
-			int advance = (dt * dma.speed * dma.channels) / 1000;
-			advance &= ~(dma.channels - 1);
-			int maxAdvance = cbStep - dma.channels;
-			if (advance > maxAdvance) {
-				advance = maxAdvance;
-			}
-			return (dmapos + advance) % dma.samples;
+		if (s_lastAudioCallbackMs > 0 && (now - s_lastAudioCallbackMs) <= 100) {
+			s_lastDmaUpdateMs = now;
+			return dmapos;
 		}
 		if (s_lastDmaUpdateMs <= 0) {
 			s_lastDmaUpdateMs = now;
 		}
 		int dt = now - s_lastDmaUpdateMs;
 		if (dt > 0) {
-			if (dt > 250) dt = 250;
+			if (dt > 100) dt = 100;
 			int advance = (dt * dma.speed * dma.channels) / 1000;
 			advance &= ~(dma.channels - 1);
 			if (advance > 0) {
