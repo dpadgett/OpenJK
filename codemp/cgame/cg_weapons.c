@@ -48,6 +48,10 @@ CG_RegisterItemVisuals
 The server says this item is used on this level
 =================
 */
+#ifdef __EMSCRIPTEN__
+static void CG_EnsureG2WeaponInstance(int weapon);
+#endif
+
 void CG_RegisterItemVisuals( int itemNum ) {
 	itemInfo_t		*itemInfo;
 	gitem_t			*item;
@@ -81,6 +85,13 @@ void CG_RegisterItemVisuals( int itemNum ) {
 	else
 	{
 		itemInfo->icon = 0;
+	}
+
+	if ( item->giType == IT_WEAPON ) {
+		CG_RegisterWeapon( item->giTag );
+#ifdef __EMSCRIPTEN__
+		CG_EnsureG2WeaponInstance( item->giTag );
+#endif
 	}
 
 #ifdef __EMSCRIPTEN__
@@ -122,12 +133,6 @@ Ghoul2 Insert Start
 /*
 Ghoul2 Insert End
 */
-
-#ifndef __EMSCRIPTEN__
-	if ( item->giType == IT_WEAPON ) {
-		CG_RegisterWeapon( item->giTag );
-	}
-#endif
 
 	//
 	// powerups have an accompanying ring or sphere
@@ -2345,6 +2350,37 @@ Ghoul2 Insert Start
 // create one instance of all the weapons we are going to use so we can just copy this info into each clients gun ghoul2 object in fast way
 static void *g2WeaponInstances[MAX_WEAPONS];
 
+#ifdef __EMSCRIPTEN__
+static void CG_EnsureG2WeaponInstance(int weapon)
+{
+	gitem_t *item;
+	if (weapon <= WP_NONE || weapon >= MAX_WEAPONS || g2WeaponInstances[weapon])
+	{
+		return;
+	}
+	for (item = bg_itemlist + 1; item->classname; item++)
+	{
+		if (item->giType == IT_WEAPON && item->giTag == weapon)
+		{
+			trap->G2API_InitGhoul2Model(&g2WeaponInstances[weapon], item->world_model[0], 0, 0, 0, 0, 0);
+			if (g2WeaponInstances[weapon])
+			{
+				trap->G2API_SetBoltInfo(g2WeaponInstances[weapon], 0, 0);
+				if (weapon == WP_SABER)
+				{
+					trap->G2API_AddBolt(g2WeaponInstances[weapon], 0, "*blade1");
+				}
+				else
+				{
+					trap->G2API_AddBolt(g2WeaponInstances[weapon], 0, "*flash");
+				}
+			}
+			break;
+		}
+	}
+}
+#endif
+
 void CG_InitG2Weapons(void)
 {
 	int i = 0;
@@ -2404,30 +2440,7 @@ void *CG_G2WeaponInstance(centity_t *cent, int weapon)
 	clientInfo_t *ci = NULL;
 
 #ifdef __EMSCRIPTEN__
-	if (weapon > WP_NONE && weapon < MAX_WEAPONS && !g2WeaponInstances[weapon])
-	{
-		gitem_t *item;
-		for (item = bg_itemlist + 1; item->classname; item++)
-		{
-			if (item->giType == IT_WEAPON && item->giTag == weapon)
-			{
-				trap->G2API_InitGhoul2Model(&g2WeaponInstances[weapon], item->world_model[0], 0, 0, 0, 0, 0);
-				if (g2WeaponInstances[weapon])
-				{
-					trap->G2API_SetBoltInfo(g2WeaponInstances[weapon], 0, 0);
-					if (weapon == WP_SABER)
-					{
-						trap->G2API_AddBolt(g2WeaponInstances[weapon], 0, "*blade1");
-					}
-					else
-					{
-						trap->G2API_AddBolt(g2WeaponInstances[weapon], 0, "*flash");
-					}
-				}
-				break;
-			}
-		}
-	}
+	CG_EnsureG2WeaponInstance(weapon);
 #endif
 
 	if (weapon != WP_SABER)
