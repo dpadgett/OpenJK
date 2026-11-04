@@ -233,6 +233,10 @@ static void CG_StepOffset( void ) {
 
 	// smooth out stair climbing
 	timeDelta = cg.time - cg.stepTime;
+	if ( timeDelta < 0 ) {
+		cg.stepTime = 0;
+		return;
+	}
 	if ( timeDelta < STEP_TIME ) {
 		cg.refdef.vieworg[2] -= cg.stepChange
 			* (STEP_TIME - timeDelta) / STEP_TIME;
@@ -915,6 +919,10 @@ static void CG_StepOffset( void ) {
 
 	// smooth out stair climbing
 	timeDelta = cg.time - cg.stepTime;
+	if ( timeDelta < 0 ) {
+		cg.stepTime = 0;
+		return;
+	}
 	if ( timeDelta < STEP_TIME ) {
 		cg.refdef.vieworg[2] -= cg.stepChange
 			* (STEP_TIME - timeDelta) / STEP_TIME;
@@ -957,7 +965,7 @@ static void CG_OffsetFirstPersonView( void ) {
 
 	// add angles based on weapon kick
 	kickTime = (cg.time - cg.kick_time);
-	if ( kickTime < 800 )
+	if ( kickTime >= 0 && kickTime < 800 )
 	{//kicks are always 1 second long.  Deal with it.
 		float kickPerc = 0.0f;
 		if ( kickTime <= 200 )
@@ -972,7 +980,7 @@ static void CG_OffsetFirstPersonView( void ) {
 		VectorMA( angles, kickPerc, cg.kick_angles, angles );
 	}
 	// add angles based on damage kick
-	if ( cg.damageTime ) {
+	if ( cg.damageTime && cg.time >= cg.damageTime ) {
 		ratio = cg.time - cg.damageTime;
 		if ( ratio < DAMAGE_DEFLECT_TIME ) {
 			ratio /= DAMAGE_DEFLECT_TIME;
@@ -1031,7 +1039,7 @@ static void CG_OffsetFirstPersonView( void ) {
 
 	// smooth out duck height changes
 	timeDelta = cg.time - cg.duckTime;
-	if ( timeDelta < DUCK_TIME) {
+	if ( timeDelta >= 0 && timeDelta < DUCK_TIME) {
 		cg.refdef.vieworg[2] -= cg.duckChange
 			* (DUCK_TIME - timeDelta) / DUCK_TIME;
 	}
@@ -1047,10 +1055,10 @@ static void CG_OffsetFirstPersonView( void ) {
 
 	// add fall height
 	delta = cg.time - cg.landTime;
-	if ( delta < LAND_DEFLECT_TIME ) {
+	if ( delta >= 0 && delta < LAND_DEFLECT_TIME ) {
 		f = delta / LAND_DEFLECT_TIME;
 		cg.refdef.vieworg[2] += cg.landChange * f;
-	} else if ( delta < LAND_DEFLECT_TIME + LAND_RETURN_TIME ) {
+	} else if ( delta >= 0 && delta < LAND_DEFLECT_TIME + LAND_RETURN_TIME ) {
 		delta -= LAND_DEFLECT_TIME;
 		f = 1.0 - ( delta / LAND_RETURN_TIME );
 		cg.refdef.vieworg[2] += cg.landChange * f;
@@ -1925,7 +1933,7 @@ void CG_SE_UpdateShake( vec3_t origin, vec3_t angles )
 	if ( cgScreenEffects.shake_duration <= 0 )
 		return;
 
-	if ( cg.time > ( cgScreenEffects.shake_start + cgScreenEffects.shake_duration ) )
+	if ( cg.time < cgScreenEffects.shake_start || cg.time > ( cgScreenEffects.shake_start + cgScreenEffects.shake_duration ) )
 	{
 		cgScreenEffects.shake_intensity = 0;
 		cgScreenEffects.shake_duration = 0;
@@ -2653,12 +2661,10 @@ void CG_DrawActiveFrame( int serverTime, stereoFrame_t stereoView, qboolean demo
 
 	cstr = CG_ConfigString(CS_SKYBOXORG);
 
-#ifndef __EMSCRIPTEN__
 	if (cstr && cstr[0])
 	{ //we have a skyportal
 		CG_DrawSkyBoxPortal(cstr);
 	}
-#endif
 
 	CG_CalcScreenEffects();
 

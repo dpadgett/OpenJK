@@ -622,6 +622,15 @@ static void Upload32( unsigned *data,
 			height >>= 1;
 		}
 
+#ifdef __EMSCRIPTEN__
+		(void)c;
+		(void)scan;
+		(void)rMax;
+		(void)gMax;
+		(void)bMax;
+		(void)samples;
+		*pformat = GL_RGBA;
+#else
 		//
 		// scan the texture for each channel's max values
 		// and verify if the alpha channel is being used or not
@@ -707,8 +716,6 @@ static void Upload32( unsigned *data,
 				*pformat = 4;
 			}
 		}
-#ifdef __EMSCRIPTEN__
-		*pformat = GL_RGBA;
 #endif
 
 		*pUploadWidth = width;
@@ -717,6 +724,7 @@ static void Upload32( unsigned *data,
 		// copy or resample data as appropriate for first MIP level
 		if (!mipmap)
 		{
+			R_LightScaleTexture (data, width, height, qtrue );
 			qglTexImage2D( uiTarget, 0, *pformat, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data );
 			goto done;
 		}

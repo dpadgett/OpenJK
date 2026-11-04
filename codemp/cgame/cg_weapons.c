@@ -67,6 +67,28 @@ void CG_RegisterItemVisuals( int itemNum ) {
 	memset( itemInfo, 0, sizeof( *itemInfo ) );
 	itemInfo->registered = qtrue;
 
+	if (item->icon)
+	{
+		if (item->giType == IT_HEALTH)
+		{ //medpack gets nomip'd by the ui or something I guess.
+			itemInfo->icon = trap->R_RegisterShaderNoMip( item->icon );
+		}
+		else
+		{
+			itemInfo->icon = trap->R_RegisterShader( item->icon );
+		}
+	}
+	else
+	{
+		itemInfo->icon = 0;
+	}
+
+#ifdef __EMSCRIPTEN__
+	if ( cg_simpleItems.integer && item->giType != IT_TEAM ) {
+		return;
+	}
+#endif
+
 	if (item->giType == IT_TEAM &&
 		(item->giTag == PW_REDFLAG || item->giTag == PW_BLUEFLAG) &&
 		cgs.gametype == GT_CTY)
@@ -100,25 +122,12 @@ Ghoul2 Insert Start
 /*
 Ghoul2 Insert End
 */
-	if (item->icon)
-	{
-		if (item->giType == IT_HEALTH)
-		{ //medpack gets nomip'd by the ui or something I guess.
-			itemInfo->icon = trap->R_RegisterShaderNoMip( item->icon );
-		}
-		else
-		{
-			itemInfo->icon = trap->R_RegisterShader( item->icon );
-		}
-	}
-	else
-	{
-		itemInfo->icon = 0;
-	}
 
+#ifndef __EMSCRIPTEN__
 	if ( item->giType == IT_WEAPON ) {
 		CG_RegisterWeapon( item->giTag );
 	}
+#endif
 
 	//
 	// powerups have an accompanying ring or sphere
@@ -1841,6 +1850,9 @@ void CG_FireWeapon( centity_t *cent, qboolean altFire ) {
 		trap->Error( ERR_DROP, "CG_FireWeapon: ent->weapon >= WP_NUM_WEAPONS" );
 		return;
 	}
+	if ( !cg_weapons[ ent->weapon ].registered ) {
+		CG_RegisterWeapon( ent->weapon );
+	}
 	weap = &cg_weapons[ ent->weapon ];
 
 	// mark the entity as muzzle flashing, so when it is added it will
@@ -1982,6 +1994,10 @@ void CG_MissileHitWall(int weapon, int clientNum, vec3_t origin, vec3_t dir, imp
 	int parm;
 	vec3_t up={0,0,1};
 
+	if ( weapon > WP_NONE && weapon < WP_NUM_WEAPONS && !cg_weapons[weapon].registered ) {
+		CG_RegisterWeapon( weapon );
+	}
+
 	switch( weapon )
 	{
 	case WP_BRYAR_PISTOL:
@@ -2089,6 +2105,10 @@ void CG_MissileHitPlayer(int weapon, vec3_t origin, vec3_t dir, int entityNum, q
 {
 	qboolean	humanoid = qtrue;
 	vec3_t up={0,0,1};
+
+	if ( weapon > WP_NONE && weapon < WP_NUM_WEAPONS && !cg_weapons[weapon].registered ) {
+		CG_RegisterWeapon( weapon );
+	}
 
 	/*
 	// NOTENOTE Non-portable code from single player
@@ -2330,6 +2350,7 @@ void CG_InitG2Weapons(void)
 	int i = 0;
 	gitem_t		*item;
 	memset(g2WeaponInstances, 0, sizeof(g2WeaponInstances));
+#ifndef __EMSCRIPTEN__
 	for ( item = bg_itemlist + 1 ; item->classname ; item++ )
 	{
 		if ( item->giType == IT_WEAPON )
@@ -2362,6 +2383,10 @@ void CG_InitG2Weapons(void)
 
 		}
 	}
+#else
+	(void)i;
+	(void)item;
+#endif
 }
 
 // clean out any g2 models we instanciated for copying purposes
@@ -2377,6 +2402,33 @@ void CG_ShutDownG2Weapons(void)
 void *CG_G2WeaponInstance(centity_t *cent, int weapon)
 {
 	clientInfo_t *ci = NULL;
+
+#ifdef __EMSCRIPTEN__
+	if (weapon > WP_NONE && weapon < MAX_WEAPONS && !g2WeaponInstances[weapon])
+	{
+		gitem_t *item;
+		for (item = bg_itemlist + 1; item->classname; item++)
+		{
+			if (item->giType == IT_WEAPON && item->giTag == weapon)
+			{
+				trap->G2API_InitGhoul2Model(&g2WeaponInstances[weapon], item->world_model[0], 0, 0, 0, 0, 0);
+				if (g2WeaponInstances[weapon])
+				{
+					trap->G2API_SetBoltInfo(g2WeaponInstances[weapon], 0, 0);
+					if (weapon == WP_SABER)
+					{
+						trap->G2API_AddBolt(g2WeaponInstances[weapon], 0, "*blade1");
+					}
+					else
+					{
+						trap->G2API_AddBolt(g2WeaponInstances[weapon], 0, "*flash");
+					}
+				}
+				break;
+			}
+		}
+	}
+#endif
 
 	if (weapon != WP_SABER)
 	{
@@ -2448,6 +2500,10 @@ void CG_CopyG2WeaponInstance(centity_t *cent, int weaponNum, void *toGhoul2)
 						ci->ghoul2Weapons[i])
 					{
 						trap->G2API_CopySpecificGhoul2Model(ci->ghoul2Weapons[i], 0, toGhoul2, i+1);
+					}
+					else if (i == 0 && ci->saber[0].model[0] && g2WeaponInstances[WP_SABER])
+					{
+						trap->G2API_CopySpecificGhoul2Model(g2WeaponInstances[WP_SABER], 0, toGhoul2, 1);
 					}
 					else if (ci->ghoul2Weapons[i])
 					{ //if the second saber has been removed, then be sure to remove it and free the instance.

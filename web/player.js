@@ -17,7 +17,7 @@
   const WASM_PK3_CHUNK_SIZE = 256 * 1024;
   const IDB_NAME = 'openjk-cache-v1';
   const IDB_VERSION = 1;
-  const LS_MANIFEST_KEY = 'openjk_pk3_manifest_v1';
+  const LS_MANIFEST_KEY = 'openjk_pk3_manifest_v2';
   const LS_HOT_CHUNKS_KEY = 'openjk_hot_chunks_v1';
   const LS_PREFS_KEY = 'openjk_player_prefs_v1';
 
@@ -25,11 +25,13 @@
     ready: false,
     interactiveMode: false,
     paused: false,
+    loop: true,
     speed: 1.0,
     muted: false,
     volume: 0.8,
     savedVolume: 0.8,
     demoName: '1.51ef9.dm_26',
+    lastDemoSource: '1.51ef9.dm_26',
     demoEnded: false,
     demoCompletedCount: 0,
     pk3BytesTransferred: 0,
@@ -75,6 +77,9 @@
         if (typeof prefs.volume === 'number' && Number.isFinite(prefs.volume)) {
           state.volume = Math.min(1.0, Math.max(0.0, prefs.volume));
         }
+        if (typeof prefs.loop === 'boolean') {
+          state.loop = prefs.loop;
+        }
       }
     } catch (_) {}
   }
@@ -87,6 +92,7 @@
           speed: state.speed,
           muted: state.muted,
           volume: state.volume,
+          loop: state.loop,
         })
       );
     } catch (_) {}
@@ -154,7 +160,27 @@
     return { demo, speed, muted, volume, forceSoftwareRenderer, preloadOnly, bypassCache };
   }
 
+  function isQueryDemoUrl(input) {
+    if (typeof input !== 'string') return false;
+    const s = input.trim();
+    return (
+      s.includes('?') ||
+      /(?:getdemo|mergedemo|trimdemo)\.php/i.test(s) ||
+      /minrpc\.(?:py|php)/i.test(s)
+    );
+  }
+
+  function hashDemoSource(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return h.toString(16);
+  }
+
   const initialCfg = parseQueryConfig(window.location.search);
+  state.lastDemoSource = initialCfg.demo || '1.51ef9.dm_26';
   state.demoName = normalizeDemoFileName(initialCfg.demo) || '1.51ef9.dm_26';
   state.speed = initialCfg.speed;
   state.muted = initialCfg.muted;
@@ -167,7 +193,11 @@
   function normalizeDemoFileName(input) {
     if (typeof input !== 'string') return '';
     const trimmed = input.trim();
-    if (!trimmed || trimmed.includes('..') || trimmed.includes('\0')) return '';
+    if (!trimmed || trimmed.includes('\0')) return '';
+    if (isQueryDemoUrl(trimmed)) {
+      return 'active_demo_' + hashDemoSource(trimmed) + '.dm_26';
+    }
+    if (trimmed.includes('..')) return '';
     const base = trimmed.replace(/^.*\/+/, '');
     if (!base || base.startsWith('.')) return '';
     return base.toLowerCase().endsWith('.dm_26') ? base : base + '.dm_26';
@@ -1921,26 +1951,46 @@
   };
 
   async function fetchAndValidateDemoBytes(nameOrUrl) {
+    let customLabel = '';
+    if (nameOrUrl && typeof nameOrUrl === 'object') {
+      customLabel = String(nameOrUrl.label || nameOrUrl.title || '').trim();
+      nameOrUrl = nameOrUrl.url || nameOrUrl.demo || nameOrUrl.href || '';
+    }
     if (typeof nameOrUrl !== 'string') return null;
     const raw = nameOrUrl.trim();
-    if (!raw || raw.includes('..') || raw.includes('\0')) return null;
+    if (!raw || raw.includes('\0')) return null;
+    const isQueryUrl = isQueryDemoUrl(raw);
+    if (!isQueryUrl && raw.includes('..')) return null;
 
     const fileName = normalizeDemoFileName(raw);
     if (!fileName) return null;
 
-    if (!state.bypassCache && demoByteCache.has(fileName)) {
-      const cachedBytes = demoByteCache.get(fileName);
+    const cacheKey = isQueryUrl ? raw : fileName;
+    if (!state.bypassCache && demoByteCache.has(cacheKey)) {
+      const cachedBytes = demoByteCache.get(cacheKey);
       if (cachedBytes && cachedBytes.byteLength >= 16) {
         return {
           fileName,
           shortName: stripDemoExt(fileName),
+          sourceUrl: raw,
+          label: customLabel,
           bytes: cachedBytes,
         };
       }
     }
 
     let url = '/demos/' + encodeURIComponent(fileName);
-    if (
+    if (isQueryUrl) {
+      if (
+        raw.startsWith('http://') ||
+        raw.startsWith('https://') ||
+        raw.startsWith('/')
+      ) {
+        url = raw;
+      } else {
+        url = '/' + raw.replace(/^\.\//, '');
+      }
+    } else if (
       raw.startsWith('http://') ||
       raw.startsWith('https://') ||
       raw.startsWith('/demos/') ||
@@ -1952,27 +2002,36 @@
     try {
       const resp = await fetch(url);
       if (!resp.ok) return null;
+      let headerLabel = customLabel;
+      if (!headerLabel && resp.headers && typeof resp.headers.get === 'function') {
+        const cd = resp.headers.get('content-disposition') || '';
+        const m = cd.match(/filename="?([^";]+)"?/i);
+        if (m && m[1]) headerLabel = m[1].trim();
+      }
       const ab = await resp.arrayBuffer();
       if (!ab || ab.byteLength < 16) return null;
       const view = new DataView(ab);
       const firstMsgLen = view.getInt32(4, true);
-      if (firstMsgLen < -1 || firstMsgLen > 131072) {
+      if (firstMsgLen <= 0 || firstMsgLen > 131072) {
         return null;
       }
       const bytes = new Uint8Array(ab);
+      demoByteCache.set(cacheKey, bytes);
       demoByteCache.set(fileName, bytes);
       if (!state.bypassCache) {
         openCacheDB().then((db) => {
           if (!db) return;
           try {
             const tx = db.transaction(['demos'], 'readwrite');
-            tx.objectStore('demos').put({ name: fileName, data: bytes, ts: Date.now() });
+            tx.objectStore('demos').put({ name: cacheKey, data: bytes, ts: Date.now() });
           } catch (_) {}
         });
       }
       return {
         fileName,
         shortName: stripDemoExt(fileName),
+        sourceUrl: raw,
+        label: headerLabel || fileName,
         bytes,
       };
     } catch (e) {
@@ -1983,7 +2042,9 @@
   // Internal hook invoked by C++ CL_DemoCompleted via EM_JS
   function handleInternalDemoCompleted(demoNameFromC, serverTime, frameCount, completedCountFromC) {
     const completedDemo = normalizeDemoFileName(demoNameFromC || state.demoName) || state.demoName;
-    state.demoEnded = true;
+    const cLoop = callWasm('JK_DemoGetLoop', 'number', [], []);
+    const looping = typeof cLoop === 'number' ? cLoop === 1 : Boolean(state.loop);
+    state.demoEnded = !looping;
     const nextCount = (state.demoCompletedCount || 0) + 1;
     state.demoCompletedCount =
       typeof completedCountFromC === 'number' && completedCountFromC > nextCount
@@ -1994,6 +2055,7 @@
       serverTime: typeof serverTime === 'number' ? serverTime : getStatus().serverTime,
       frameCount: typeof frameCount === 'number' ? frameCount : getStatus().frameCount,
       completedCount: state.demoCompletedCount,
+      looped: Boolean(looping),
     };
 
     const listeners = state.completionListeners.slice();
@@ -2032,6 +2094,13 @@
     const cEnded = callWasm('JK_DemoHasEnded', 'number', [], []);
     const cCompletedCount = callWasm('JK_DemoGetCompletedCount', 'number', [], []);
     const cServerTime = callWasm('JK_DemoGetServerTime', 'number', [], []);
+    const cStartTimeMs = callWasm('JK_DemoGetStartTimeMs', 'number', [], []);
+    const cEndTimeMs = callWasm('JK_DemoGetEndTimeMs', 'number', [], []);
+    const cDurationMs = callWasm('JK_DemoGetDurationMs', 'number', [], []);
+    const cCurrentTimeMs = callWasm('JK_DemoGetCurrentTimeMs', 'number', [], []);
+    const cLoop = callWasm('JK_DemoGetLoop', 'number', [], []);
+    const cMapName = callWasm('JK_DemoGetMapName', 'string', [], []);
+    const cLoadedPackCount = callWasm('JK_DemoGetLoadedPackCount', 'number', [], []);
     const cFrameCount = callWasm('JK_DemoGetFrameCount', 'number', [], []);
     const cSpeed = callWasm('JK_DemoGetSpeed', 'number', [], []);
     const cMuted = callWasm('JK_DemoIsMuted', 'number', [], []);
@@ -2055,14 +2124,20 @@
     );
 
     const isPaused = typeof cPaused === 'number' ? cPaused === 1 : state.paused;
-    const demoEnded = state.demoEnded || cEnded === 1;
+    const loop = typeof cLoop === 'number' ? cLoop === 1 : Boolean(state.loop);
+    const demoEnded = (state.demoEnded || cEnded === 1) && !loop;
     const demoCompletedCount = Math.max(
       state.demoCompletedCount,
       typeof cCompletedCount === 'number' ? cCompletedCount : 0
     );
     const serverTime = typeof cServerTime === 'number' ? cServerTime : 0;
+    const startTimeMs = typeof cStartTimeMs === 'number' ? cStartTimeMs : 0;
+    const endTimeMs = typeof cEndTimeMs === 'number' ? cEndTimeMs : 0;
+    const durationMs = typeof cDurationMs === 'number' ? cDurationMs : 0;
+    const currentTimeMs = typeof cCurrentTimeMs === 'number' ? cCurrentTimeMs : 0;
+    const loadedPackCount = typeof cLoadedPackCount === 'number' ? cLoadedPackCount : 0;
     const frameCount = typeof cFrameCount === 'number' ? cFrameCount : 0;
-    if (state.engineStarted && ((cPlaying === 1 && frameCount >= 1) || demoEnded)) {
+    if (state.engineStarted && ((cPlaying === 1 && frameCount >= 1) || demoEnded || demoCompletedCount > 0)) {
       if (!state.metrics.firstActiveFrameMs && cPlaying === 1) {
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         state.metrics.firstActiveFrameMs = Math.round(nowMs * 100) / 100;
@@ -2075,7 +2150,7 @@
         flushIdbWriteQueue();
       }
     }
-    if (state.engineStarted && ((cPlaying === 1 && frameCount >= 10) || demoEnded)) {
+    if (state.engineStarted && ((cPlaying === 1 && frameCount >= 10) || demoEnded || demoCompletedCount > 0)) {
       state.ready = true;
     }
     const isPlaying = cPlaying === 1 && (state.ready || frameCount >= 10);
@@ -2094,7 +2169,7 @@
       activeDemoName = normalizeDemoFileName(cDemoName) || state.demoName;
     }
 
-    if (state.engineStarted && (isPlaying || demoEnded)) {
+    if (state.engineStarted && (isPlaying || demoEnded || demoCompletedCount > 0)) {
       state.ready = true;
     }
 
@@ -2121,10 +2196,17 @@
       prewarmed: Boolean(state.prewarmed),
       isPlaying: Boolean(isPlaying),
       isPaused: Boolean(isPaused),
+      loop: Boolean(loop),
       demoEnded: Boolean(demoEnded),
       demoCompletedCount: Number(demoCompletedCount),
       demoName: String(activeDemoName || ''),
+      mapName: String(cMapName || ''),
       serverTime: Number(serverTime),
+      startTimeMs: Number(startTimeMs),
+      endTimeMs: Number(endTimeMs),
+      durationMs: Number(durationMs),
+      currentTimeMs: Number(currentTimeMs),
+      loadedPackCount: Number(loadedPackCount),
       frameCount: Number(frameCount),
       timescale: Number(speed),
       speed: Number(speed),
@@ -2443,10 +2525,10 @@
       }
       if (!state.engineStarted) return false;
 
-      await prefetchCommonChunksAsync();
       const res = callWasm('JK_DemoPrewarmAssets', 'number', [], []);
       if (res === 1) {
         state.prewarmed = true;
+        state.ready = true;
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         state.metrics.prewarmCompleteMs = Math.round(nowMs * 100) / 100;
         flushIdbWriteQueue();
@@ -2530,71 +2612,99 @@
   }
 
   function loadDemo(nameOrUrl) {
+    state.pendingDemoLoads = (state.pendingDemoLoads || 0) + 1;
+    let decrementedPending = false;
+    const decPending = () => {
+      if (!decrementedPending) {
+        decrementedPending = true;
+        state.pendingDemoLoads = Math.max(0, (state.pendingDemoLoads || 1) - 1);
+      }
+    };
+
     const runLoad = async () => {
-      const loadStartNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
-      state.metrics.demoLoadStartMs = Math.round(loadStartNow * 100) / 100;
-      state.metrics.firstActiveFrameMs = 0;
-      state.metrics.demoLoadDurationMs = 0;
-
-      const demoData = await fetchAndValidateDemoBytes(nameOrUrl);
-      if (!demoData) {
-        return false;
-      }
-
-      // Wait until engine is initialized if called during boot
-      const bootWaitStart = Date.now();
-      while (!state.engineStarted && Date.now() - bootWaitStart < 30000) {
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      if (!state.engineStarted) return false;
-
-      // If prewarming is currently in flight, wait for it so assets are ready
-      if (prewarmPromise && !state.prewarmed) {
-        try {
-          await prewarmPromise;
-        } catch (_) {}
-      }
-
-      writeDemoToFS(demoData.fileName, demoData.bytes);
-      const prevStatus = getStatus();
-      const prevCompleted = prevStatus.demoCompletedCount;
-      const startFrameCount = prevStatus.frameCount;
-      state.demoName = demoData.fileName;
-      state.demoEnded = false;
-      state.paused = false;
-
-      callWasm('JK_DemoLoad', 'number', ['string'], [demoData.shortName]);
-
       try {
-        window.dispatchEvent(
-          new CustomEvent('jkdemo:loaded', { detail: { demoName: demoData.fileName } })
-        );
-      } catch (_) {}
+        const loadStartNow = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        state.metrics.demoLoadStartMs = Math.round(loadStartNow * 100) / 100;
+        state.metrics.firstActiveFrameMs = 0;
+        state.metrics.demoLoadDurationMs = 0;
 
-      const pollStart = Date.now();
-      let pollTicks = 0;
-      const targetShort = demoData.shortName.toLowerCase();
-      while (Date.now() - pollStart < 40000 || pollTicks < 20) {
-        const st = getStatus();
-        if (st.demoCompletedCount > prevCompleted || st.demoEnded) {
-          updateUIControls();
-          return true;
+        const demoData = await fetchAndValidateDemoBytes(nameOrUrl);
+        if (!demoData) {
+          return false;
         }
-        if (
-          st.isPlaying &&
-          st.serverTime > 0 &&
-          st.frameCount >= startFrameCount + 6 &&
-          String(st.demoName || '').toLowerCase().includes(targetShort)
+
+        // Wait until engine is initialized if called during boot
+        const bootWaitStart = Date.now();
+        while (!state.engineStarted && Date.now() - bootWaitStart < 30000) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (!state.engineStarted) return false;
+
+        // If prewarming is currently in flight, wait for it so assets are ready
+        if (prewarmPromise && !state.prewarmed) {
+          try {
+            await prewarmPromise;
+          } catch (_) {}
+        }
+
+        const asyncWaitStart = Date.now();
+        while (
+          window.Module &&
+          window.Module.Asyncify &&
+          (window.Module.Asyncify.state !== 0 || window.Module.Asyncify.currData) &&
+          Date.now() - asyncWaitStart < 15000
         ) {
-          updateUIControls();
-          return true;
+          await new Promise((r) => setTimeout(r, 25));
         }
-        pollTicks++;
-        await new Promise((r) => setTimeout(r, 50));
+
+        writeDemoToFS(demoData.fileName, demoData.bytes);
+        decPending();
+        const prevStatus = getStatus();
+        const prevCompleted = prevStatus.demoCompletedCount;
+        const startFrameCount = prevStatus.frameCount;
+        state.lastDemoSource = demoData.sourceUrl || nameOrUrl;
+        state.demoName = demoData.fileName;
+        state.demoEnded = false;
+        state.paused = false;
+
+        callWasm('JK_DemoSetLoop', 'number', ['number'], [state.loop ? 1 : 0]);
+        callWasm('JK_DemoLoad', 'number', ['string'], [demoData.shortName]);
+
+        try {
+          window.dispatchEvent(
+            new CustomEvent('jkdemo:loaded', {
+              detail: { demoName: demoData.fileName, sourceUrl: state.lastDemoSource },
+            })
+          );
+        } catch (_) {}
+
+        const pollStart = Date.now();
+        let pollTicks = 0;
+        const targetShort = demoData.shortName.toLowerCase();
+        while (Date.now() - pollStart < 40000 || pollTicks < 20) {
+          const st = getStatus();
+          if (st.demoCompletedCount > prevCompleted || st.demoEnded) {
+            updateUIControls();
+            return true;
+          }
+          if (
+            st.isPlaying &&
+            st.serverTime > 0 &&
+            st.frameCount >= startFrameCount + 6 &&
+            String(st.demoName || '').toLowerCase().includes(targetShort)
+          ) {
+            updateUIControls();
+            return true;
+          }
+          pollTicks++;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        const finalSt = getStatus();
+        updateUIControls();
+        return Boolean(finalSt.isPlaying || finalSt.demoCompletedCount > prevCompleted);
+      } finally {
+        decPending();
       }
-      const finalSt = getStatus();
-      updateUIControls();
-      return Boolean(finalSt.isPlaying || finalSt.demoCompletedCount > prevCompleted);
     };
 
     const nextPromise = state.loadChain.then(runLoad, runLoad);
@@ -2607,7 +2717,85 @@
   }
 
   function restartDemo() {
-    return loadDemo(state.demoName);
+    return loadDemo(state.lastDemoSource || state.demoName);
+  }
+
+  function getStartTimeMs() {
+    const v = callWasm('JK_DemoGetStartTimeMs', 'number', [], []);
+    return typeof v === 'number' && v > 0 ? v : 0;
+  }
+
+  function getEndTimeMs() {
+    const v = callWasm('JK_DemoGetEndTimeMs', 'number', [], []);
+    return typeof v === 'number' && v > 0 ? v : 0;
+  }
+
+  function getDurationMs() {
+    const v = callWasm('JK_DemoGetDurationMs', 'number', [], []);
+    return typeof v === 'number' && v > 0 ? v : 0;
+  }
+
+  function getCurrentTimeMs() {
+    const v = callWasm('JK_DemoGetCurrentTimeMs', 'number', [], []);
+    return typeof v === 'number' && v >= 0 ? v : 0;
+  }
+
+  function seekToMs(targetOffsetMs) {
+    const num = typeof targetOffsetMs === 'number' ? targetOffsetMs : parseFloat(targetOffsetMs);
+    if (!Number.isFinite(num)) {
+      return getCurrentTimeMs();
+    }
+    const clamped = Math.max(0, Math.round(num));
+    const res = callWasm('JK_DemoSeekToMs', 'number', ['number'], [clamped]);
+    updateUIControls();
+    return typeof res === 'number' ? res : getCurrentTimeMs();
+  }
+
+  function seekToRatio(ratio) {
+    const num = typeof ratio === 'number' ? ratio : parseFloat(ratio);
+    if (!Number.isFinite(num)) {
+      return getCurrentTimeMs();
+    }
+    const clampedRatio = Math.min(1, Math.max(0, num));
+    const dur = getDurationMs();
+    return seekToMs(Math.round(clampedRatio * dur));
+  }
+
+  function startOver() {
+    const res = seekToMs(0);
+    if (res < 0 && (state.lastDemoSource || state.demoName)) {
+      loadDemo(state.lastDemoSource || state.demoName);
+      return 0;
+    }
+    return res;
+  }
+
+  function setLoop(enabled) {
+    state.loop = Boolean(enabled);
+    callWasm('JK_DemoSetLoop', 'number', ['number'], [state.loop ? 1 : 0]);
+    savePlayerPrefs();
+    updateUIControls();
+    return state.loop;
+  }
+
+  function getLoop() {
+    const cLoop = callWasm('JK_DemoGetLoop', 'number', [], []);
+    if (typeof cLoop === 'number') {
+      state.loop = cLoop === 1;
+    }
+    return Boolean(state.loop);
+  }
+
+  function toggleLoop() {
+    return setLoop(!getLoop());
+  }
+
+  function formatTimeMMSS(ms) {
+    const safeMs = typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : 0;
+    const totalSec = Math.floor(safeMs / 1000);
+    const mm = Math.floor(totalSec / 60);
+    const ss = totalSec % 60;
+    return String(mm).padStart(2, '0') + ':' + String(ss).padStart(2, '0');
   }
 
   function onDemoComplete(callback) {
@@ -2659,13 +2847,13 @@
     }
 
     // In hardware/native WebGL mode, render at full 1:1 container resolution.
-    // In CPU Software WebGL fallback mode, use a 960x540 base matching the container aspect ratio.
+    // In CPU Software WebGL fallback mode, use a 640x360 base matching the container aspect ratio.
     const isHardwareWebGL = Boolean(
       canvas && canvas.__jkActiveWebGLContext && !canvas.__jkUsingSoftwareWebGL
     );
     const scale = isHardwareWebGL
       ? 1.0
-      : Math.min(1.0, Math.max(960 / Math.max(cssW, 1), 540 / Math.max(cssH, 1)));
+      : Math.min(1.0, Math.max(640 / Math.max(cssW, 1), 360 / Math.max(cssH, 1)));
     let width = Math.max(64, Math.round(cssW * scale)) & ~1;
     let height = Math.max(64, Math.round(cssH * scale)) & ~1;
     if (cssW >= 640 && width < 640) width = 640;
@@ -2746,7 +2934,7 @@
     if (typeof cfg.muted === 'boolean') setMuted(cfg.muted);
     const normDemo = cfg.demo ? normalizeDemoFileName(cfg.demo) : '';
     if (normDemo && (normDemo !== state.demoName || state.demoEnded)) {
-      return loadDemo(normDemo).then(() => {
+      return loadDemo(cfg.demo).then(() => {
         if (typeof cfg.speed === 'number') setSpeed(cfg.speed);
         if (typeof cfg.volume === 'number') setVolume(cfg.volume);
         if (typeof cfg.muted === 'boolean') setMuted(cfg.muted);
@@ -2813,6 +3001,24 @@
     loadDemo,
     playDemo,
     restartDemo,
+    getStartTimeMs,
+    getEndTimeMs,
+    getDurationMs,
+    getCurrentTimeMs,
+    seekToMs,
+    seek: seekToMs,
+    seekToRatio,
+    seekRatio: seekToRatio,
+    startOver,
+    restart: startOver,
+    setLoop,
+    getLoop,
+    isLooping: getLoop,
+    toggleLoop,
+    formatTimeMMSS,
+    init: function () {
+      return prewarmEngineInBackground();
+    },
     preload: prewarmEngineInBackground,
     prewarm: prewarmEngineInBackground,
     getCacheStats,
@@ -2828,11 +3034,16 @@
     isSoftwareRenderer,
     setForceSoftwareRenderer,
     toggleSoftwareRenderer,
+    getModule: function () {
+      return window.Module || null;
+    },
     _onInternalDemoCompleted: handleInternalDemoCompleted,
   };
 
   window.JKDemoPlayer = playerAPI;
   window.OpenJKPlayer = playerAPI;
+
+  let isScrubbingTimeline = false;
 
   function updateUIControls() {
     const btnPlayPause = document.getElementById('btn-play-pause');
@@ -2850,6 +3061,25 @@
     const sliderVol = document.getElementById('slider-volume');
     if (sliderVol) {
       sliderVol.value = String(state.volume);
+    }
+    const btnLoop = document.getElementById('btn-loop');
+    if (btnLoop) {
+      const looping = getLoop();
+      btnLoop.textContent = looping ? 'Loop: On' : 'Loop: Off';
+      btnLoop.setAttribute('aria-pressed', looping ? 'true' : 'false');
+    }
+    const sliderSeek = document.getElementById('slider-seek');
+    const timeDisplay = document.getElementById('time-display');
+    if (sliderSeek || timeDisplay) {
+      const dur = getDurationMs();
+      const cur = getCurrentTimeMs();
+      if (sliderSeek && !isScrubbingTimeline) {
+        sliderSeek.max = String(dur > 0 ? dur : 1000);
+        sliderSeek.value = String(Math.min(cur, dur > 0 ? dur : 1000));
+      }
+      if (timeDisplay) {
+        timeDisplay.textContent = formatTimeMMSS(cur) + ' / ' + formatTimeMMSS(dur);
+      }
     }
     const btnRenderer = document.getElementById('btn-renderer');
     if (btnRenderer) {
@@ -2876,6 +3106,40 @@
     if (btnPlayPause) {
       btnPlayPause.addEventListener('click', () => {
         togglePause();
+      });
+    }
+    const btnStartOver = document.getElementById('btn-start-over');
+    if (btnStartOver) {
+      btnStartOver.addEventListener('click', () => {
+        startOver();
+      });
+    }
+    const sliderSeek = document.getElementById('slider-seek');
+    if (sliderSeek) {
+      sliderSeek.addEventListener('pointerdown', () => {
+        isScrubbingTimeline = true;
+      });
+      sliderSeek.addEventListener('pointerup', () => {
+        isScrubbingTimeline = false;
+      });
+      sliderSeek.addEventListener('input', (e) => {
+        const target = parseFloat(e.target.value);
+        if (Number.isFinite(target)) {
+          seekToMs(target);
+        }
+      });
+      sliderSeek.addEventListener('change', (e) => {
+        isScrubbingTimeline = false;
+        const target = parseFloat(e.target.value);
+        if (Number.isFinite(target)) {
+          seekToMs(target);
+        }
+      });
+    }
+    const btnLoop = document.getElementById('btn-loop');
+    if (btnLoop) {
+      btnLoop.addEventListener('click', () => {
+        toggleLoop();
       });
     }
     const selectSpeed = document.getElementById('select-speed');
@@ -2925,7 +3189,7 @@
         : 'GPU';
       const cacheLabel =
         st.pk3CacheHits > 0 ? ` | Cache: ${cacheMb} MB (${st.pk3CacheHits} hits)` : '';
-      statusBar.textContent = `Demo: ${st.demoName} | Time: ${st.serverTime}ms | Frame: ${st.frameCount} | Speed: ${st.speed}x | Renderer: ${rLabel} | Net: ${mb} MB (${st.pk3RangeRequests} reqs)${cacheLabel}`;
+      statusBar.textContent = `Demo: ${st.demoName} | Time: ${formatTimeMMSS(st.currentTimeMs)}/${formatTimeMMSS(st.durationMs)} (${st.serverTime}ms) | Frame: ${st.frameCount} | Speed: ${st.speed}x | Renderer: ${rLabel} | Net: ${mb} MB (${st.pk3RangeRequests} reqs)${cacheLabel}`;
     }, 250);
   }
 
@@ -2937,10 +3201,32 @@
     const canvas = document.getElementById('jk-canvas');
     const initialDims = resize();
     const [bootDemoData] = await Promise.all([
-      state.preloadOnly ? Promise.resolve(null) : fetchAndValidateDemoBytes(state.demoName),
+      state.preloadOnly ? Promise.resolve(null) : fetchAndValidateDemoBytes(state.lastDemoSource || state.demoName),
       hydrateCacheFromIndexedDB(),
     ]);
     const bootShortName = bootDemoData ? bootDemoData.shortName : stripDemoExt(state.demoName);
+
+    let willUseSoftwareWebGL = Boolean(state.forceSoftwareRenderer);
+    if (!willUseSoftwareWebGL) {
+      try {
+        const probeCanvas = document.createElement('canvas');
+        probeCanvas.width = 4;
+        probeCanvas.height = 4;
+        const probeCtx = probeCanvas.getContext('webgl') || probeCanvas.getContext('experimental-webgl');
+        if (!probeCtx || typeof probeCtx.createShader !== 'function' || probeCtx.__jkUsingSoftwareWebGL || probeCanvas.__jkUsingSoftwareWebGL) {
+          willUseSoftwareWebGL = true;
+        } else {
+          const dbgExt = probeCtx.getExtension('WEBGL_debug_renderer_info');
+          const unmasked = dbgExt ? String(probeCtx.getParameter(dbgExt.UNMASKED_RENDERER_WEBGL) || '') : '';
+          const rStr = String(probeCtx.getParameter(probeCtx.RENDERER) || '');
+          if (/swiftshader|software/i.test(unmasked) || /software/i.test(rStr)) {
+            willUseSoftwareWebGL = true;
+          }
+        }
+      } catch (_) {
+        willUseSoftwareWebGL = true;
+      }
+    }
 
     const engineArgs = [
       '+set', 'fs_basepath', '.',
@@ -2955,16 +3241,17 @@
       '+set', 'r_customwidth', String(initialDims.width || 640),
       '+set', 'r_customheight', String(initialDims.height || 360),
       '+set', 'cg_fovAspectAdjust', '1',
-      '+set', 'r_ext_multitexture', state.forceSoftwareRenderer ? '0' : '1',
-      '+set', 'r_picmip', '0',
-      '+set', 'r_vertexLight', '0',
-      '+set', 'r_lodbias', '0',
-      '+set', 'r_subdivisions', '4',
-      '+set', 'r_detailtextures', '1',
+      '+set', 'r_ext_multitexture', willUseSoftwareWebGL ? '0' : '1',
+      '+set', 'r_picmip', willUseSoftwareWebGL ? '2' : '0',
+      '+set', 'r_vertexLight', willUseSoftwareWebGL ? '1' : '0',
+      '+set', 'r_lodbias', willUseSoftwareWebGL ? '2' : '0',
+      '+set', 'r_subdivisions', willUseSoftwareWebGL ? '20' : '4',
+      '+set', 'r_detailtextures', willUseSoftwareWebGL ? '0' : '1',
       '+set', 'r_textureMode', 'GL_LINEAR_MIPMAP_NEAREST',
       '+set', 'cg_draw2D', '1',
-      '+set', 'cg_shadows', '1',
-      '+set', 'r_dynamiclight', '1',
+      '+set', 'cg_simpleItems', '1',
+      '+set', 'cg_shadows', willUseSoftwareWebGL ? '0' : '1',
+      '+set', 'r_dynamiclight', willUseSoftwareWebGL ? '0' : '1',
       '+set', 'r_drawfog', '0',
       '+set', 'r_noportals', '1',
       '+set', 'in_InteractiveMode', '0',
@@ -2980,10 +3267,20 @@
       engineArgs.push('+demo', bootShortName);
     }
 
+    const cfg = window.JKDemoConfig || {};
+    const scriptUrl = typeof cfg.scriptUrl === 'string' && cfg.scriptUrl ? cfg.scriptUrl : '/openjk.js';
+    const wasmDir = scriptUrl.includes('/') ? scriptUrl.slice(0, scriptUrl.lastIndexOf('/') + 1) : '/';
+
     window.Module = {
       canvas: canvas,
       noInitialRun: false,
       arguments: engineArgs,
+      locateFile: function (path) {
+        if (path.endsWith('.wasm') && typeof cfg.wasmUrl === 'string' && cfg.wasmUrl) {
+          return cfg.wasmUrl;
+        }
+        return wasmDir + path;
+      },
       preRun: [
         function () {
           if (bootDemoData) {
@@ -2992,10 +3289,64 @@
         },
       ],
       onRuntimeInitialized: function () {
+        if (window.Module) {
+          const safeGetters = [
+            '_JK_DemoIsPlaying',
+            '_JK_DemoIsReady',
+            '_JK_DemoIsPaused',
+            '_JK_DemoIsMuted',
+            '_JK_DemoIsCompleted',
+            '_JK_DemoHasEnded',
+            '_JK_DemoGetCompletedCount',
+            '_JK_DemoGetState',
+            '_JK_DemoGetServerTime',
+            '_JK_DemoGetServerTimeMs',
+            '_JK_DemoGetRealtime',
+            '_JK_DemoGetFrameCount',
+            '_JK_DemoGetStartTimeMs',
+            '_JK_DemoGetEndTimeMs',
+            '_JK_DemoGetDurationMs',
+            '_JK_DemoGetCurrentTimeMs',
+            '_JK_DemoGetLoop',
+            '_JK_DemoGetSpeed',
+            '_JK_DemoGetVolume',
+            '_JK_DemoGetPk3BytesTransferred',
+            '_JK_DemoGetPK3BytesTransferred',
+            '_JK_DemoGetPk3RangeRequests',
+            '_JK_DemoGetPK3RangeRequests',
+            '_JK_DemoGetLoadedPackCount',
+            '_JK_DemoGetViewportWidth',
+            '_JK_DemoGetViewportHeight',
+            '_JK_DemoIsAudioActive',
+            '_JK_DemoGetAudioSamplesMixed',
+          ];
+          const lastGetterVals = {};
+          for (const gName of safeGetters) {
+            const origFn = window.Module[gName];
+            if (typeof origFn === 'function') {
+              lastGetterVals[gName] = 0;
+              window.Module[gName] = function (...args) {
+                if (gName === '_JK_DemoIsPlaying' && state.pendingDemoLoads > 0) {
+                  return 0;
+                }
+                const mod = window.Module;
+                if (mod && mod.Asyncify && mod.Asyncify.state !== 0) {
+                  return lastGetterVals[gName];
+                }
+                const val = origFn.apply(this, args);
+                lastGetterVals[gName] = val;
+                return val;
+              };
+            }
+          }
+        }
         state.engineStarted = true;
         const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
         state.metrics.runtimeInitMs =
           Math.round((nowMs - state.metrics.bootStartMs) * 100) / 100;
+        callWasm('JK_DemoSetLoop', 'number', ['number'], [state.loop ? 1 : 0]);
+        if (state.muted) mute();
+        else setVolume(state.volume);
         flushPendingCommands();
         resize();
         if (state.preloadOnly) {
@@ -3018,7 +3369,7 @@
 
     interceptingEmscriptenListeners = true;
     const script = document.createElement('script');
-    script.src = '/openjk.js';
+    script.src = scriptUrl;
     script.async = true;
     document.body.appendChild(script);
   }

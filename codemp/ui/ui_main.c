@@ -9842,7 +9842,9 @@ void UI_Init( qboolean inGameLoad ) {
 	//initialize all these cvars to "0"
 	UI_SiegeSetCvarsForClass( NULL );
 
+#ifndef __EMSCRIPTEN__
 	UI_SiegeInit();
+#endif
 
 	UI_UpdateForcePowers();
 
@@ -9927,19 +9929,26 @@ void UI_Init( qboolean inGameLoad ) {
 
 	Init_Display(&uiInfo.uiDC);
 
+#ifndef __EMSCRIPTEN__
 	UI_BuildPlayerModel_List(inGameLoad);
+#endif
 
 	String_Init();
 
+#ifndef __EMSCRIPTEN__
 	uiInfo.uiDC.cursor	= trap->R_RegisterShaderNoMip( "menu/art/3_cursor2" );
+#endif
 	uiInfo.uiDC.whiteShader = trap->R_RegisterShaderNoMip( "white" );
 
+#ifndef __EMSCRIPTEN__
 	AssetCache();
+#endif
 
 	uiInfo.teamCount = 0;
 	uiInfo.characterCount = 0;
 	uiInfo.aliasCount = 0;
 
+#ifndef __EMSCRIPTEN__
 	UI_ParseGameInfo("ui/jamp/gameinfo.txt");
 
 	menuSet = UI_Cvar_VariableString("ui_menuFilesMP");
@@ -9960,6 +9969,9 @@ void UI_Init( qboolean inGameLoad ) {
 	UI_LoadMenus(menuSet, qtrue);
 	UI_LoadMenus("ui/jampingame.txt", qtrue);
 #endif
+#else
+	(void)menuSet;
+#endif
 
 	{
 		char buf[MAX_NETNAME] = {0};
@@ -9969,6 +9981,7 @@ void UI_Init( qboolean inGameLoad ) {
 
 	Menus_CloseAll();
 
+#ifndef __EMSCRIPTEN__
 	trap->LAN_LoadCachedServers();
 
 	UI_BuildQ3Model_List();
@@ -9977,6 +9990,7 @@ void UI_Init( qboolean inGameLoad ) {
 	UI_LoadForceConfig_List();
 
 	UI_InitForceShaders();
+#endif
 
 	// sets defaults for ui temp cvars
 	uiInfo.currentCrosshair = (int)trap->Cvar_VariableValue("cg_drawCrosshair");

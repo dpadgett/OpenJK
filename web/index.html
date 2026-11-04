@@ -138,6 +138,16 @@
     <div id="jk-controls-bar">
       <div class="control-group">
         <button id="btn-play-pause" type="button">Pause</button>
+        <button id="btn-start-over" type="button" title="Restart from 0:00">⏮ 0:00</button>
+      </div>
+
+      <div class="control-group" style="flex: 1 1 200px; min-width: 180px;">
+        <input id="slider-seek" type="range" min="0" max="1000" step="50" value="0" style="flex: 1 1 auto;" />
+        <span id="time-display" style="font-family: ui-monospace, monospace; font-size: 12px; min-width: 85px;">00:00 / 00:00</span>
+      </div>
+
+      <div class="control-group">
+        <button id="btn-loop" type="button" aria-pressed="true">Loop: On</button>
       </div>
 
       <div class="control-group">

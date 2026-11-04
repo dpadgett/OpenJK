@@ -897,6 +897,9 @@ void CG_LoadCISounds(clientInfo_t *ci, qboolean modelloaded)
 			isFemale = qfalse;
 	}
 
+#ifdef __EMSCRIPTEN__
+	return;
+#endif
 	trap->S_Shutup(qtrue);
 
 	for ( i = 0 ; i < MAX_CUSTOM_SOUNDS ; i++ )
@@ -1653,6 +1656,14 @@ void CG_NewClientInfo( int clientNum, qboolean entitiesInitialized ) {
 
 	// model
 	v = Info_ValueForKey( configstring, "model" );
+#ifdef __EMSCRIPTEN__
+	Q_strncpyz( newInfo.modelName, "kyle", sizeof( newInfo.modelName ) );
+	if ( cgs.gametype >= GT_TEAM ) {
+		Q_strncpyz( newInfo.skinName, ( newInfo.team == TEAM_BLUE ) ? "blue" : "red", sizeof( newInfo.skinName ) );
+	} else {
+		Q_strncpyz( newInfo.skinName, "default", sizeof( newInfo.skinName ) );
+	}
+#else
 	if ( cg_forceModel.integer ) {
 		// forcemodel makes everyone use a single model
 		// to prevent load hitches
@@ -1688,6 +1699,7 @@ void CG_NewClientInfo( int clientNum, qboolean entitiesInitialized ) {
 			*slash = 0;
 		}
 	}
+#endif
 
 	if (cgs.gametype == GT_SIEGE)
 	{ //entries only sent in siege mode
@@ -1744,7 +1756,11 @@ void CG_NewClientInfo( int clientNum, qboolean entitiesInitialized ) {
 	saberUpdate[1] = qfalse;
 
 	//saber being used
+#ifdef __EMSCRIPTEN__
+	v = DEFAULT_SABER;
+#else
 	v = Info_ValueForKey( configstring, "st" );
+#endif
 
 	if (v && Q_stricmp(v, ci->saberName))
 	{
@@ -1759,7 +1775,11 @@ void CG_NewClientInfo( int clientNum, qboolean entitiesInitialized ) {
 		newInfo.ghoul2Weapons[0] = ci->ghoul2Weapons[0];
 	}
 
+#ifdef __EMSCRIPTEN__
+	v = "none";
+#else
 	v = Info_ValueForKey( configstring, "st2" );
+#endif
 
 	if (v && Q_stricmp(v, ci->saber2Name))
 	{
@@ -11218,6 +11238,7 @@ void CG_ResetPlayerEntity( centity_t *cent )
 
 		BG_EvaluateTrajectory( &cent->currentState.pos, cg.time, cent->lerpOrigin );
 		BG_EvaluateTrajectory( &cent->currentState.apos, cg.time, cent->lerpAngles );
+		VectorCopy( cent->lerpOrigin, cent->beamEnd );
 
 //		VectorCopy( cent->lerpOrigin, cent->rawOrigin );
 		VectorCopy( cent->lerpAngles, cent->rawAngles );

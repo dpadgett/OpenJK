@@ -799,15 +799,12 @@ sfx_t *S_FindName( const char *name ) {
 
 	sfx_t	*sfx;
 
-	if (!name) {
-		Com_Error (ERR_FATAL, "S_FindName: NULL");
-	}
-	if (!name[0]) {
-		Com_Error (ERR_FATAL, "S_FindName: empty name");
+	if (!name || !name[0]) {
+		return &s_knownSfx[0];
 	}
 
 	if (strlen(name) >= MAX_QPATH) {
-		Com_Error (ERR_FATAL, "Sound name too long: %s", name);
+		return &s_knownSfx[0];
 	}
 
 	char sSoundNameNoExt[MAX_QPATH];
@@ -1003,7 +1000,7 @@ sfxHandle_t	S_RegisterSound( const char *name)
 {
 	sfx_t	*sfx;
 
-	if (!s_soundStarted) {
+	if (!s_soundStarted || !name || !name[0]) {
 		return 0;
 	}
 
@@ -1064,6 +1061,11 @@ sfxHandle_t	S_RegisterSound( const char *name)
 
 void S_memoryLoad(sfx_t	*sfx)
 {
+#ifdef __EMSCRIPTEN__
+	S_DefaultSound( sfx );
+	sfx->bDefaultSound = qfalse;
+	sfx->bInMemory = qtrue;
+#else
 	// load the sound file...
 	//
 	if ( !S_LoadSound( sfx ) )
@@ -1072,6 +1074,7 @@ void S_memoryLoad(sfx_t	*sfx)
 		sfx->bDefaultSound = qtrue;
 	}
 	sfx->bInMemory = qtrue;
+#endif
 }
 
 //=============================================================================
@@ -4568,11 +4571,8 @@ void S_StartBackgroundTrack( const char *intro, const char *loop, qboolean bCall
 	}
 
 #ifdef __EMSCRIPTEN__
-	if (bCalledByCGameStart)
-	{
-		S_StopBackgroundTrack();
-		return;
-	}
+	S_StopBackgroundTrack();
+	return;
 #endif
 
 	if ( !intro ) {

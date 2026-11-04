@@ -151,11 +151,14 @@ void CG_ParseServerinfo( void ) {
 	// this changes on map_restart, attempt to precache weapons
 	value = atoi( Info_ValueForKey( info, "g_weaponDisable" ) );
 	if ( cgs.wDisable != value ) {
+#ifndef __EMSCRIPTEN__
 		gitem_t *item = NULL;
 		itemInfo_t *itemInfo = NULL;
+#endif
 
 		cgs.wDisable = value;
 
+#ifndef __EMSCRIPTEN__
 		for ( i=1, item=bg_itemlist, itemInfo = cg_items;
 			i<bg_numItems;
 			i++, item++, itemInfo++ )
@@ -163,6 +166,7 @@ void CG_ParseServerinfo( void ) {
 			if ( item->giType == IT_WEAPON )
 				CG_RegisterWeapon( item->giTag );
 		}
+#endif
 	}
 
 	cgs.fDisable = atoi( Info_ValueForKey( info, "g_forcePowerDisable" ) );

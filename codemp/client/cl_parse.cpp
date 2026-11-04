@@ -96,6 +96,33 @@ void CL_DeltaEntity (msg_t *msg, clSnapshot_t *frame, int newnum, entityState_t 
 	frame->numEntities++;
 }
 
+extern qboolean g_jkDemoSeeking;
+extern qboolean g_jkDemoSkipSnapshot;
+int g_jkSeekTargetServerTime = 0;
+
+#define SEEK_ENT_POOL_SIZE 16384
+#define SEEK_ENT_POOL_MASK (SEEK_ENT_POOL_SIZE - 1)
+static entityState_t s_seekEntPool[SEEK_ENT_POOL_SIZE];
+static int s_seekSnapPoolIdx[PACKET_BACKUP][MAX_GENTITIES];
+static int s_seekEntPoolCursor = 0;
+
+extern "C" void CL_ResetSeekEntityCache( void ) {
+	s_seekEntPoolCursor = 0;
+}
+
+extern "C" void CL_MaterializeSeekSnapshot( clSnapshot_t *snap ) {
+	if ( !snap || !snap->valid || snap->parseEntitiesNum != -1 ) {
+		return;
+	}
+	const int *poolIdxs = s_seekSnapPoolIdx[snap->messageNum & PACKET_MASK];
+	snap->parseEntitiesNum = cl.parseEntitiesNum;
+	for ( int k = 0; k < snap->numEntities; k++ ) {
+		int pIdx = poolIdxs[k];
+		cl.parseEntities[cl.parseEntitiesNum & (MAX_PARSE_ENTITIES - 1)] = s_seekEntPool[pIdx & SEEK_ENT_POOL_MASK];
+		cl.parseEntitiesNum++;
+	}
+}
+
 /*
 ==================
 CL_ParsePacketEntities
@@ -106,6 +133,86 @@ void CL_ParsePacketEntities( msg_t *msg, clSnapshot_t *oldframe, clSnapshot_t *n
 	int			newnum;
 	entityState_t	*oldstate;
 	int			oldindex, oldnum;
+
+	if ( g_jkDemoSeeking ) {
+		if ( oldframe && oldframe->parseEntitiesNum >= 0 ) {
+			int *oPool = s_seekSnapPoolIdx[oldframe->messageNum & PACKET_MASK];
+			for ( int k = 0; k < oldframe->numEntities; k++ ) {
+				const entityState_t *es = &cl.parseEntities[(oldframe->parseEntitiesNum + k) & (MAX_PARSE_ENTITIES - 1)];
+				int pIdx = s_seekEntPoolCursor++;
+				s_seekEntPool[pIdx & SEEK_ENT_POOL_MASK] = *es;
+				oPool[k] = pIdx;
+			}
+			oldframe->parseEntitiesNum = -1;
+		}
+
+		if ( !oldframe || oldframe->parseEntitiesNum == -1 ) {
+			newframe->parseEntitiesNum = -1;
+			newframe->numEntities = 0;
+			int *newPool = s_seekSnapPoolIdx[newframe->messageNum & PACKET_MASK];
+			const int *oldPool = oldframe ? s_seekSnapPoolIdx[oldframe->messageNum & PACKET_MASK] : NULL;
+			oldindex = 0;
+			oldnum = ( oldframe && oldindex < oldframe->numEntities ) ? s_seekEntPool[oldPool[oldindex] & SEEK_ENT_POOL_MASK].number : 99999;
+
+			while ( 1 ) {
+				newnum = MSG_ReadBits( msg, GENTITYNUM_BITS );
+				if ( newnum == (MAX_GENTITIES-1) ) {
+					break;
+				}
+				if ( msg->readcount > msg->cursize ) {
+					Com_Error( ERR_DROP, "CL_ParsePacketEntities: end of message" );
+				}
+				while ( oldnum < newnum ) {
+					int pIdx = oldPool[oldindex];
+					if ( s_seekEntPoolCursor - pIdx >= SEEK_ENT_POOL_SIZE - 2048 ) {
+						int newIdx = s_seekEntPoolCursor++;
+						s_seekEntPool[newIdx & SEEK_ENT_POOL_MASK] = s_seekEntPool[pIdx & SEEK_ENT_POOL_MASK];
+						pIdx = newIdx;
+					}
+					newPool[newframe->numEntities++] = pIdx;
+					oldindex++;
+					oldnum = ( oldindex >= oldframe->numEntities ) ? 99999 : s_seekEntPool[oldPool[oldindex] & SEEK_ENT_POOL_MASK].number;
+				}
+				if ( oldnum == newnum ) {
+					const entityState_t *fromState = &s_seekEntPool[oldPool[oldindex] & SEEK_ENT_POOL_MASK];
+					int newIdx = s_seekEntPoolCursor++;
+					entityState_t *toState = &s_seekEntPool[newIdx & SEEK_ENT_POOL_MASK];
+					MSG_ReadDeltaEntity( msg, (entityState_t *)fromState, toState, newnum );
+					if ( toState->number != (MAX_GENTITIES-1) ) {
+						newPool[newframe->numEntities++] = newIdx;
+					}
+					oldindex++;
+					oldnum = ( oldindex >= oldframe->numEntities ) ? 99999 : s_seekEntPool[oldPool[oldindex] & SEEK_ENT_POOL_MASK].number;
+					continue;
+				}
+				if ( oldnum > newnum ) {
+					int newIdx = s_seekEntPoolCursor++;
+					entityState_t *toState = &s_seekEntPool[newIdx & SEEK_ENT_POOL_MASK];
+					MSG_ReadDeltaEntity( msg, &cl.entityBaselines[newnum], toState, newnum );
+					if ( toState->number != (MAX_GENTITIES-1) ) {
+						newPool[newframe->numEntities++] = newIdx;
+					}
+					continue;
+				}
+			}
+			while ( oldnum != 99999 ) {
+				int pIdx = oldPool[oldindex];
+				if ( s_seekEntPoolCursor - pIdx >= SEEK_ENT_POOL_SIZE - 2048 ) {
+					int newIdx = s_seekEntPoolCursor++;
+					s_seekEntPool[newIdx & SEEK_ENT_POOL_MASK] = s_seekEntPool[pIdx & SEEK_ENT_POOL_MASK];
+					pIdx = newIdx;
+				}
+				newPool[newframe->numEntities++] = pIdx;
+				oldindex++;
+				oldnum = ( oldindex >= oldframe->numEntities ) ? 99999 : s_seekEntPool[oldPool[oldindex] & SEEK_ENT_POOL_MASK].number;
+			}
+			return;
+		}
+	}
+
+	if ( oldframe && oldframe->parseEntitiesNum == -1 ) {
+		CL_MaterializeSeekSnapshot( oldframe );
+	}
 
 	newframe->parseEntitiesNum = cl.parseEntitiesNum;
 	newframe->numEntities = 0;
@@ -217,10 +324,15 @@ for any reason, no changes to the state will be made at all.
 void CL_ParseSnapshot( msg_t *msg ) {
 	int			len;
 	clSnapshot_t	*old;
-	clSnapshot_t	newSnap;
+	static clSnapshot_t	newSnap;
 	int			deltaNum;
 	int			oldMessageNum;
 	int			i, packetNum;
+
+	if ( g_jkDemoSkipSnapshot ) {
+		msg->readcount = msg->cursize;
+		return;
+	}
 
 	// get the reliable sequence acknowledge number
 	// NOTE: now sent with all server to client messages
@@ -228,7 +340,9 @@ void CL_ParseSnapshot( msg_t *msg ) {
 
 	// read in the new snapshot to a temporary buffer
 	// we will only copy to cl.snap if it is valid
-	Com_Memset (&newSnap, 0, sizeof(newSnap));
+	newSnap.valid = qfalse;
+	newSnap.cmdNum = 0;
+	Com_Memset( newSnap.areamask, 0, sizeof( newSnap.areamask ) );
 
 	// we will have read any new server commands in this
 	// message before we got to svc_snapshot
@@ -277,7 +391,7 @@ void CL_ParseSnapshot( msg_t *msg ) {
 			// The frame that the server did the delta from
 			// is too old, so we can't reconstruct it properly.
 			Com_Printf ("Delta frame too old.\n");
-		} else if ( cl.parseEntitiesNum - old->parseEntitiesNum > MAX_PARSE_ENTITIES-128 ) {
+		} else if ( old->parseEntitiesNum >= 0 && cl.parseEntitiesNum - old->parseEntitiesNum > MAX_PARSE_ENTITIES-128 ) {
 			Com_DPrintf ("Delta parseEntitiesNum too old.\n");
 		} else {
 			newSnap.valid = qtrue;	// valid delta parse
@@ -334,19 +448,42 @@ void CL_ParseSnapshot( msg_t *msg ) {
 		cl.snapshots[oldMessageNum & PACKET_MASK].valid = qfalse;
 	}
 
-	// copy to the current good spot
-	cl.snap = newSnap;
-	cl.snap.ping = 999;
-	// calculate ping time
-	for ( i = 0 ; i < PACKET_BACKUP ; i++ ) {
-		packetNum = ( clc.netchan.outgoingSequence - 1 - i ) & PACKET_MASK;
-		if ( cl.snap.ps.commandTime >= cl.outPackets[ packetNum ].p_serverTime ) {
-			cl.snap.ping = cls.realtime - cl.outPackets[ packetNum ].p_realtime;
-			break;
+	newSnap.ping = 999;
+	if ( !clc.demoplaying ) {
+		for ( i = 0 ; i < PACKET_BACKUP ; i++ ) {
+			packetNum = ( clc.netchan.outgoingSequence - 1 - i ) & PACKET_MASK;
+			if ( newSnap.ps.commandTime >= cl.outPackets[ packetNum ].p_serverTime ) {
+				newSnap.ping = cls.realtime - cl.outPackets[ packetNum ].p_realtime;
+				break;
+			}
 		}
 	}
-	// save the frame off in the backup array for later delta comparisons
-	cl.snapshots[cl.snap.messageNum & PACKET_MASK] = cl.snap;
+
+	clSnapshot_t *destSnap = &cl.snapshots[newSnap.messageNum & PACKET_MASK];
+	destSnap->valid = newSnap.valid;
+	destSnap->snapFlags = newSnap.snapFlags;
+	destSnap->serverTime = newSnap.serverTime;
+	destSnap->messageNum = newSnap.messageNum;
+	destSnap->deltaNum = newSnap.deltaNum;
+	destSnap->ping = newSnap.ping;
+	Com_Memcpy( destSnap->areamask, newSnap.areamask, sizeof( newSnap.areamask ) );
+	destSnap->cmdNum = newSnap.cmdNum;
+	destSnap->ps = newSnap.ps;
+	if ( newSnap.ps.m_iVehicleNum ) {
+		destSnap->vps = newSnap.vps;
+	}
+	destSnap->numEntities = newSnap.numEntities;
+	destSnap->parseEntitiesNum = newSnap.parseEntitiesNum;
+	destSnap->serverCommandNum = newSnap.serverCommandNum;
+
+	if ( g_jkDemoSeeking ) {
+		cl.snap.valid = newSnap.valid;
+		cl.snap.snapFlags = newSnap.snapFlags;
+		cl.snap.serverTime = newSnap.serverTime;
+		cl.snap.messageNum = newSnap.messageNum;
+	} else {
+		cl.snap = *destSnap;
+	}
 
 	if (cl_shownet->integer == 3) {
 		Com_Printf( "   snapshot:%i  delta:%i  ping:%i\n", cl.snap.messageNum,
@@ -365,6 +502,7 @@ rww - Update fs_game, this message is so we can use the ext_data
 *_overrides.txt files for mods.
 ================
 */
+extern qboolean g_jkDemoSeekingRewind;
 void MSG_CheckNETFPSFOverrides(qboolean psfOverrides);
 void FS_UpdateGamedir(void);
 void CL_ParseSetGame( msg_t *msg )
@@ -388,6 +526,10 @@ void CL_ParseSetGame( msg_t *msg )
 		i++;
 	}
 	newGameDir[i] = 0;
+
+	if ( g_jkDemoSeekingRewind ) {
+		return;
+	}
 
 	if(FS_CheckDirTraversal(newGameDir))
 	{
@@ -426,11 +568,23 @@ new information out of it.  This will happen at every
 gamestate, and possibly during gameplay.
 ==================
 */
+extern qboolean g_jkDemoSeekingRewind;
+#ifdef __EMSCRIPTEN__
+extern "C" void FS_WasmPrepareDemoPaks(
+	const char *referencedSums,
+	const char *referencedNames,
+	const char *loadedSums,
+	const char *loadedNames,
+	const char *mapName
+);
+extern "C" void CG_ResetForDemoSeek( int serverCommandSeq, int processedSnapNum );
+#endif
+
 void CL_SystemInfoChanged( void ) {
 	char			*systemInfo;
 	const char		*s, *t;
-	char			key[BIG_INFO_KEY];
-	char			value[BIG_INFO_VALUE];
+	static char		key[BIG_INFO_KEY];
+	static char		value[BIG_INFO_VALUE];
 	qboolean		gameSet;
 
 	systemInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SYSTEMINFO ];
@@ -442,6 +596,22 @@ void CL_SystemInfoChanged( void ) {
 
 	// don't set any vars when playing a demo
 	if ( clc.demoplaying ) {
+#ifdef __EMSCRIPTEN__
+		if ( !g_jkDemoSeekingRewind && cls.state < CA_PRIMED ) {
+			static char refSums[BIG_INFO_VALUE];
+			static char refNames[BIG_INFO_VALUE];
+			static char pakSums[BIG_INFO_VALUE];
+			static char pakNames[BIG_INFO_VALUE];
+			static char mapName[MAX_QPATH];
+			const char *serverInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SERVERINFO ];
+			Q_strncpyz( refSums, Info_ValueForKey( systemInfo, "sv_referencedPaks" ), sizeof(refSums) );
+			Q_strncpyz( refNames, Info_ValueForKey( systemInfo, "sv_referencedPakNames" ), sizeof(refNames) );
+			Q_strncpyz( pakSums, Info_ValueForKey( systemInfo, "sv_paks" ), sizeof(pakSums) );
+			Q_strncpyz( pakNames, Info_ValueForKey( systemInfo, "sv_pakNames" ), sizeof(pakNames) );
+			Q_strncpyz( mapName, Info_ValueForKey( serverInfo, "mapname" ), sizeof(mapName) );
+			FS_WasmPrepareDemoPaks( refSums, refNames, pakSums, pakNames, mapName );
+		}
+#endif
 		return;
 	}
 
@@ -510,8 +680,13 @@ void CL_ParseGamestate( msg_t *msg ) {
 
 	clc.connectPacketCount = 0;
 
-	// wipe local client state
-	CL_ClearState();
+	if ( g_jkDemoSeekingRewind ) {
+		Com_Memset( &cl.gameState, 0, sizeof( cl.gameState ) );
+		Com_Memset( cl.entityBaselines, 0, sizeof( cl.entityBaselines ) );
+	} else {
+		// wipe local client state
+		CL_ClearState();
+	}
 
 	// a gamestate always marks a server command sequence
 	clc.serverCommandSequence = MSG_ReadLong( msg );
@@ -540,36 +715,6 @@ void CL_ParseGamestate( msg_t *msg ) {
 			{
 				Com_Printf("%3i: %d: %s\n", start, i, s);
 			}
-
-			/*
-			if (i == CS_SERVERINFO)
-			{ //get the special value here
-				char *f = strstr(s, "g_debugMelee");
-				if (f)
-				{
-					while (*f && *f != '\\')
-					{ //find the \ after it
-						f++;
-					}
-					if (*f == '\\')
-					{ //got it
-						int i = 0;
-
-						f++;
-						while (*f && *f != '\\' && i < 128)
-						{
-							hiddenCvarVal[i] = *f;
-							i++;
-							f++;
-						}
-						hiddenCvarVal[i] = 0;
-
-						//resume here
-						s = f;
-					}
-				}
-			}
-			*/
 
 			len = strlen( s );
 
@@ -601,6 +746,21 @@ void CL_ParseGamestate( msg_t *msg ) {
 	// Throw away the info for the old RMG system.
 	MSG_ReadShort (msg);
 
+	if ( g_jkDemoSeekingRewind ) {
+		const char *systemInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SYSTEMINFO ];
+		cl.serverId = atoi( Info_ValueForKey( systemInfo, "sv_serverid" ) );
+		clc.lastExecutedServerCommand = clc.serverCommandSequence;
+#ifdef __EMSCRIPTEN__
+		if ( cls.cgameStarted ) {
+			CG_ResetForDemoSeek( clc.serverCommandSequence, clc.serverMessageSequence );
+		}
+#endif
+		return;
+	}
+
+	if ( clc.demoplaying ) {
+		clc.lastExecutedServerCommand = clc.serverCommandSequence;
+	}
 
 	// parse serverId and other cvars
 	CL_SystemInfoChanged();
@@ -860,6 +1020,9 @@ void CL_ParseServerMessage( msg_t *msg ) {
 			CL_ParseGamestate( msg );
 			break;
 		case svc_snapshot:
+			if ( g_jkDemoSkipSnapshot ) {
+				return;
+			}
 			CL_ParseSnapshot( msg );
 			break;
 		case svc_setgame:

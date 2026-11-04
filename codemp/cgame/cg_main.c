@@ -1344,8 +1344,14 @@ Ghoul2 Insert End
 
 	for ( i = 1 ; i < bg_numItems ; i++ ) {
 		if ( items[ i ] == '1' || com_buildScript.integer ) {
+#ifdef __EMSCRIPTEN__
+			if ( bg_itemlist[i].giType == IT_TEAM ) {
+				CG_RegisterItemVisuals( i );
+			}
+#else
 			CG_LoadingItem( i );
 			CG_RegisterItemVisuals( i );
+#endif
 		}
 	}
 
@@ -2416,7 +2422,9 @@ void CG_Init( int serverMessageNum, int serverCommandSequence, int clientNum )
 	trap->RegisterSharedMemory( cg.sharedBuffer.raw );
 
 	//Load external vehicle data
+#ifndef __EMSCRIPTEN__
 	BG_VehicleLoadParms();
+#endif
 
 	// clear everything
 /*

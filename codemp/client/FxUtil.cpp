@@ -83,6 +83,9 @@ void FX_Stop( void )
 	}
 
 	activeFx = 0;
+	theFxHelper.mTime = 0;
+	theFxHelper.mOldTime = 0;
+	theFxHelper.mFrameTime = 0;
 
 	theFxScheduler.Clean(false);
 }

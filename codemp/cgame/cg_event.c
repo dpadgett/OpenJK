@@ -2017,6 +2017,9 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 
 			assert(weapon >= 0 && weapon < MAX_WEAPONS);
 
+			if ( weapon > WP_NONE && weapon < WP_NUM_WEAPONS && !cg_weapons[weapon].registered ) {
+				CG_RegisterWeapon( weapon );
+			}
 			weaponInfo = &cg_weapons[weapon];
 
 			assert(weaponInfo);
@@ -2441,6 +2444,9 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 
 	case EV_DISRUPTOR_MAIN_SHOT:
 		DEBUGNAME("EV_DISRUPTOR_MAIN_SHOT");
+		if ( !cg_weapons[WP_DISRUPTOR].registered ) {
+			CG_RegisterWeapon( WP_DISRUPTOR );
+		}
 		if (cent->currentState.eventParm != cg.snap->ps.clientNum ||
 			cg.renderingThirdPerson)
 		{ //h4q3ry
@@ -2458,6 +2464,9 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 
 	case EV_DISRUPTOR_SNIPER_SHOT:
 		DEBUGNAME("EV_DISRUPTOR_SNIPER_SHOT");
+		if ( !cg_weapons[WP_DISRUPTOR].registered ) {
+			CG_RegisterWeapon( WP_DISRUPTOR );
+		}
 		if (cent->currentState.eventParm != cg.snap->ps.clientNum ||
 			cg.renderingThirdPerson)
 		{ //h4q3ry
@@ -2475,6 +2484,9 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 
 	case EV_DISRUPTOR_SNIPER_MISS:
 		DEBUGNAME("EV_DISRUPTOR_SNIPER_MISS");
+		if ( !cg_weapons[WP_DISRUPTOR].registered ) {
+			CG_RegisterWeapon( WP_DISRUPTOR );
+		}
 		ByteToDir( es->eventParm, dir );
 		if (es->weapon)
 		{ //primary
@@ -2488,6 +2500,9 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 
 	case EV_DISRUPTOR_HIT:
 		DEBUGNAME("EV_DISRUPTOR_HIT");
+		if ( !cg_weapons[WP_DISRUPTOR].registered ) {
+			CG_RegisterWeapon( WP_DISRUPTOR );
+		}
 		ByteToDir( es->eventParm, dir );
 		if (es->weapon)
 		{ //client
@@ -2863,6 +2878,10 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 			float dist;
 			float shotDist = VectorNormalize(es->angles);
 			vec3_t spot;
+
+			if ( !cg_weapons[WP_CONCUSSION].registered ) {
+				CG_RegisterWeapon( WP_CONCUSSION );
+			}
 
 			for (dist = 0.0f; dist < shotDist; dist += 64.0f)
 			{ //one effect would be.. a whole lot better

@@ -91,6 +91,8 @@ qboolean	CL_GetParseEntityState( int parseEntityNumber, entityState_t *state ) {
 	return qtrue;
 }
 
+extern "C" void CL_MaterializeSeekSnapshot( clSnapshot_t *snap );
+
 /*
 ====================
 CL_GetSnapshot
@@ -113,6 +115,9 @@ qboolean CL_GetSnapshot( int snapshotNumber, snapshot_t *snapshot ) {
 	clSnap = &cl.snapshots[snapshotNumber & PACKET_MASK];
 	if ( !clSnap->valid ) {
 		return qfalse;
+	}
+	if ( clSnap->parseEntitiesNum == -1 ) {
+		CL_MaterializeSeekSnapshot( clSnap );
 	}
 
 	// if the entities in the frame have fallen out of their
@@ -202,6 +207,8 @@ void CL_DoAutoLODScale(void)
 	Cvar_Set( "r_autolodscalevalue", va("%f", finalLODScaleFactor) );
 }
 
+extern qboolean g_jkDemoSeeking;
+
 /*
 =====================
 CL_ConfigstringModified
@@ -211,7 +218,7 @@ void CL_ConfigstringModified( void ) {
 	char		*old, *s;
 	int			i, index;
 	char		*dup;
-	gameState_t	oldGs;
+	static gameState_t	oldGs;
 	int			len;
 
 	index = atoi( Cmd_Argv(1) );
@@ -224,6 +231,14 @@ void CL_ConfigstringModified( void ) {
 	old = cl.gameState.stringData + cl.gameState.stringOffsets[ index ];
 	if ( !strcmp( old, s ) ) {
 		return;		// unchanged
+	}
+
+	if ( cl.gameState.stringOffsets[ index ] > 0 && strlen( old ) == strlen( s ) ) {
+		Com_Memcpy( old, s, strlen( s ) );
+		if ( index == CS_SYSTEMINFO ) {
+			CL_SystemInfoChanged();
+		}
+		return;
 	}
 
 	// build the new gameState_t
@@ -256,7 +271,7 @@ void CL_ConfigstringModified( void ) {
 		cl.gameState.dataCount += len + 1;
 	}
 
-	if (cl_autolodscale && cl_autolodscale->integer)
+	if ( !g_jkDemoSeeking && cl_autolodscale && cl_autolodscale->integer )
 	{
 		if (index >= CS_PLAYERS &&
 			index < CS_G2BONES)
@@ -406,6 +421,10 @@ qboolean CL_GetServerCommand( int serverCommandNumber ) {
 	s = clc.serverCommands[ serverCommandNumber & ( MAX_RELIABLE_COMMANDS - 1 ) ];
 	clc.lastExecutedServerCommand = serverCommandNumber;
 
+	if ( g_jkDemoSeeking && s[0] != 'c' && s[0] != 'b' ) {
+		return qtrue;
+	}
+
 	Com_DPrintf( "serverCommand: %i : %s\n", serverCommandNumber, s );
 
 rescan:
@@ -413,6 +432,9 @@ rescan:
 	cmd = Cmd_Argv(0);
 
 	if ( !strcmp( cmd, "disconnect" ) ) {
+		if ( clc.demoplaying ) {
+			return qfalse;
+		}
 		char strEd[MAX_STRINGED_SV_STRING];
 		CL_CheckSVStringEdRef(strEd, Cmd_Argv(1));
 		Com_Error (ERR_SERVERDISCONNECT, "%s: %s\n", SE_GetString("MP_SVGAME_SERVER_DISCONNECTED"), strEd );
@@ -446,7 +468,9 @@ rescan:
 	if ( !strcmp( cmd, "cs" ) ) {
 		CL_ConfigstringModified();
 		// reparse the string, because CL_ConfigstringModified may have done another Cmd_TokenizeString()
-		Cmd_TokenizeString( s );
+		if ( !g_jkDemoSeeking ) {
+			Cmd_TokenizeString( s );
+		}
 		return qtrue;
 	}
 
@@ -755,7 +779,13 @@ void CL_SetCGameTime( void ) {
 	}
 
 	if ( cl.snap.serverTime < cl.oldFrameServerTime ) {
-		Com_Error( ERR_DROP, "cl.snap.serverTime < cl.oldFrameServerTime" );
+		if ( clc.demoplaying ) {
+			cl.oldFrameServerTime = cl.snap.serverTime;
+			cl.oldServerTime = cl.snap.serverTime;
+			cl.serverTimeDelta = cl.snap.serverTime - cls.realtime;
+		} else {
+			Com_Error( ERR_DROP, "cl.snap.serverTime < cl.oldFrameServerTime" );
+		}
 	}
 	cl.oldFrameServerTime = cl.snap.serverTime;
 
@@ -830,12 +860,29 @@ void CL_SetCGameTime( void ) {
 		cl.serverTime = clc.timeDemoBaseTime + clc.timeDemoFrames * 50;
 	}
 
+	extern qboolean g_jkDemoJustLooped;
+	extern int g_jkPinServerTimeFrames;
+	extern int g_jkPinnedServerTime;
+	extern int g_jkActiveRenderedFrames;
+	extern int s_jkDemoStartTimeMs;
+	if ( clc.demoplaying && g_jkPinServerTimeFrames > 0 && g_jkPinnedServerTime > 0 ) {
+		cl.serverTime = g_jkPinnedServerTime;
+		cl.oldServerTime = cl.serverTime;
+		cl.oldFrameServerTime = cl.serverTime;
+		cl.serverTimeDelta = cl.serverTime - cls.realtime;
+	} else if ( clc.demoplaying && g_jkActiveRenderedFrames <= 6 && s_jkDemoStartTimeMs > 0 ) {
+		cl.serverTime = s_jkDemoStartTimeMs;
+		cl.oldServerTime = cl.serverTime;
+		cl.oldFrameServerTime = cl.serverTime;
+		cl.serverTimeDelta = cl.serverTime - cls.realtime;
+	}
 	while ( cl.serverTime >= cl.snap.serverTime ) {
 		// feed another messag, which should change
 		// the contents of cl.snap
 		CL_ReadDemoMessage();
-		if ( cls.state != CA_ACTIVE ) {
-			return;		// end of demo
+		if ( cls.state != CA_ACTIVE || g_jkDemoJustLooped ) {
+			g_jkDemoJustLooped = qfalse;
+			return;		// end of demo or looped to start
 		}
 	}
 }

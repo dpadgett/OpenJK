@@ -52,6 +52,17 @@ static char		g_jkLastMapName[MAX_QPATH] = "";
 static float	g_jkSavedVolume = 0.8f;
 static qboolean	g_jkIsMuted = qfalse;
 int				g_jkActiveRenderedFrames = 0;
+int				s_jkDemoStartTimeMs = 0;
+int				s_jkDemoEndTimeMs = 0;
+static qboolean	s_jkDemoLoopEnabled = qtrue;
+qboolean		g_jkDemoSeeking = qfalse;
+qboolean		g_jkDemoSeekingRewind = qfalse;
+qboolean		g_jkDemoJustLooped = qfalse;
+int				g_jkPinServerTimeFrames = 0;
+int				g_jkPinnedServerTime = 0;
+static qboolean	s_jkDemoSeekHitEof = qfalse;
+
+extern "C" int JK_DemoSeekToMs( int targetOffsetMs );
 
 #ifdef __EMSCRIPTEN__
 EM_JS(void, JK_NotifyDemoCompletedJS, (const char *demoName, int serverTime, int frameCount, int completedCount), {
@@ -457,11 +468,37 @@ void CL_DemoCompleted( void ) {
 	}
 
 #ifdef __EMSCRIPTEN__
+	if ( s_jkDemoLoopEnabled && clc.demofile ) {
+		g_jkDemoCompleted = qfalse;
+		g_jkDemoJustLooped = qtrue;
+		S_StopAllSounds();
+		JK_DemoSeekToMs( 0 );
+		JK_NotifyDemoCompletedJS( completedDemoName, finalServerTime, finalFrameCount, g_jkDemoCompletedCount );
+		return;
+	}
+	JK_NotifyDemoCompletedJS( completedDemoName, finalServerTime, finalFrameCount, g_jkDemoCompletedCount );
+	if ( clc.demofile ) {
+		g_jkDemoJustLooped = qtrue;
+		Cvar_Set( "cl_freezeDemo", "1" );
+		if ( cl.snap.valid ) {
+			cl.serverTime = cl.snap.serverTime - 1;
+			cl.oldServerTime = cl.serverTime;
+			cl.serverTimeDelta = cl.serverTime - cls.realtime;
+		}
+		S_StopAllSounds();
+		return;
+	}
 	CL_Disconnect( qfalse );
 	S_StopAllSounds();
-	JK_NotifyDemoCompletedJS( completedDemoName, finalServerTime, finalFrameCount, g_jkDemoCompletedCount );
 	CL_NextDemo();
 #else
+	if ( s_jkDemoLoopEnabled && clc.demofile ) {
+		g_jkDemoCompleted = qfalse;
+		g_jkDemoJustLooped = qtrue;
+		S_StopAllSounds();
+		JK_DemoSeekToMs( 0 );
+		return;
+	}
 	if ( !cls.uiStarted ) {
 		CL_Disconnect( qfalse );
 		S_StopAllSounds();
@@ -479,6 +516,39 @@ void CL_DemoCompleted( void ) {
 #endif
 }
 
+static byte *s_jkDemoMemBuf = NULL;
+static int s_jkDemoMemCap = 0;
+static int s_jkDemoMemLen = 0;
+static int s_jkDemoMemPos = 0;
+static fileHandle_t s_jkDemoMemHandle = 0;
+
+static int CL_DemoReadBytes( void *dst, int len, fileHandle_t demoFile ) {
+	if ( s_jkDemoMemBuf && s_jkDemoMemLen > 0 && demoFile == s_jkDemoMemHandle ) {
+		if ( s_jkDemoMemPos + len > s_jkDemoMemLen ) {
+			int avail = s_jkDemoMemLen - s_jkDemoMemPos;
+			if ( avail > 0 ) {
+				Com_Memcpy( dst, s_jkDemoMemBuf + s_jkDemoMemPos, avail );
+				s_jkDemoMemPos = s_jkDemoMemLen;
+				return avail;
+			}
+			return 0;
+		}
+		Com_Memcpy( dst, s_jkDemoMemBuf + s_jkDemoMemPos, len );
+		s_jkDemoMemPos += len;
+		return len;
+	}
+	return FS_Read( dst, len, demoFile );
+}
+
+static void CL_DemoRewind( fileHandle_t demoFile ) {
+	if ( s_jkDemoMemBuf && s_jkDemoMemLen > 0 && demoFile == s_jkDemoMemHandle ) {
+		s_jkDemoMemPos = 0;
+	}
+	if ( demoFile ) {
+		FS_Seek( demoFile, 0, FS_SEEK_SET );
+	}
+}
+
 /*
 =================
 CL_ReadDemoMessage
@@ -491,13 +561,21 @@ void CL_ReadDemoMessage( void ) {
 	int			s;
 
 	if ( !clc.demofile ) {
+		if ( g_jkDemoSeeking ) {
+			s_jkDemoSeekHitEof = qtrue;
+			return;
+		}
 		CL_DemoCompleted ();
 		return;
 	}
 
 	// get the sequence number
-	r = FS_Read( &s, 4, clc.demofile);
+	r = CL_DemoReadBytes( &s, 4, clc.demofile );
 	if ( r != 4 ) {
+		if ( g_jkDemoSeeking ) {
+			s_jkDemoSeekHitEof = qtrue;
+			return;
+		}
 		CL_DemoCompleted ();
 		return;
 	}
@@ -507,22 +585,34 @@ void CL_ReadDemoMessage( void ) {
 	MSG_Init( &buf, bufData, sizeof( bufData ) );
 
 	// get the length
-	r = FS_Read (&buf.cursize, 4, clc.demofile);
+	r = CL_DemoReadBytes( &buf.cursize, 4, clc.demofile );
 	if ( r != 4 ) {
+		if ( g_jkDemoSeeking ) {
+			s_jkDemoSeekHitEof = qtrue;
+			return;
+		}
 		CL_DemoCompleted ();
 		return;
 	}
 	buf.cursize = LittleLong( buf.cursize );
 	if ( buf.cursize == -1 ) {
+		if ( g_jkDemoSeeking ) {
+			s_jkDemoSeekHitEof = qtrue;
+			return;
+		}
 		CL_DemoCompleted ();
 		return;
 	}
 	if ( buf.cursize > buf.maxsize ) {
 		Com_Error (ERR_DROP, "CL_ReadDemoMessage: demoMsglen > MAX_MSGLEN");
 	}
-	r = FS_Read( buf.data, buf.cursize, clc.demofile );
+	r = CL_DemoReadBytes( buf.data, buf.cursize, clc.demofile );
 	if ( r != buf.cursize ) {
 		Com_Printf( "Demo file was truncated.\n");
+		if ( g_jkDemoSeeking ) {
+			s_jkDemoSeekHitEof = qtrue;
+			return;
+		}
 		CL_DemoCompleted ();
 		return;
 	}
@@ -530,6 +620,161 @@ void CL_ReadDemoMessage( void ) {
 	clc.lastPacketTime = cls.realtime;
 	buf.readcount = 0;
 	CL_ParseServerMessage( &buf );
+}
+
+qboolean g_jkDemoSkipSnapshot = qfalse;
+
+typedef struct {
+	int fileOffset;
+	int nextOffset;
+	int messageSeq;
+	int snapTime;
+	int deltaNum;
+	byte hasNonSnap;
+	byte needSnap;
+} demoPktIndex_t;
+
+static demoPktIndex_t *s_jkDemoPkts = NULL;
+static int s_jkDemoPktsCap = 0;
+static int s_jkDemoPktsCount = 0;
+
+/*
+====================
+CL_ScanDemoTimeBounds
+====================
+*/
+void CL_ScanDemoTimeBounds( fileHandle_t demoFile ) {
+	static byte bufData[MAX_MSGLEN];
+	msg_t buf;
+	int s, r;
+	int firstTime = 0;
+	int firstAnyTime = 0;
+	int lastTime = 0;
+
+	if ( !demoFile ) {
+		return;
+	}
+
+	s_jkDemoPktsCount = 0;
+	FS_Seek( demoFile, 0, FS_SEEK_END );
+	int fileLen = FS_FTell( demoFile );
+	FS_Seek( demoFile, 0, FS_SEEK_SET );
+	if ( fileLen > 0 && fileLen <= 64 * 1024 * 1024 ) {
+		if ( fileLen > s_jkDemoMemCap ) {
+			if ( s_jkDemoMemBuf ) {
+				free( s_jkDemoMemBuf );
+			}
+			s_jkDemoMemBuf = (byte *)malloc( fileLen );
+			s_jkDemoMemCap = s_jkDemoMemBuf ? fileLen : 0;
+		}
+		if ( s_jkDemoMemBuf ) {
+			int got = FS_Read( s_jkDemoMemBuf, fileLen, demoFile );
+			FS_Seek( demoFile, 0, FS_SEEK_SET );
+			if ( got == fileLen ) {
+				s_jkDemoMemLen = fileLen;
+				s_jkDemoMemPos = 0;
+				s_jkDemoMemHandle = demoFile;
+			} else {
+				s_jkDemoMemLen = 0;
+				s_jkDemoMemPos = 0;
+				s_jkDemoMemHandle = 0;
+			}
+		}
+	} else {
+		s_jkDemoMemLen = 0;
+		s_jkDemoMemPos = 0;
+		s_jkDemoMemHandle = 0;
+	}
+
+	while ( 1 ) {
+		int pktOffset = ( s_jkDemoMemBuf && s_jkDemoMemLen > 0 && demoFile == s_jkDemoMemHandle ) ? s_jkDemoMemPos : -1;
+		r = CL_DemoReadBytes( &s, 4, demoFile );
+		if ( r != 4 ) {
+			break;
+		}
+		int msgSeq = LittleLong( s );
+		MSG_Init( &buf, bufData, sizeof( bufData ) );
+		r = CL_DemoReadBytes( &buf.cursize, 4, demoFile );
+		if ( r != 4 ) {
+			break;
+		}
+		buf.cursize = LittleLong( buf.cursize );
+		if ( buf.cursize == -1 || buf.cursize <= 0 || buf.cursize > buf.maxsize ) {
+			break;
+		}
+		r = CL_DemoReadBytes( buf.data, buf.cursize, demoFile );
+		if ( r != buf.cursize ) {
+			break;
+		}
+		int pktNextOffset = ( s_jkDemoMemBuf && s_jkDemoMemLen > 0 && demoFile == s_jkDemoMemHandle ) ? s_jkDemoMemPos : -1;
+
+		buf.readcount = 0;
+		MSG_Bitstream( &buf );
+		(void)MSG_ReadLong( &buf ); // reliableAcknowledge
+
+		int pktSnapTime = 0;
+		int pktDeltaNum = -1;
+		byte pktHasNonSnap = 0;
+
+		while ( buf.readcount <= buf.cursize ) {
+			int cmd = MSG_ReadByte( &buf );
+			if ( cmd == svc_EOF || cmd < 0 ) {
+				break;
+			}
+			if ( cmd == svc_nop ) {
+				continue;
+			} else if ( cmd == svc_serverCommand ) {
+				pktHasNonSnap = 1;
+				(void)MSG_ReadLong( &buf );
+				(void)MSG_ReadString( &buf );
+			} else if ( cmd == svc_snapshot ) {
+				int snapTime = MSG_ReadLong( &buf );
+				int deltaByte = MSG_ReadByte( &buf );
+				pktSnapTime = snapTime;
+				pktDeltaNum = ( deltaByte == 0 ) ? -1 : ( msgSeq - deltaByte );
+				if ( snapTime > 0 ) {
+					if ( firstAnyTime == 0 ) {
+						firstAnyTime = snapTime;
+					}
+					if ( firstTime == 0 && deltaByte == 0 ) {
+						firstTime = snapTime;
+					}
+					if ( snapTime > lastTime ) {
+						lastTime = snapTime;
+					}
+				}
+				break;
+			} else {
+				pktHasNonSnap = 1;
+				break;
+			}
+		}
+
+		if ( pktOffset >= 0 ) {
+			if ( s_jkDemoPktsCount >= s_jkDemoPktsCap ) {
+				int newCap = s_jkDemoPktsCap ? ( s_jkDemoPktsCap * 2 ) : 8192;
+				demoPktIndex_t *newPkts = (demoPktIndex_t *)realloc( s_jkDemoPkts, newCap * sizeof( demoPktIndex_t ) );
+				if ( newPkts ) {
+					s_jkDemoPkts = newPkts;
+					s_jkDemoPktsCap = newCap;
+				}
+			}
+			if ( s_jkDemoPktsCount < s_jkDemoPktsCap ) {
+				demoPktIndex_t *p = &s_jkDemoPkts[s_jkDemoPktsCount++];
+				p->fileOffset = pktOffset;
+				p->nextOffset = pktNextOffset;
+				p->messageSeq = msgSeq;
+				p->snapTime = pktSnapTime;
+				p->deltaNum = pktDeltaNum;
+				p->hasNonSnap = pktHasNonSnap;
+				p->needSnap = 0;
+			}
+		}
+	}
+
+	s_jkDemoStartTimeMs = ( firstTime > 0 ) ? firstTime : firstAnyTime;
+	s_jkDemoEndTimeMs = lastTime;
+	CL_DemoRewind( demoFile );
 }
 
 /*
@@ -633,6 +878,7 @@ void CL_PlayDemo_f( void ) {
 		return;
 #endif
 	}
+	CL_ScanDemoTimeBounds( clc.demofile );
 	Q_strncpyz( clc.demoName, arg, sizeof( clc.demoName ) );
 	Q_strncpyz( g_jkLastDemoName, arg, sizeof( g_jkLastDemoName ) );
 
@@ -2209,6 +2455,10 @@ CL_CheckTimeout
 ==================
 */
 void CL_CheckTimeout( void ) {
+	if ( clc.demoplaying ) {
+		cl.timeoutcount = 0;
+		return;
+	}
 	//
 	// check timeout
 	//
@@ -2253,8 +2503,8 @@ CL_CheckUserinfo
 ==================
 */
 void CL_CheckUserinfo( void ) {
-	// don't add reliable commands when not yet connected
-	if ( cls.state < CA_CONNECTED ) {
+	// don't add reliable commands when not yet connected or during demo playback
+	if ( cls.state < CA_CONNECTED || clc.demoplaying ) {
 		return;
 	}
 	// don't overflow the reliable command buffer when paused
@@ -2356,10 +2606,24 @@ void CL_Frame ( int msec ) {
 
 	if ( clc.demoplaying && cls.state == CA_ACTIVE && cl.snap.valid ) {
 		g_jkActiveRenderedFrames++;
-		if ( g_jkActiveRenderedFrames == 1 ) {
-			cl.serverTimeDelta = cl.snap.serverTime - cls.realtime;
-			cl.oldServerTime = cl.snap.serverTime;
-			cl.serverTime = cl.snap.serverTime;
+		if ( g_jkPinServerTimeFrames > 0 ) {
+			g_jkPinServerTimeFrames--;
+			if ( g_jkPinnedServerTime > 0 ) {
+				cl.serverTime = g_jkPinnedServerTime;
+				cl.oldServerTime = cl.serverTime;
+				cl.oldFrameServerTime = cl.serverTime;
+				cl.serverTimeDelta = cl.serverTime - cls.realtime;
+			}
+			extern int com_frameTime;
+			com_frameTime = Com_Milliseconds();
+		} else if ( g_jkActiveRenderedFrames <= 6 ) {
+			int startTime = ( s_jkDemoStartTimeMs > 0 ) ? s_jkDemoStartTimeMs : cl.snap.serverTime;
+			cl.serverTime = startTime;
+			cl.oldServerTime = startTime;
+			cl.oldFrameServerTime = startTime;
+			cl.serverTimeDelta = startTime - cls.realtime;
+			extern int com_frameTime;
+			com_frameTime = Com_Milliseconds();
 		}
 	}
 
@@ -4233,6 +4497,7 @@ void CL_CursorButton( int key ) {
 #endif
 
 qboolean g_jkJustResumed = qfalse;
+void FX_Stop( void );
 
 extern "C" {
 
@@ -4362,6 +4627,7 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoLoad( const char *demoName ) {
 	if ( !checkFile ) {
 		return 0;
 	}
+	CL_ScanDemoTimeBounds( checkFile );
 	FS_FCloseFile( checkFile );
 	g_jkDemoCompleted = qfalse;
 	g_jkActiveRenderedFrames = 0;
@@ -4499,50 +4765,289 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoPrewarmAssets( void ) {
 	if ( g_jkAssetsPrewarmed ) {
 		return 1;
 	}
-	if ( !cls.rendererStarted || !re || !re->RegisterModel || !re->RegisterShaderNoMip ) {
+	if ( !cls.rendererStarted || !re || !re->RegisterShaderNoMip ) {
 		return 0;
 	}
 	g_jkAssetsPrewarmed = qtrue;
-
-	// Pre-register the 21.8MB shared humanoid animation skeleton (.gla) and common MP models/HUD shaders
-	// so they stay resident in CachedModels and AllocatedImages before a demo is clicked.
-	re->RegisterModel( "models/players/_humanoid/_humanoid.gla" );
-	if ( re->RegisterFont ) {
-		re->RegisterFont( "ocr_a" );
-		re->RegisterFont( "ergoec" );
-	}
-	static const char * const prewarmShaders[] = {
-		"gfx/2d/charsgrid_med",
-		"gfx/2d/crosshaira",
-		"gfx/2d/crosshairb",
-		"gfx/hud/background",
-		"gfx/hud/background_f",
-		"gfx/hud/load_tick",
-		"gfx/hud/load_tick_cap",
-		"gfx/hud/saber_stylesFast",
-		"gfx/hud/saber_stylesMed",
-		"gfx/hud/saber_stylesStrong",
-		"gfx/hud/mpi_rflag",
-		"gfx/hud/mpi_bflag",
-		"gfx/hud/mpi_rflag_x",
-		"gfx/hud/mpi_bflag_x",
-		"gfx/hud/mpi_rflag_ys",
-		"gfx/hud/mpi_bflag_ys",
-		"gfx/mp/chat_icon"
-	};
-	for ( size_t i = 0; i < sizeof( prewarmShaders ) / sizeof( prewarmShaders[0] ); i++ ) {
-		re->RegisterShaderNoMip( prewarmShaders[i] );
-	}
-	static const char * const prewarmModels[] = {
-		"models/players/kyle/model.glm",
-		"models/weapons2/saber/saber_w.glm",
-		"models/flags/r_flag.md3",
-		"models/flags/b_flag.md3"
-	};
-	for ( size_t i = 0; i < sizeof( prewarmModels ) / sizeof( prewarmModels[0] ); i++ ) {
-		re->RegisterModel( prewarmModels[i] );
-	}
+	re->RegisterShaderNoMip( "gfx/2d/charsgrid_med" );
 	return 1;
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void CG_ResetForDemoSeek( int serverCommandSeq, int processedSnapNum );
+extern "C" void CG_GetDemoDebugState( float *outFloats, int maxCount );
+extern "C" void CG_ExecuteNewServerCommands( int latestSequence );
+extern int FS_GetLoadedPackCount( void );
+#endif
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetStartTimeMs( void ) {
+	return s_jkDemoStartTimeMs;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetEndTimeMs( void ) {
+	return s_jkDemoEndTimeMs;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetDurationMs( void ) {
+	if ( s_jkDemoEndTimeMs <= s_jkDemoStartTimeMs ) {
+		return 0;
+	}
+	return s_jkDemoEndTimeMs - s_jkDemoStartTimeMs;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetCurrentTimeMs( void ) {
+	if ( !clc.demoplaying || s_jkDemoStartTimeMs <= 0 ) {
+		return 0;
+	}
+	int curServerTime = cl.serverTime;
+	if ( cl.snap.valid && ( curServerTime == cl.snap.serverTime - 1 || curServerTime <= 0 ) ) {
+		curServerTime = cl.snap.serverTime;
+	}
+	int elapsed = curServerTime - s_jkDemoStartTimeMs;
+	if ( elapsed < 0 ) {
+		elapsed = 0;
+	}
+	int duration = JK_DemoGetDurationMs();
+	if ( duration > 0 && elapsed > duration ) {
+		elapsed = duration;
+	}
+	return elapsed;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoSetLoop( int enabled ) {
+	s_jkDemoLoopEnabled = enabled ? qtrue : qfalse;
+	return s_jkDemoLoopEnabled ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetLoop( void ) {
+	return s_jkDemoLoopEnabled ? 1 : 0;
+}
+
+extern int g_jkSeekTargetServerTime;
+extern "C" void CL_ResetSeekEntityCache( void );
+extern "C" void CL_MaterializeSeekSnapshot( clSnapshot_t *snap );
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoSeekToMs( int targetOffsetMs ) {
+	if ( (!clc.demoplaying || !clc.demofile) && g_jkLastDemoName[0] ) {
+		Cbuf_AddText( va( "demo \"%s\"\n", g_jkLastDemoName ) );
+		Cbuf_Execute();
+	}
+	if ( !clc.demoplaying || !clc.demofile ) {
+		return -1;
+	}
+	if ( targetOffsetMs < 0 ) {
+		targetOffsetMs = 0;
+	}
+	int duration = JK_DemoGetDurationMs();
+	if ( duration > 0 && targetOffsetMs > duration ) {
+		targetOffsetMs = duration;
+	}
+	int targetServerTime = s_jkDemoStartTimeMs + targetOffsetMs;
+	int wasPaused = ( cl_freezeDemo && cl_freezeDemo->integer && !g_jkDemoCompleted ) ? 1 : 0;
+	g_jkDemoCompleted = qfalse;
+
+	g_jkDemoSeeking = qtrue;
+	g_jkDemoSeekingRewind = qtrue;
+	g_jkSeekTargetServerTime = targetServerTime;
+	s_jkDemoSeekHitEof = qfalse;
+
+	if ( targetOffsetMs == 0 || !cl.snap.valid || targetServerTime < cl.snap.serverTime ) {
+		CL_DemoRewind( clc.demofile );
+		CL_ResetSeekEntityCache();
+		Com_Memset( cl.snapshots, 0, sizeof( cl.snapshots ) );
+		Com_Memset( &cl.snap, 0, sizeof( cl.snap ) );
+		Com_Memset( cl.parseEntities, 0, sizeof( cl.parseEntities ) );
+		cl.parseEntitiesNum = 0;
+		clc.firstDemoFrameSkipped = qfalse;
+
+		int safety = 0;
+		while ( ( !cl.snap.valid || ( cl.snap.snapFlags & SNAPFLAG_NOT_ACTIVE ) ) && clc.demoplaying && !s_jkDemoSeekHitEof && safety < 200000 ) {
+			CL_ReadDemoMessage();
+			// Drain serverCommands via CL_GetServerCommand (CG_ExecuteNewServerCommands synced via CG_ResetForDemoSeek)
+			while ( clc.lastExecutedServerCommand < clc.serverCommandSequence ) {
+				CL_GetServerCommand( clc.lastExecutedServerCommand + 1 );
+			}
+			safety++;
+		}
+	}
+
+	if ( cl.snap.valid && cl.snap.serverTime < targetServerTime && s_jkDemoMemBuf && s_jkDemoMemLen > 0 && clc.demofile == s_jkDemoMemHandle && s_jkDemoPktsCount > 0 ) {
+		int startIdx = -1;
+		for ( int i = 0; i < s_jkDemoPktsCount; i++ ) {
+			if ( s_jkDemoPkts[i].fileOffset == s_jkDemoMemPos ) {
+				startIdx = i;
+				break;
+			}
+		}
+		int targetIdx = -1;
+		if ( startIdx >= 0 ) {
+			for ( int i = startIdx; i < s_jkDemoPktsCount; i++ ) {
+				if ( s_jkDemoPkts[i].snapTime >= targetServerTime ) {
+					targetIdx = i;
+					break;
+				}
+			}
+			if ( targetIdx < 0 ) {
+				targetIdx = s_jkDemoPktsCount - 1;
+			}
+		}
+		if ( startIdx >= 0 && targetIdx >= startIdx ) {
+			for ( int i = startIdx; i <= targetIdx; i++ ) {
+				s_jkDemoPkts[i].needSnap = 0;
+			}
+			int tailStart = ( targetIdx - 64 > startIdx ) ? ( targetIdx - 64 ) : startIdx;
+			for ( int i = tailStart; i <= targetIdx; i++ ) {
+				if ( s_jkDemoPkts[i].snapTime > 0 ) {
+					s_jkDemoPkts[i].needSnap = 1;
+				}
+			}
+			for ( int i = targetIdx; i >= startIdx; i-- ) {
+				if ( s_jkDemoPkts[i].needSnap && s_jkDemoPkts[i].deltaNum >= 0 ) {
+					int wantSeq = s_jkDemoPkts[i].deltaNum;
+					for ( int j = i - 1; j >= startIdx && i - j <= 64; j-- ) {
+						if ( s_jkDemoPkts[j].messageSeq == wantSeq ) {
+							s_jkDemoPkts[j].needSnap = 1;
+							break;
+						}
+					}
+				}
+			}
+			for ( int i = startIdx; i <= targetIdx && clc.demoplaying && !s_jkDemoSeekHitEof; i++ ) {
+				if ( !s_jkDemoPkts[i].needSnap && !s_jkDemoPkts[i].hasNonSnap ) {
+					s_jkDemoMemPos = s_jkDemoPkts[i].nextOffset;
+					clc.serverMessageSequence = s_jkDemoPkts[i].messageSeq;
+					continue;
+				}
+				s_jkDemoMemPos = s_jkDemoPkts[i].fileOffset;
+				g_jkDemoSkipSnapshot = s_jkDemoPkts[i].needSnap ? qfalse : qtrue;
+				CL_ReadDemoMessage();
+				g_jkDemoSkipSnapshot = qfalse;
+				while ( clc.lastExecutedServerCommand < clc.serverCommandSequence ) {
+					CL_GetServerCommand( clc.lastExecutedServerCommand + 1 );
+				}
+				if ( cl.snap.valid && cl.snap.serverTime >= targetServerTime ) {
+					break;
+				}
+			}
+		}
+	}
+
+	int safety = 0;
+	while ( cl.snap.valid && cl.snap.serverTime < targetServerTime && clc.demoplaying && !s_jkDemoSeekHitEof && safety < 200000 ) {
+		CL_ReadDemoMessage();
+		// Drain serverCommands via CL_GetServerCommand (CG_ExecuteNewServerCommands synced via CG_ResetForDemoSeek)
+		while ( clc.lastExecutedServerCommand < clc.serverCommandSequence ) {
+			CL_GetServerCommand( clc.lastExecutedServerCommand + 1 );
+		}
+		safety++;
+	}
+
+	g_jkDemoSkipSnapshot = qfalse;
+	g_jkDemoSeeking = qfalse;
+	g_jkDemoSeekingRewind = qfalse;
+
+	if ( cl.snap.valid ) {
+		int baseMsgNum = cl.snap.messageNum;
+		int baseServerTime = cl.snap.serverTime;
+		CL_MaterializeSeekSnapshot( &cl.snapshots[baseMsgNum & PACKET_MASK] );
+		cl.snap = cl.snapshots[baseMsgNum & PACKET_MASK];
+		if ( !wasPaused && !s_jkDemoSeekHitEof && clc.demoplaying ) {
+			int lookaheadSafety = 0;
+			while ( clc.demoplaying && !s_jkDemoSeekHitEof && cl.snap.valid && cl.snap.serverTime <= baseServerTime && lookaheadSafety < 16 ) {
+				g_jkDemoSeeking = qtrue;
+				CL_ReadDemoMessage();
+				g_jkDemoSeeking = qfalse;
+				while ( clc.lastExecutedServerCommand < clc.serverCommandSequence ) {
+					CL_GetServerCommand( clc.lastExecutedServerCommand + 1 );
+				}
+				lookaheadSafety++;
+			}
+			if ( cl.snap.valid ) {
+				CL_MaterializeSeekSnapshot( &cl.snapshots[cl.snap.messageNum & PACKET_MASK] );
+				cl.snap = cl.snapshots[cl.snap.messageNum & PACKET_MASK];
+			}
+		}
+		cl.newSnapshots = qfalse;
+		cl.serverTime = ( wasPaused || s_jkDemoSeekHitEof ) ? ( baseServerTime - 1 ) : baseServerTime;
+		cl.oldServerTime = cl.serverTime;
+		cl.oldFrameServerTime = baseServerTime;
+		cl.serverTimeDelta = cl.serverTime - cls.realtime;
+		g_jkPinnedServerTime = cl.serverTime;
+		g_jkPinServerTimeFrames = 1;
+		clc.firstDemoFrameSkipped = qtrue;
+		if ( cls.state >= CA_PRIMED ) {
+			cls.state = CA_ACTIVE;
+		}
+		FX_Stop();
+#ifdef __EMSCRIPTEN__
+		if ( cls.cgameStarted ) {
+			CG_ResetForDemoSeek( clc.serverCommandSequence, ( baseMsgNum > 0 ) ? ( baseMsgNum - 1 ) : 0 );
+		}
+#endif
+	}
+
+	s_jkDemoSeekHitEof = qfalse;
+	Cvar_Set( "cl_freezeDemo", wasPaused ? "1" : "0" );
+	com_frameTime = Com_Milliseconds();
+	return JK_DemoGetCurrentTimeMs();
+}
+
+EMSCRIPTEN_KEEPALIVE const char *JK_DemoGetDebugJSON( void ) {
+	static char s_debugJson[1024];
+	float d[20];
+	Com_Memset( d, 0, sizeof( d ) );
+#ifdef __EMSCRIPTEN__
+	if ( cls.cgameStarted ) {
+		CG_GetDemoDebugState( d, 20 );
+	}
+#endif
+	Com_sprintf(
+		s_debugJson,
+		sizeof( s_debugJson ),
+		"{\"clServerTime\":%d,\"clSnapTime\":%d,\"clSnapMsg\":%d,\"clSnapOrigin\":[%.2f,%.2f,%.2f],"
+		"\"cgTime\":%d,\"cgSnapTime\":%d,\"cgNextSnapTime\":%d,\"cgClientNum\":%d,"
+		"\"cgSnapOrigin\":[%.2f,%.2f,%.2f],\"ppsOrigin\":[%.2f,%.2f,%.2f],"
+		"\"viewOrg\":[%.2f,%.2f,%.2f],\"centLerpOrigin\":[%.2f,%.2f,%.2f],"
+		"\"bryarFrontFlash\":%d,\"bryarShotEffect\":%d,\"bryarPowerupShotEffect\":%d,\"thirdPerson\":%d}",
+		cl.serverTime,
+		cl.snap.valid ? cl.snap.serverTime : 0,
+		cl.snap.valid ? cl.snap.messageNum : 0,
+		cl.snap.valid ? cl.snap.ps.origin[0] : 0.0f,
+		cl.snap.valid ? cl.snap.ps.origin[1] : 0.0f,
+		cl.snap.valid ? cl.snap.ps.origin[2] : 0.0f,
+		(int)d[0], (int)d[1], (int)d[2], (int)d[3],
+		d[4], d[5], d[6],
+		d[7], d[8], d[9],
+		d[10], d[11], d[12],
+		d[13], d[14], d[15],
+		(int)d[16], (int)d[17], (int)d[18], (int)d[19]
+	);
+	return s_debugJson;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoTogglePause( void ) {
+	return JK_DemoTogglePaused();
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetPK3RangeRequests( void ) {
+	return JK_DemoGetPk3RangeRequests();
+}
+
+EMSCRIPTEN_KEEPALIVE double JK_DemoGetPK3BytesTransferred( void ) {
+	return JK_DemoGetPk3BytesTransferred();
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetLoadedPackCount( void ) {
+#ifdef __EMSCRIPTEN__
+	return FS_GetLoadedPackCount();
+#else
+	return 0;
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoGetServerTimeMs( void ) {
+	return JK_DemoGetServerTime();
+}
+
 } // extern "C"
+
