@@ -2117,11 +2117,15 @@ void RB_EndSurface( void ) {
 
 	if ( tess.shader == tr.shadowShader ) {
 		RB_ShadowTessEnd();
+		tess.numIndexes = 0;
+		tess.numVertexes = 0;
 		return;
 	}
 
 	// for debugging of sort order issues, stop rendering after a given sort value
 	if ( r_debugSort->integer && r_debugSort->integer < tess.shader->sort ) {
+		tess.numIndexes = 0;
+		tess.numVertexes = 0;
 		return;
 	}
 
@@ -2132,6 +2136,8 @@ void RB_EndSurface( void ) {
 		{
 			if(tess.currentStageIteratorFunc == RB_StageIteratorSky)
 			{	// don't process these tris at all
+				tess.numIndexes = 0;
+				tess.numVertexes = 0;
 				return;
 			}
 		}
@@ -2142,6 +2148,8 @@ void RB_EndSurface( void ) {
 			{
 				if( !(tess.currentStageIteratorFunc == RB_StageIteratorSky))
 				{	// /only/ process sky tris
+					tess.numIndexes = 0;
+					tess.numVertexes = 0;
 					return;
 				}
 			}
