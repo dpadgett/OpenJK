@@ -1062,11 +1062,6 @@ sfxHandle_t	S_RegisterSound( const char *name)
 
 void S_memoryLoad(sfx_t	*sfx)
 {
-#ifdef __EMSCRIPTEN__
-	S_DefaultSound( sfx );
-	sfx->bDefaultSound = qfalse;
-	sfx->bInMemory = qtrue;
-#else
 	// load the sound file...
 	//
 	if ( !S_LoadSound( sfx ) )
@@ -1075,7 +1070,6 @@ void S_memoryLoad(sfx_t	*sfx)
 		sfx->bDefaultSound = qtrue;
 	}
 	sfx->bInMemory = qtrue;
-#endif
 }
 
 //=============================================================================
