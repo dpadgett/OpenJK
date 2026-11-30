@@ -179,10 +179,12 @@ vm_t *VM_Create( vmSlots_t vmSlot ) {
 
 #ifdef __EMSCRIPTEN__
 	if ( vmSlot == VM_CGAME ) {
+		FS_FindPureDLL( vm->name );
 		vm->GetModuleAPI = (GetModuleAPIProc *)GetCGameAPI_Static;
 		vm->dllHandle = (void *)1;
 		return vm;
 	} else if ( vmSlot == VM_UI ) {
+		FS_FindPureDLL( vm->name );
 		vm->GetModuleAPI = (GetModuleAPIProc *)GetUIAPI_Static;
 		vm->dllHandle = (void *)1;
 		return vm;

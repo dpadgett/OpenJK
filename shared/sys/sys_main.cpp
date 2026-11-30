@@ -744,9 +744,13 @@ char *Sys_StripAppBundle( char *dir )
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
+extern void CL_WasmOnMainLoopFrame( double frameElapsedMs );
 static void Sys_MainLoopFrame( void )
 {
+	double startMs = emscripten_get_now();
 	Com_Frame();
+	double elapsedMs = emscripten_get_now() - startMs;
+	CL_WasmOnMainLoopFrame( elapsedMs );
 }
 #endif
 

@@ -36,8 +36,25 @@ qboolean CG_WorldCoordToScreenCoordFloat(vec3_t worldCoord, float *x, float *y);
 qboolean CG_CalcMuzzlePoint( int entityNum, vec3_t muzzle );
 static void CG_DrawSiegeTimer(int timeRemaining, qboolean isMyTeam);
 static void CG_DrawSiegeDeathTimer( int timeRemaining );
+static void CG_StrafeHelper( centity_t *cent );//japro start
 // nmckenzie: DUEL_HEALTH
 void CG_DrawDuelistHealth ( float x, float y, float w, float h, int duelist );
+
+#define SHELPER_SUPEROLDSTYLE	(1<<0)
+#define SHELPER_OLDSTYLE		(1<<1)
+#define SHELPER_NEWBARS			(1<<2)
+#define SHELPER_OLDBARS			(1<<3)
+#define SHELPER_SOUND			(1<<4)
+#define SHELPER_W				(1<<5)
+#define SHELPER_WA				(1<<6)
+#define SHELPER_WD				(1<<7)
+#define SHELPER_A				(1<<8)
+#define SHELPER_D				(1<<9)
+#define SHELPER_REAR			(1<<10)
+#define SHELPER_CENTER			(1<<11)
+#define SHELPER_ACCELMETER		(1<<12)
+#define SHELPER_WEZE			(1<<13)
+#define SHELPER_CROSSHAIR		(1<<14)
 
 // used for scoreboard
 extern displayContextDef_t cgDC;
@@ -128,6 +145,7 @@ int MenuFontToHandle(int iMenuFont)
 		case FONT_SMALL2:	return cgDC.Assets.qhSmall2Font;
 		case FONT_MEDIUM:	return cgDC.Assets.qhMediumFont;
 		case FONT_LARGE:	return cgDC.Assets.qhMediumFont;//cgDC.Assets.qhBigFont;
+		case FONT_HUD:		return cgDC.Assets.qhHudFont;
 			//fixme? Big fonr isn't registered...?
 	}
 
@@ -1315,11 +1333,25 @@ static void CG_DrawSimpleForcePower( const centity_t *cent )
 	CG_DrawProportionalString( SCREEN_WIDTH - (18 + 14 + 32), (SCREEN_HEIGHT - 80) + 40 + 14, num, UI_SMALLFONT | UI_DROPSHADOW, colorTable[calcColor] );
 }
 
+static void CG_CalculateSpeed(centity_t *cent) {
+	if (cg.predictedPlayerState.m_iVehicleNum) {
+		centity_t *vehCent = &cg_entities[cg.predictedPlayerState.m_iVehicleNum];
+
+		const float * const velocity = (cent->currentState.clientNum == cg.clientNum ? vehCent->playerState->velocity : vehCent->currentState.pos.trDelta);
+		cg.currentSpeed = sqrtf(velocity[0] * velocity[0] + velocity[1] * velocity[1]); // is this right?
+	}
+	else {
+		const float * const velocity = (cent->currentState.clientNum == cg.clientNum ? cg.predictedPlayerState.velocity : cent->currentState.pos.trDelta);
+		cg.currentSpeed = sqrtf(velocity[0] * velocity[0] + velocity[1] * velocity[1]); // is this right?
+	}
+}
+
 /*
 ================
 CG_DrawHUD
 ================
 */
+void Dzikie_CG_DrawLine (float x1, float y1, float x2, float y2, float size, vec4_t color, float alpha, float ycutoff);
 void CG_DrawHUD(centity_t	*cent)
 {
 	menuDef_t	*menuHUD = NULL;
@@ -1327,7 +1359,101 @@ void CG_DrawHUD(centity_t	*cent)
 	const char *scoreStr = NULL;
 	int	scoreBias;
 	char scoreBiasStr[16];
+	
+	if (cg_strafeHelper.integer)
+		CG_CalculateSpeed(cent);
 
+//JAPRO - Clientside - Strafehelper Start
+	if (cg_strafeHelper.integer)
+		CG_StrafeHelper(cent);
+	if (cg_strafeHelper.integer & SHELPER_CROSSHAIR) {
+		vec4_t		hcolor;
+		float		lineWidth;
+		
+		{//if (!cg.crosshairColor[0] && !cg.crosshairColor[1] && !cg.crosshairColor[2]) { //default to white
+			hcolor[0] = 1.0f;
+			hcolor[1] = 1.0f;
+			hcolor[2] = 1.0f;
+			hcolor[3] = 1.0f;
+		}
+		/*else {
+			hcolor[0] = cg.crosshairColor[0];
+			hcolor[1] = cg.crosshairColor[1];
+			hcolor[2] = cg.crosshairColor[2];
+			hcolor[3] = cg.crosshairColor[3];
+		}*/
+
+		lineWidth = cg_strafeHelperLineWidth.value;
+		if (lineWidth < 0.25f)
+			lineWidth = 0.25f;
+		else if (lineWidth > 5)
+			lineWidth = 5;
+
+		Dzikie_CG_DrawLine(SCREEN_WIDTH / 2, (SCREEN_HEIGHT / 2) - 5, SCREEN_WIDTH / 2, (SCREEN_HEIGHT / 2) + 5, lineWidth* /*cgs.widthRatioCoef*/1.0f, hcolor, hcolor[3], 0); //640x480, 320x240
+	}
+
+	if(cg_newHud.integer)
+	{
+		int x = 0;
+		int y = SCREEN_HEIGHT-80;
+		char ammoString[64];
+		int weapX = x;
+		float smScale = 0.6f;
+		
+		CG_Text_Paint(x+5, y+40+CG_Text_Height(0,1.0,FONT_HUD)+5, smScale, colorTable[CT_WHITE], 
+			va( "Health" ), 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
+
+		CG_Text_Paint(x+15+CG_Text_Width(va( "Health" ),smScale,FONT_HUD), y+40+CG_Text_Height(0,1.0,FONT_HUD)+5 - (CG_Text_Height(0,1.0,FONT_HUD) - CG_Text_Height(0,smScale,FONT_HUD)),
+			1.0, colorTable[CT_WHITE], va( "%i", cg.snap->ps.stats[STAT_HEALTH] ), 
+			0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
+		
+		CG_Text_Paint(x+5, y+40, smScale, colorTable[CT_WHITE], 
+			va( "Shield" ), 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
+		
+		CG_Text_Paint(x+15+CG_Text_Width(va( "Shield" ),smScale,FONT_HUD), y+40 - (CG_Text_Height(0,1.0,FONT_HUD) - CG_Text_Height(0,smScale,FONT_HUD)), 1.0, colorTable[CT_WHITE], 
+			va( "%i", cg.snap->ps.stats[STAT_ARMOR] ), 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
+
+		if (cg.snap->ps.weapon == WP_SABER)
+		{
+			if (cg.snap->ps.fd.saberDrawAnimLevel == SS_DUAL)
+			{
+				Com_sprintf(ammoString, sizeof(ammoString), "AKIMBO");
+				weapX += 16;
+			}
+			else if (cg.snap->ps.fd.saberDrawAnimLevel == SS_STAFF)
+			{
+				Com_sprintf(ammoString, sizeof(ammoString), "STAFF");
+				weapX += 16;
+			}
+			else if (cg.snap->ps.fd.saberDrawAnimLevel == FORCE_LEVEL_3)
+			{
+				Com_sprintf(ammoString, sizeof(ammoString), "STRONG");
+				weapX += 16;
+			}
+			else if (cg.snap->ps.fd.saberDrawAnimLevel == FORCE_LEVEL_2)
+			{
+				Com_sprintf(ammoString, sizeof(ammoString), "MEDIUM");
+				weapX += 16;
+			}
+			else
+			{
+				Com_sprintf(ammoString, sizeof(ammoString), "FAST");
+			}
+		}
+		else
+		{
+			Com_sprintf(ammoString, sizeof(ammoString), "%i", cg.snap->ps.ammo[weaponData[cent->currentState.weapon].ammoIndex]);
+		}
+		
+		CG_Text_Paint(SCREEN_WIDTH-(weapX+16+32), y+40, 1.0, colorTable[CT_HUD_ORANGE], 
+			ammoString, 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
+
+		CG_Text_Paint(SCREEN_WIDTH-(x+18+14+32), y+40+14, 1.0, colorTable[CT_ICON_BLUE], 
+			va( "%i", cg.snap->ps.fd.forcePower), 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
+
+		return;
+	}
+	else
 	if (cg_hudFiles.integer)
 	{
 		int x = 0;
@@ -2865,9 +2991,15 @@ void CG_DrawTeamBackground( int x, int y, int w, int h, float alpha, int team )
 		hcolor[1] = .2f;
 		hcolor[2] = .2f;
 	} else if ( team == TEAM_BLUE ) {
+#ifdef TEAM_GREEN
+		hcolor[0] = .2f;
+		hcolor[1] = .8f;
+		hcolor[2] = .2f;
+#else
 		hcolor[0] = .2f;
 		hcolor[1] = .2f;
 		hcolor[2] = 1;
+#endif
 	} else {
 		return;
 	}
@@ -3170,7 +3302,21 @@ static float CG_DrawFPS( float y ) {
 	}
 	fps = 1000 * FPS_FRAMES / total;
 
+#ifdef __EMSCRIPTEN__
+	{
+		char simHzBuf[16];
+		int simHz;
+		trap->Cvar_VariableStringBuffer( "cl_wasmSimHz", simHzBuf, sizeof( simHzBuf ) );
+		simHz = atoi( simHzBuf );
+		if ( simHz > fps + 10 ) {
+			s = va( "%ifps (%ihz)", fps, simHz );
+		} else {
+			s = va( "%ifps", fps );
+		}
+	}
+#else
 	s = va( "%ifps", fps );
+#endif
 	w = CG_DrawStrlen( s ) * BIGCHAR_WIDTH;
 
 	CG_DrawBigString( 635 - w + xOffset, y + 2, s, 1.0F);
@@ -3825,6 +3971,92 @@ static float CG_DrawTimer( float y ) {
 	return y + BIGCHAR_HEIGHT + 4;
 }
 
+/*
+=================
+CG_DrawSpeed
+=================
+*/
+static float CG_DrawSpeed( float y ) {
+	char		*s;
+	int			w;
+	int			xOffset = 0;
+	static float minJumpHeight = 0.0f, maxJumpHeight = 0.0f;
+	static int	lastZVel = 0;
+
+#ifdef _XBOX
+	xOffset = -40;
+#endif
+
+	if( (int)cg.snap->ps.velocity[2] > 0 )
+	{
+		if( lastZVel == 0 )
+			minJumpHeight = cg.snap->ps.origin[2];
+		maxJumpHeight = cg.snap->ps.origin[2];
+	}
+	
+	lastZVel = (int)cg.snap->ps.velocity[2];
+
+	s = va( "%i XYvel", (int)sqrt( cg.snap->ps.velocity[0]*cg.snap->ps.velocity[0] + cg.snap->ps.velocity[1]*cg.snap->ps.velocity[1] ) );
+	w = CG_DrawStrlen( s ) * BIGCHAR_WIDTH;
+
+	CG_DrawBigString( 635 - w + xOffset, y + 2, s, 1.0F);
+	
+	y += BIGCHAR_HEIGHT + 4;
+	
+	if( cg_drawSpeed.integer > 1 )
+	{
+		s = va( "%i Zvel", (int)cg.snap->ps.velocity[2] );
+		w = CG_DrawStrlen( s ) * BIGCHAR_WIDTH;
+	
+		CG_DrawBigString( 635 - w + xOffset, y + 2, s, 1.0F);
+		
+		y += BIGCHAR_HEIGHT + 4;
+	}
+	
+	if( cg_drawSpeed.integer > 2 )
+	{
+		s = va( "%i jump", (int)(maxJumpHeight - minJumpHeight) );
+		w = CG_DrawStrlen( s ) * BIGCHAR_WIDTH;
+	
+		CG_DrawBigString( 635 - w + xOffset, y + 2, s, 1.0F);
+		
+		y += BIGCHAR_HEIGHT + 4;
+	}
+
+	return y;
+}
+
+/*
+=================
+CG_DrawAccel
+=================
+*/
+static float CG_DrawAccel( float y ) {
+	char		*s;
+	int			w;
+	int			xOffset = 0;
+	static vec3_t	lastVel;
+	static int		lastTime = 0;
+	vec3_t		temp;
+
+#ifdef _XBOX
+	xOffset = -40;
+#endif
+	
+	VectorSubtract( cg.snap->ps.velocity, lastVel, temp );
+	VectorScale( temp, 1 / ( cg.frametime / 1000.0f ), temp );
+	if( lastTime != cg.snap->serverTime ) {
+		VectorCopy( cg.snap->ps.velocity, lastVel );
+		lastTime = cg.snap->serverTime;
+	}
+
+	s = va( "%i accel", (int)sqrt( temp[0]*temp[0] + temp[1]*temp[1] ) );
+	w = CG_DrawStrlen( s ) * BIGCHAR_WIDTH;
+
+	CG_DrawBigString( 635 - w + xOffset, y + 2, s, 1.0F);
+
+	return y + BIGCHAR_HEIGHT + 4;
+}
 
 /*
 =================
@@ -3913,10 +4145,17 @@ static float CG_DrawTeamOverlay( float y, qboolean right, qboolean upper ) {
 		hcolor[2] = 0.0f;
 		hcolor[3] = 0.33f;
 	} else { // if ( cg.snap->ps.persistant[PERS_TEAM] == TEAM_BLUE )
+#ifdef TEAM_GREEN
+		hcolor[0] = 0.0f;
+		hcolor[1] = 0.8f;
+		hcolor[2] = 0.0f;
+		hcolor[3] = 0.33f;
+#else
 		hcolor[0] = 0.0f;
 		hcolor[1] = 0.0f;
 		hcolor[2] = 1.0f;
 		hcolor[3] = 0.33f;
+#endif
 	}
 	trap->R_SetColor( hcolor );
 	CG_DrawPic( x + xOffset, y, w, h, cgs.media.teamStatusBar );
@@ -4023,9 +4262,15 @@ static void CG_DrawPowerupIcons(int y)
 
 	for (j = 0; j < PW_NUM_POWERUPS; j++)
 	{
-		if (cg.snap->ps.powerups[j] > cg.time)
+		if (cg.snap->ps.powerups[j] > cg.time || (cg_drawRespawnTimer.integer && cg.powerupRespawnTime[j] > (cg.time - cgs.levelStartTime)))
 		{
 			int secondsleft = (cg.snap->ps.powerups[j] - cg.time)/1000;
+
+			if (secondsleft < 0) {
+				ico_size = 32;
+			} else {
+				ico_size = 64;
+			}
 
 			item = BG_FindItemForPowerup( j );
 
@@ -4048,16 +4293,53 @@ static void CG_DrawPowerupIcons(int y)
 					icoShader = trap->R_RegisterShader( item->icon );
 				}
 
-				CG_DrawPic( (640-(ico_size*1.1)) + xOffset, y, ico_size, ico_size, icoShader );
-
+				if (secondsleft < 0) {
+					vec4_t translucent = {1.0f, 1.0f, 1.0f, 0.5f};
+					trap->R_SetColor( translucent );
+					CG_DrawPic( (640-(ico_size*1.1)) + xOffset, y, ico_size, ico_size, icoShader );
+					trap->R_SetColor( colorTable[CT_WHITE] );
+				} else {
+					CG_DrawPic( (640-(ico_size*1.1)) + xOffset, y, ico_size, ico_size, icoShader );
+				}
+	
 				y += ico_size;
 
-				if (j != PW_REDFLAG && j != PW_BLUEFLAG && secondsleft < 999)
+				if (j != PW_REDFLAG && j != PW_BLUEFLAG && secondsleft < 999 && secondsleft >= 0)
 				{
 					CG_DrawProportionalString((640-(ico_size*1.1))+(ico_size/2) + xOffset, y-8, va("%i", secondsleft), UI_CENTER | UI_BIGFONT | UI_DROPSHADOW, colorTable[CT_WHITE]);
+					y += BIGCHAR_HEIGHT; //(ico_size/3);
 				}
 
-				y += (ico_size/3);
+				secondsleft = (cg.powerupRespawnTime[j] - (cg.time - cgs.levelStartTime)) / 1000;
+				if (cg_drawRespawnTimer.integer && j != PW_REDFLAG && j != PW_BLUEFLAG && secondsleft < 999 && secondsleft >= 0)
+				{
+					//int idx;
+					CG_DrawScaledProportionalString((640-(ico_size*1.1))+(ico_size/2) + xOffset, y-4, va("%i", secondsleft), UI_CENTER | UI_BIGFONT | UI_DROPSHADOW, colorTable[CT_MDGREY], 0.7f);
+					y += SMALLCHAR_HEIGHT;
+
+					// search for the ent, if it is visible
+					/*for ( idx = 0; idx < cg.snap->numEntities; idx++ ) {
+						centity_t *cent = &cg_entities[cg.snap->entities[idx].number];
+						if ( cent->currentValid && cent->currentState.eType == ET_ITEM && cent->currentState.modelindex < bg_numItems &&
+								&bg_itemlist[cent->currentState.modelindex] == item) {
+							// matches the powerup
+							float x, y;
+							vec3_t origin;
+							VectorCopy( cent->lerpOrigin, origin );
+							origin[2] += 50;
+							if ( CG_WorldCoordToScreenCoordFloat( origin, &x, &y ) )
+							{// not off screen, draw it
+								float scale = 1 / max(1, (Distance( cg.refdef.vieworg, origin ) / 1024));
+								//x -= 320;
+								//y -= 240;
+								//CG_DrawStringExt(x, y, va("%i", secondsleft), colorTable[CT_RED], qfalse, qtrue, TINYCHAR_WIDTH, TINYCHAR_HEIGHT, 3);
+								CG_DrawScaledProportionalString(x, y, va("%i", secondsleft), UI_CENTER | UI_BIGFONT | UI_DROPSHADOW, colorTable[CT_RED], scale);
+							}
+						}
+					}*/
+				}
+
+				y += TINYCHAR_HEIGHT;
 			}
 		}
 	}
@@ -4087,6 +4369,14 @@ static void CG_DrawUpperRight( void ) {
 	}
 	if ( cg_drawTimer.integer ) {
 		y = CG_DrawTimer( y );
+	}
+	
+	if( cg_drawSpeed.integer ) {
+		y = CG_DrawSpeed( y );
+	}
+	
+	if( cg_drawAccel.integer ) {
+		y = CG_DrawAccel( y );
 	}
 
 	if ( ( cgs.gametype >= GT_TEAM || cg.predictedPlayerState.m_iVehicleNum )
@@ -4923,6 +5213,11 @@ static void CG_DrawCrosshair( vec3_t worldPoint, int chEntValid ) {
 		return;
 	}
 
+	if (cg_strafeHelper.integer & SHELPER_CROSSHAIR)
+	{
+		return;
+	}
+
 	if (cg.snap->ps.fallingToDeath)
 	{
 		return;
@@ -5294,7 +5589,7 @@ static void CG_DrawCrosshair( vec3_t worldPoint, int chEntValid ) {
 qboolean CG_WorldCoordToScreenCoordFloat(vec3_t worldCoord, float *x, float *y)
 {
     vec3_t trans;
-    float xc, yc;
+    float xc, yc, xhalf;
     float px, py;
     float z;
 
@@ -5305,13 +5600,18 @@ qboolean CG_WorldCoordToScreenCoordFloat(vec3_t worldCoord, float *x, float *y)
 
     xc = 640 / 2.0;
     yc = 480 / 2.0;
+    xhalf = xc;
+    if ( cgs.glconfig.vidHeight > 0 && cgs.glconfig.vidWidth * 480 > cgs.glconfig.vidHeight * 640 &&
+        r_wideUI.integer ) {
+        xhalf = 240.0f * (float)cgs.glconfig.vidWidth / (float)cgs.glconfig.vidHeight;
+    }
 
 	// z = how far is the object in our forward direction
     z = DotProduct(trans, cg.refdef.viewaxis[0]);
     if (z <= 0.001)
         return qfalse;
 
-    *x = xc - DotProduct(trans, cg.refdef.viewaxis[1])*xc/(z*px);
+    *x = xc - DotProduct(trans, cg.refdef.viewaxis[1])*xhalf/(z*px);
     *y = yc - DotProduct(trans, cg.refdef.viewaxis[2])*yc/(z*py);
 
     return qtrue;
@@ -5695,7 +5995,7 @@ static void CG_DrawHolocronIcons(void)
 	}
 }
 
-static qboolean CG_IsDurationPower(int power)
+qboolean CG_IsDurationPower(int power)
 {
 	if (power == FP_HEAL ||
 		power == FP_SPEED ||
@@ -5741,6 +6041,9 @@ static void CG_DrawActivePowers(void)
 			CG_IsDurationPower(forcePowerSorted[i]))
 		{
 			CG_DrawPic( startx, starty, endx, endy, cgs.media.forcePowerIcons[forcePowerSorted[i]]);
+			if (cg_drawForceTimer.integer) {
+				CG_DrawScaledProportionalString(startx + (endx / 2), starty + endy + 2 - (BIGCHAR_HEIGHT / 2), va("%i", (cg.forcePowersEndTime[forcePowerSorted[i]] - (cg.time - cgs.levelStartTime)) / 1000), UI_CENTER | UI_BIGFONT | UI_DROPSHADOW, colorTable[CT_MDGREY], 0.7f);
+			}
 			startx += (icon_size+2); //+2 for spacing
 			if ((startx+icon_size) >= SCREEN_WIDTH-80)
 			{
@@ -5756,6 +6059,9 @@ static void CG_DrawActivePowers(void)
 	if (cg.snap->ps.fd.forceRageRecoveryTime > cg.time)
 	{
 		CG_DrawPic( startx, starty, endx, endy, cgs.media.rageRecShader);
+		if (cg_drawForceTimer.integer) {
+			CG_DrawScaledProportionalString(startx + (endx / 2), starty + endy + 2 - (BIGCHAR_HEIGHT / 2), va("%i", (cg.snap->ps.fd.forceRageRecoveryTime - cg.time) / 1000), UI_CENTER | UI_BIGFONT | UI_DROPSHADOW, colorTable[CT_MDGREY], 0.7f);
+		}
 	}
 }
 
@@ -6071,12 +6377,104 @@ void CG_CalcEWebMuzzlePoint(centity_t *cent, vec3_t start, vec3_t d_f, vec3_t d_
 	}
 }
 
+//From SMod/NewMod (Thanks, Avygeil)
+void calculateShootOrigin(float* out)
+{
+	int timeDelta;
+	float bob, delta, f;
+
+	//if (!cg.renderingThirdPerson/* || CG_FollowingSomeone()*/) //dunno whats in CG_FollowingSomeone yet
+	if (!cg.renderingThirdPerson || (cg.predictedPlayerState.pm_flags & PMF_FOLLOW))
+	{
+		VectorCopy(cg.refdef.vieworg, out);
+		return;
+	}
+
+	VectorCopy(cg.predictedPlayerState.origin, out);
+
+	// add error decay
+	{
+		int     t;
+		float   f;
+
+		t = cg.time - cg.predictedErrorTime;
+		f = (100.0F - t) / 100.0F;
+		if (f > 0 && f < 1)
+		{
+			VectorMA(out, f, cg.predictedError, out);
+		}
+		else
+		{
+			cg.predictedErrorTime = 0;
+		}
+	}
+
+
+	out[2] += cg.predictedPlayerState.viewheight;
+
+	timeDelta = cg.time - cg.duckTime;
+	if (timeDelta < DUCK_TIME)
+	{
+		out[2] -= cg.duckChange * (DUCK_TIME - timeDelta) / DUCK_TIME;
+	}
+
+	bob = cg.bobfracsin * cg.xyspeed * cg_bobUp.value;
+	if (bob > 6)
+	{
+		bob = 6;
+	}
+
+	out[2] += bob;
+
+	delta = cg.time - cg.landTime;
+	if (delta < LAND_DEFLECT_TIME)
+	{
+		f = delta / LAND_DEFLECT_TIME;
+		out[2] += cg.landChange * f;
+	}
+	else if (delta < LAND_DEFLECT_TIME + LAND_RETURN_TIME)
+	{
+		delta -= LAND_DEFLECT_TIME;
+		f = 1.0F - (delta / LAND_RETURN_TIME);
+		out[2] += cg.landChange * f;
+	}
+
+	// smooth out stair climbing
+	timeDelta = cg.time - cg.stepTime;
+	if (timeDelta < STEP_TIME)
+	{
+		out[2] -= cg.stepChange * (STEP_TIME - timeDelta) / STEP_TIME;
+	}
+
+	VectorAdd(out, cg.kick_origin, out);
+
+}
+
+qboolean staticCrosshairOverride() {
+	if (cg_dynamicCrosshair.integer && cg_dynamicCrosshair.integer != 2)
+		return qfalse; //always use dynamic crosshair if we actually want it
+
+	if (cg.snap->ps.weapon == WP_NONE ||
+		cg.snap->ps.weapon == WP_SABER ||
+		cg.snap->ps.weapon == WP_MELEE ||
+		cg.snap->ps.weapon == WP_STUN_BATON)
+		return qtrue; //no point with melee weapons
+
+	if (cg_strafeHelper.integer & SHELPER_SUPEROLDSTYLE ||
+		cg_strafeHelper.integer & SHELPER_OLDSTYLE ||
+		cg_strafeHelper.integer & SHELPER_OLDBARS ||
+		cg_strafeHelper.integer & SHELPER_NEWBARS ||
+		cg_strafeHelper.integer & SHELPER_WEZE)
+		return qtrue;
+
+	return qfalse;
+}
+
 /*
 =================
 CG_`Entity
 =================
 */
-#define MAX_XHAIR_DIST_ACCURACY	20000.0f
 static void CG_ScanForCrosshairEntity( void ) {
 	trace_t		trace;
 	vec3_t		start, end;
@@ -6086,7 +6484,7 @@ static void CG_ScanForCrosshairEntity( void ) {
 
 	ignore = cg.predictedPlayerState.clientNum;
 
-	if ( cg_dynamicCrosshair.integer )
+	if ( cg_dynamicCrosshair.integer && !staticCrosshairOverride() )
 	{
 		vec3_t d_f, d_rt, d_up;
 		/*
@@ -6186,7 +6584,10 @@ static void CG_ScanForCrosshairEntity( void ) {
 	}
 	else
 	{
-		VectorCopy( cg.refdef.vieworg, start );
+		if (cg_thirdPersonCrosshairCenter.integer || staticCrosshairOverride())
+			VectorCopy( cg.refdef.vieworg, start );
+		else
+			calculateShootOrigin(start); 
 		VectorMA( start, 131072, cg.refdef.viewaxis[0], end );
 	}
 
@@ -6505,6 +6906,9 @@ static void CG_DrawSpectator(void)
 	}
 }
 
+//==============================================================================
+
+#define MAX_VOTE_TEXT	100
 /*
 =================
 CG_DrawVote
@@ -6525,9 +6929,15 @@ static void CG_DrawVote(void) {
 	}
 
 	sec = ( VOTE_TIME - ( cg.time - cgs.voteTime ) ) / 1000;
-	if ( sec < 0 ) {
-		sec = 0;
+
+	// tjw: there's no point in drawing inactive polls.  this
+	//      should prevent the "stuck poll" bug too.
+	if ( sec <= 0 ) {
+		return;
 	}
+	/*if ( sec < 0 ) {
+		sec = 0;
+	}*/
 
 	if ( !Q_strncmp( cgs.voteString, "map_restart", 11 ) )
 		trap->SE_GetStringTextString( "MENUS_RESTART_MAP", sCmd, sizeof( sCmd ) );
@@ -6555,12 +6965,43 @@ static void CG_DrawVote(void) {
 		trap->SE_GetStringTextString( "MENUS_KICK_PLAYER", sCmd, sizeof( sCmd ) );
 		sParm = cgs.voteString+5;
 	}
+	else if (Q_strncmp(cgs.voteString, "mute", 4)==0)
+	{
+		Q_strncpyz(sCmd, "Mute Player:", sizeof(sCmd));
+		sParm = cgs.voteString+5;
+	}
+	else if (Q_strncmp(cgs.voteString, "unmute", 6)==0)
+	{
+		Q_strncpyz(sCmd, "Unmute Player:", sizeof(sCmd));
+		sParm = cgs.voteString+7;
+	}
+	else if (Q_strncmp(cgs.voteString, "instagib", 8)==0)
+	{
+		Q_strncpyz(sCmd, "Instagib:", sizeof(sCmd));
+		if ( Q_stricmp("ACTIVATED", cgs.voteString+9)==0 )
+			sParm = "ACTIVATED";
+		else if ( Q_stricmp("DEACTIVATED", cgs.voteString+9)==0 )
+			sParm = "DEACTIVATED";
+	}
+	else if (Q_strncmp(cgs.voteString, "timelimit", 9)==0)
+	{
+		Q_strncpyz(sCmd, CG_GetStringEdString("MP_INGAME", "TIMELIMIT"), sizeof(sCmd));
+		sParm = cgs.voteString+10;
+	}
+	else if (Q_strncmp(cgs.voteString, "fraglimit", 9)==0)
+	{
+		Q_strncpyz(sCmd, CG_GetStringEdString("MP_INGAME", "FRAGLIMIT"), sizeof(sCmd));
+		sParm = cgs.voteString+10;
+	}
+	else if (Q_strncmp(cgs.voteString, "capturelimit", 12)==0)
+	{
+		Q_strncpyz(sCmd, CG_GetStringEdString("MP_INGAME", "CAPTURELIMIT"), sizeof(sCmd));
+		sParm = cgs.voteString+13;
+	}
 	else
 	{// custom votes like ampoll, cointoss, etc
 		sParm = cgs.voteString;
 	}
-
-
 
 	trap->SE_GetStringTextString( "MENUS_VOTE", sVote, sizeof( sVote ) );
 	trap->SE_GetStringTextString( "MENUS_YES", sYes, sizeof( sYes ) );
@@ -6570,7 +7011,8 @@ static void CG_DrawVote(void) {
 		s = va( "%s(%i):<%s %s> %s:%i %s:%i", sVote, sec, sCmd, sParm, sYes, cgs.voteYes, sNo, cgs.voteNo);
 	else
 		s = va( "%s(%i):<%s> %s:%i %s:%i",    sVote, sec, sCmd,        sYes, cgs.voteYes, sNo, cgs.voteNo);
-	CG_DrawSmallString( 4, 58, s, 1.0F );
+
+  CG_DrawSmallString( 4, 58, s, 1.0F );
 	if ( cgs.clientinfo[cg.clientNum].team != TEAM_SPECTATOR ) {
 		s = CG_GetStringEdString( "MP_INGAME", "OR_PRESS_ESC_THEN_CLICK_VOTE" );	//	s = "or press ESC then click Vote";
 		CG_DrawSmallString( 4, 58 + SMALLCHAR_HEIGHT + 2, s, 1.0F );
@@ -6932,9 +7374,15 @@ void CG_DrawFlagStatus()
 {
 	int myFlagTakenShader = 0;
 	int theirFlagShader = 0;
+	int myFlagDroppedShader = 0;
+	int theirFlagDroppedShader = 0;
 	int team = 0;
+	flagStatus_t myFlagStatus, theirFlagStatus;
+	int myFlagReturnTime, theirFlagReturnTime;
 	int startDrawPos = 2;
 	int ico_size = 32;
+	vec4_t translucent = {1.0f, 1.0f, 1.0f, 0.5f};
+	int secondsleft;
 
 	//Raz: was missing this
 	trap->R_SetColor( NULL );
@@ -6950,18 +7398,33 @@ void CG_DrawFlagStatus()
 	}
 
 	team = cg.snap->ps.persistant[PERS_TEAM];
+	if (team == TEAM_RED) {
+		myFlagStatus = cgs.redflag;
+		myFlagReturnTime = cgs.redflagReturnTime;
+		theirFlagStatus = cgs.blueflag;
+		theirFlagReturnTime = cgs.blueflagReturnTime;
+	} else {
+		myFlagStatus = cgs.blueflag;
+		myFlagReturnTime = cgs.blueflagReturnTime;
+		theirFlagStatus = cgs.redflag;
+		theirFlagReturnTime = cgs.redflagReturnTime;
+	}
 
 	if (cgs.gametype == GT_CTY)
 	{
 		if (team == TEAM_RED)
 		{
 			myFlagTakenShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag_x" );
+			myFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag_dropped" );
 			theirFlagShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag_ys" );
+			theirFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag_dropped" );
 		}
 		else
 		{
 			myFlagTakenShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag_x" );
+			myFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag_dropped" );
 			theirFlagShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag_ys" );
+			theirFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag_dropped" );
 		}
 	}
 	else
@@ -6969,12 +7432,16 @@ void CG_DrawFlagStatus()
 		if (team == TEAM_RED)
 		{
 			myFlagTakenShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag_x" );
+			myFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag_dropped" );
 			theirFlagShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag" );
+			theirFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag_dropped" );
 		}
 		else
 		{
 			myFlagTakenShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag_x" );
+			myFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_bflag_dropped" );
 			theirFlagShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag" );
+			theirFlagDroppedShader = trap->R_RegisterShaderNoMip( "gfx/hud/mpi_rflag_dropped" );
 		}
 	}
 
@@ -6983,12 +7450,36 @@ void CG_DrawFlagStatus()
 		//CG_DrawPic( startDrawPos, 330, ico_size, ico_size, theirFlagShader );
 		CG_DrawPic( 2, 330-startDrawPos, ico_size, ico_size, theirFlagShader );
 		startDrawPos += ico_size+2;
+	} else if (cg_drawFlagDrop.integer && theirFlagStatus == FLAG_DROPPED) {
+		trap->R_SetColor( translucent );
+		CG_DrawPic( 2, 330-startDrawPos, ico_size, ico_size, theirFlagDroppedShader );
+		trap->R_SetColor( colorTable[CT_WHITE] );
+
+		secondsleft = (theirFlagReturnTime - (cg.time - cgs.levelStartTime)) / 1000;
+		if (cg_drawRespawnTimer.integer && secondsleft >= 0)
+		{
+			CG_DrawScaledProportionalString(2 + ico_size + 2, 330-startDrawPos + (BIGCHAR_HEIGHT * 0.7f) / 2, va("%i", secondsleft), UI_LEFT | UI_BIGFONT | UI_DROPSHADOW, colorTable[CT_MDGREY], 0.7f);
+		}
+
+		startDrawPos += ico_size+2;
 	}
 
 	if (CG_OtherTeamHasFlag())
 	{
 		//CG_DrawPic( startDrawPos, 330, ico_size, ico_size, myFlagTakenShader );
 		CG_DrawPic( 2, 330-startDrawPos, ico_size, ico_size, myFlagTakenShader );
+	} else if (cg_drawFlagDrop.integer && myFlagStatus == FLAG_DROPPED) {
+		trap->R_SetColor( translucent );
+		CG_DrawPic( 2, 330-startDrawPos, ico_size, ico_size, myFlagDroppedShader );
+		trap->R_SetColor( colorTable[CT_WHITE] );
+
+		secondsleft = (myFlagReturnTime - (cg.time - cgs.levelStartTime)) / 1000;
+		if (cg_drawRespawnTimer.integer && secondsleft >= 0)
+		{
+			CG_DrawScaledProportionalString(2 + ico_size + 2, 330-startDrawPos + (BIGCHAR_HEIGHT * 0.7f) / 2, va("%i", secondsleft), UI_LEFT | UI_BIGFONT | UI_DROPSHADOW, colorTable[CT_MDGREY], 0.7f);
+		}
+
+		startDrawPos += ico_size+2;
 	}
 }
 
@@ -8464,5 +8955,400 @@ void CG_DrawActive( stereoFrame_t stereoView ) {
  	CG_Draw2D();
 }
 
+static void CG_StrafeHelperSound(float difference) {
+	//Com_Printf("Difference: %f\n", difference);
+	if (difference > -40.0f && difference < 10.0f) //Under aiming by a bit, but still good?
+		trap->S_StartLocalSound( cgs.media.zoomLoop /*hitSound4*/, CHAN_LOCAL_SOUND ); 
+}
+
+void Dzikie_CG_DrawLine(float x1, float y1, float x2, float y2, float size, vec4_t color, float alpha, float ycutoff)
+{
+	float stepx, stepy, length = sqrt ((x2-x1)*(x2-x1)+(y2-y1)*(y2-y1));
+	int i;
+
+	if (length < 1)
+		length = 1;
+	else if (length > 2000)
+		length = 2000;
+	if (!ycutoff)
+		ycutoff = 480;
+
+	stepx = (x2-x1)/(length/size);
+	stepy = (y2-y1)/(length/size);
+
+	trap->R_SetColor(color);
+
+	for (i=0; i<=(length/size); i++) {
+		if (x1 < 640 && y1 < 480 && y1 < ycutoff)
+			CG_DrawPic(x1, y1, size, size, cgs.media.whiteShader);
+		x1 += stepx;
+		y1 += stepy;
+	}
+}
+
+void Dzikie_CG_DrawSpeed(int moveDir) {
+	float length;
+	float diff;
+	float midx;
+	float midy;
+	vec3_t velocity_copy;
+	vec3_t viewangle_copy;
+//	vec3_t velocity_normal;
+	vec3_t velocity_angle;
+	float g_speed;
+	float accel;
+	float optiangle;
+	usercmd_t cmd = { 0 };
+
+	if (cg.clientNum == cg.predictedPlayerState.clientNum && !cg.demoPlayback) {
+		trap->GetUserCmd( trap->GetCurrentCmdNumber(), &cmd );
+	}
+	else if (cg.snap) {
+		moveDir = cg.snap->ps.movementDir;
+		switch ( moveDir ) {
+			case 0: // W
+				cmd.forwardmove = 127; break;
+			case 1: // WA
+				cmd.forwardmove = 127; cmd.rightmove = -127; break;
+			case 2: // A
+				cmd.rightmove = -127;	break;
+			case 3: // AS
+				cmd.rightmove = -127;	cmd.forwardmove = -127; break;
+			case 4: // S
+				cmd.forwardmove = -127; break;
+			case 5: // SD
+				cmd.forwardmove = -127; cmd.rightmove = 127; break;
+			case 6: // D
+				cmd.rightmove = 127; break;
+			case 7: // DW
+				cmd.rightmove = 127; cmd.forwardmove = 127;	break;
+			default:
+				break;
+		}
+	}
+	else {
+		return; //No cg.snap causes this to return.
+	}
+
+	midx=SCREEN_WIDTH/2;
+	midy=SCREEN_HEIGHT/2;
+	VectorCopy(cg.predictedPlayerState.velocity,velocity_copy);
+	velocity_copy[2]=0;
+	VectorCopy(cg.refdef.viewangles, viewangle_copy);
+	viewangle_copy[PITCH]=0;
+	length=VectorNormalize(velocity_copy);
+	g_speed=cg.predictedPlayerState.speed;
+	accel = g_speed;
+	accel*=8.0f;
+	accel/=1000;
+	optiangle=(g_speed-accel)/length;
+	if ((optiangle<=1) && (optiangle>=-1))
+		optiangle=acos(optiangle);
+	else
+		optiangle=0;
+	length/=5;
+	//length = VectorLength(cg.predictedPlayerState.velocity)/5;
+	if (length>(SCREEN_HEIGHT/2))
+		length=(float)(SCREEN_HEIGHT/2);
+	vectoangles(velocity_copy,velocity_angle);
+	diff=AngleSubtract(viewangle_copy[YAW],velocity_angle[YAW]);
+	diff=diff/180*M_PI;
+
+	//Com_Printf("Diff is %.3f\n", diff);
+
+//	str = va( "%f %f %f", g_speed, accel, optiangle);
+//	w = CG_Text_Width_Ext( str, 0.25f, 0, &cgs.media.limboFont1 );
+//	CG_Text_Paint_Ext( (float)(SCREEN_WIDTH/2), (float)(SCREEN_HEIGHT/2), 0.25f, 0.25f, colorWhite, str, 0, 0, ITEM_TEXTSTYLE_SHADOWED, &cgs.media.limboFont1 );
+	Dzikie_CG_DrawLine (midx, midy, midx+length*sin(diff), midy-length*cos(diff), 1, colorRed, 0.75f, 0);
+	Dzikie_CG_DrawLine (midx,midy,midx+cmd.rightmove,midy-cmd.forwardmove,1,colorCyan,0.75f,0);
+	Dzikie_CG_DrawLine (midx,midy,midx+length/2*sin(diff+optiangle),midy-length/2*cos(diff+optiangle),1,colorRed,0.75f,0);
+	Dzikie_CG_DrawLine (midx,midy,midx+length/2*sin(diff-optiangle),midy-length/2*cos(diff-optiangle),1,colorRed,0.75f,0);
+
+}
+
+
+static void DrawStrafeLine(vec3_t velocity, float diff, qboolean active, int moveDir) { //moveDir is 1-7 for wasd combinations, and 8 for the centerline in cpm style, 9 and 10 for backwards a/d lines
+	vec3_t start, angs, forward, delta, line;
+	float x, y, startx, starty, lineWidth;
+	int sensitivity = cg_strafeHelperPrecision.integer;
+	static const int LINE_HEIGHT = 230; //240 is midpoint, so it should be a little higher so crosshair is always on it.
+	static const vec4_t activeColor = {0, 1, 0, 0.75}, normalColor = {1, 1, 1, 0.75}, invertColor = {0.5f, 1, 1, 0.75}, wColor = {1, 0.5, 0.5, 0.75}, rearColor = {0.5, 1,1, 0.75}, centerColor = {0.5, 1, 1, 0.75};
+	vec4_t color = {1, 1, 1, 0.75};
+
+	//how the fuck do these colors work, 0111 is cyan?
+
+	if (cg_strafeHelperPrecision.integer < 100)
+		sensitivity = 100;
+	else if (cg_strafeHelperPrecision.integer > 10000)
+		sensitivity = 10000;
+
+	lineWidth = cg_strafeHelperLineWidth.value;
+	if (lineWidth < 0.25f)
+		lineWidth = 0.25f;
+	else if (lineWidth > 5)
+		lineWidth = 5;
+
+	if (active) {
+		color[0] = cg.strafeHelperActiveColor[0];
+		color[1] = cg.strafeHelperActiveColor[1];
+		color[2] = cg.strafeHelperActiveColor[2];
+		color[3] = cg.strafeHelperActiveColor[3];
+		//memcpy(color, activeColor, sizeof(vec4_t));
+	}
+	else {
+		if (moveDir == 1 || moveDir == 7)
+			memcpy(color, normalColor, sizeof(vec4_t));
+		else if (moveDir == 2 || moveDir == 6)
+			memcpy(color, invertColor, sizeof(vec4_t));
+		else if (moveDir == 0)
+			memcpy(color, wColor, sizeof(vec4_t));
+		else if (moveDir == 8)
+			memcpy(color, centerColor, sizeof(vec4_t));
+		else if (moveDir == 9 || moveDir == 10)
+			memcpy(color, rearColor, sizeof(vec4_t));
+
+		color[3] = cg_strafeHelperInactiveAlpha.value / 255.0f;
+	}
+
+	if (!(cg_strafeHelper.integer & SHELPER_SUPEROLDSTYLE))
+		VectorCopy(cg.refdef.vieworg, start);
+	else
+		VectorCopy(cg.predictedPlayerState.origin, start); //This created problems for some peoplem, use refdef instead? (avygeil fix)
+
+	VectorCopy(velocity, angs);
+	angs[YAW] += diff;
+	AngleVectors( angs, forward, NULL, NULL );
+	VectorScale( forward, sensitivity, delta ); // line length
+
+	line[0] = delta[0] + start[0];
+	line[1] = delta[1] + start[1];
+	line[2] = start[2];
+
+	if ( !CG_WorldCoordToScreenCoordFloat(line, &x, &y))
+		return;
+
+	if (cg_strafeHelper.integer & SHELPER_NEWBARS) {
+		Dzikie_CG_DrawLine(x, (SCREEN_HEIGHT / 2) + 20, x, (SCREEN_HEIGHT / 2) - 20, lineWidth, color, 0.75f, 0);
+		//CG_DottedLine( x, 260, x, 220, 1, 100, color, 0.75f ); //240 is center, so 220 - 260 is symetrical on crosshair.'
+	}
+	if (cg_strafeHelper.integer & SHELPER_OLDBARS && active && moveDir != 0) { //Not sure how to deal with multiple lines for W only so just fuck it for now..
+		//Proper way is to tell which line we are closest to aiming at and display the shit for that...
+		CG_FillRect(SCREEN_WIDTH / 2, SCREEN_HEIGHT / 2, (-4.444 * AngleSubtract(cg.predictedPlayerState.viewangles[YAW], angs[YAW])), 12, colorTable[CT_RED]);
+	}
+	if (cg_strafeHelper.integer & SHELPER_OLDSTYLE) {
+		int cutoff = SCREEN_HEIGHT - cg_strafeHelperCutoff.integer; //Should be between 480 and LINE_HEIGHT
+		//distance = sqrt( ((320-x)*(320-x)) + ((480-LINE_HEIGHT)*(480-LINE_HEIGHT)) ); 
+
+		if (cutoff > SCREEN_HEIGHT)
+			cutoff = SCREEN_HEIGHT;
+		if (cutoff < LINE_HEIGHT + 20)
+			cutoff = LINE_HEIGHT + 20;
+
+		//Com_Printf("Numdots %i\n", distance);
+		//if (distance < 0)
+			//distance = 100;
+		//else if (distance > 1000)
+			//distance = 1000;
+
+		Dzikie_CG_DrawLine(SCREEN_WIDTH / 2, SCREEN_HEIGHT, x, LINE_HEIGHT, lineWidth, color, color[3], cutoff);
+		//CG_DottedLineSegment( 320, 480, x, LINE_HEIGHT, 1, distance, color, color[3], cutoff ); //240 is center, so 220 - 260 is symetrical on crosshair.
+	}
+	if (cg_strafeHelper.integer & SHELPER_SUPEROLDSTYLE) {
+		int cutoff = SCREEN_HEIGHT - cg_strafeHelperCutoff.integer; //Should be between 480 and LINE_HEIGHT
+		//distance = sqrt( ((320-x)*(320-x)) + ((480-LINE_HEIGHT)*(480-LINE_HEIGHT)) ); 
+
+		if (cutoff > SCREEN_HEIGHT)
+			cutoff = SCREEN_HEIGHT;
+		if (cutoff < LINE_HEIGHT + 20)
+			cutoff = LINE_HEIGHT + 20;
+
+		if (CG_WorldCoordToScreenCoordFloat(start, &startx, &starty))
+			Dzikie_CG_DrawLine(startx, starty, x, y, lineWidth, color, color[3], cutoff);
+			//CG_DottedLineSegment( startx, starty, x, y, 1, distance, color, color[3], cutoff ); //240 is center, so 220 - 260 is symetrical on crosshair.
+	}
+	if (cg_strafeHelper.integer & SHELPER_WEZE) {
+		Dzikie_CG_DrawSpeed(moveDir);
+	}
+	if (cg_strafeHelper.integer & SHELPER_SOUND && active && moveDir != 8) { //Dont do this shit for the center line since its not really a strafe
+		CG_StrafeHelperSound(100 * AngleSubtract(cg.predictedPlayerState.viewangles[YAW], angs[YAW]));
+	}
+}
+
+
+#define _SPPHYSICS 1
+#define _COOP 1
+typedef enum //movementstyle enum
+{
+	MV_SIEGE,
+	MV_JKA,
+	MV_QW,
+	MV_CPM,
+	MV_Q3,
+	MV_PJK,
+	MV_WSW,
+	MV_RJQ3,
+	MV_RJCPM,
+	MV_SWOOP,
+	MV_JETPACK,
+	MV_SPEED,
+#if _SPPHYSICS
+	MV_SP,
+#endif
+	MV_SLICK,
+	MV_BOTCPM,
+#if _COOP
+	MV_COOP_JKA,
+#endif
+	MV_NUMSTYLES,
+} movementStyle_e;
+
+qboolean CG_InRollAnim( centity_t *cent );
+int PM_GetMovePhysics();
+static void CG_StrafeHelper(centity_t *cent)
+{
+	float * velocity = (cent->currentState.clientNum == cg.clientNum ? cg.predictedPlayerState.velocity : cent->currentState.pos.trDelta);
+	static vec3_t velocityAngle;
+	const float currentSpeed = cg.currentSpeed;
+	float pmAccel = 10.0f, pmAirAccel = 1.0f, pmFriction = 6.0f, frametime, optimalDeltaAngle, baseSpeed = cg.predictedPlayerState.speed;
+	const int moveStyle = 1; // PM_GetMovePhysics();
+	int moveDir;
+	qboolean onGround;
+	usercmd_t cmd = { 0 };
+
+	if (moveStyle == 0)
+		return;
+
+	if (cg.clientNum == cg.predictedPlayerState.clientNum && !cg.demoPlayback) {
+		trap->GetUserCmd( trap->GetCurrentCmdNumber(), &cmd );
+	}
+	else if (cg.snap) {
+		moveDir = cg.snap->ps.movementDir;
+		switch ( moveDir ) {
+			case 0: // W
+				cmd.forwardmove = 1; break;
+			case 1: // WA
+				cmd.forwardmove = 1; cmd.rightmove = -1; break;
+			case 2: // A
+				cmd.rightmove = -1;	break;
+			case 3: // AS
+				cmd.rightmove = -1;	cmd.forwardmove = -1; break;
+			case 4: // S
+				cmd.forwardmove = -1; break;
+			case 5: // SD
+				cmd.forwardmove = -1; cmd.rightmove = 1; break;
+			case 6: // D
+				cmd.rightmove = 1; break;
+			case 7: // DW
+				cmd.rightmove = 1; cmd.forwardmove = 1;	break;
+			default:
+				break;
+		}
+		if (cg.snap->ps.pm_flags & PMF_JUMP_HELD)
+			cmd.upmove = 1;
+	}
+	else {
+		return; //No cg.snap causes this to return.
+	}
+
+	onGround = (qboolean)(cg.snap->ps.groundEntityNum == ENTITYNUM_WORLD); //sadly predictedPlayerState makes it jerky so need to use cg.snap groundentityNum, and check for cg.snap earlier
+
+	if (moveStyle == MV_WSW) {
+		pmAccel = 12.0f;
+		pmFriction = 8.0f;
+	}
+	else if (moveStyle == MV_CPM || moveStyle == MV_RJCPM || moveStyle == MV_BOTCPM) {
+		pmAccel = 15.0f;
+		pmFriction = 8.0f;
+	}
+	else if (moveStyle == MV_SP) {
+		pmAirAccel = 4.0f;
+		pmAccel = 12.0f;
+	}
+	else if (moveStyle == MV_SLICK) {
+		pmFriction = 0.0f;//unless walking?
+		pmAccel = 30.0f;
+	}
+
+	if (currentSpeed < (baseSpeed - 1))
+		return;
+
+	if (cg.predictedPlayerState.pm_type == PM_JETPACK) {
+		pmAirAccel = 1.4f; //idk
+		if (cmd.upmove <= 0)
+			baseSpeed *= 0.8f;
+		else
+			baseSpeed *= 2.0f;
+	}
+	else if (moveStyle == MV_SWOOP && cg.predictedPlayerState.m_iVehicleNum) {
+		centity_t *vehCent = &cg_entities[cg.predictedPlayerState.m_iVehicleNum];
+		velocity = vehCent->currentState.pos.trDelta; //jerky otherwise?
+		if (cg.predictedPlayerState.commandTime < vehCent->m_pVehicle->m_iTurboTime) {
+			baseSpeed = vehCent->m_pVehicle->m_pVehicleInfo->turboSpeed;//1400
+		}
+		else {
+			baseSpeed = vehCent->m_pVehicle->m_pVehicleInfo->speedMax;//700
+		}
+	}
+	else if (moveStyle == MV_SP) {
+		/*
+		if ((DotProduct(cg.predictedPlayerState.velocity, wishdir)) < 0.0f)
+		{//Encourage deceleration away from the current velocity
+			wishspeed *= 1.35f;//pm_airDecelRate - adjust basespeed
+		}
+		*/
+		if (!(cg.predictedPlayerState.pm_flags & PMF_JUMP_HELD) && cmd.upmove > 0) { //Also, wishspeed *= scale.  Scale is different cuz of upmove in air.  Only works ingame not from spec
+			baseSpeed /= 1.41421356237f; //umm.. dunno.. divide by sqrt(2)
+		}
+	}
+
+	if (cg_strafeHelper_FPS.value < 1)
+		frametime = ((float)cg.frametime * 0.001f);
+	else if (cg_strafeHelper_FPS.value > 1000) // invalid
+		frametime = 1;
+	else frametime = 1 / cg_strafeHelper_FPS.value;
+
+	if (onGround)//On ground
+		optimalDeltaAngle = acos((double) ((baseSpeed - (pmAccel*baseSpeed*frametime)) / (currentSpeed*(1-pmFriction*(frametime))))) * (180.0f/M_PI) - 45.0f;
+	else
+		optimalDeltaAngle = acos((double) ((baseSpeed - (pmAirAccel*baseSpeed * frametime)) / currentSpeed)) * (180.0f/M_PI) - 45.0f;
+
+	if (optimalDeltaAngle < 0 || optimalDeltaAngle > 360)
+		optimalDeltaAngle = 0;
+
+	//Com_Printf("Optimal Angle is %.3f\n", optimalDeltaAngle);
+
+	velocity[2] = 0;
+	vectoangles( velocity, velocityAngle ); //We have the offset from our Velocity angle that we should be aiming at, so now we need to get our velocity angle.
+
+	if (moveStyle == MV_QW || moveStyle == MV_CPM || moveStyle == MV_PJK || moveStyle == MV_WSW || moveStyle == MV_RJCPM || moveStyle == MV_SWOOP || moveStyle == MV_BOTCPM || (moveStyle == MV_SLICK && !onGround)) {//QW, CPM, PJK, WSW, RJCPM have center line
+		if (cg_strafeHelper.integer & SHELPER_CENTER)
+			DrawStrafeLine(velocityAngle, 0, (qboolean)(cmd.forwardmove == 0 && cmd.rightmove != 0), 8); //Center
+	}
+	if (moveStyle != MV_QW && moveStyle != MV_SWOOP) { //Every style but QW has WA/WD lines
+		if (cg_strafeHelper.integer & SHELPER_WA)
+			DrawStrafeLine(velocityAngle, (optimalDeltaAngle + (cg_strafeHelperOffset.value * 0.01f)), (qboolean)(cmd.forwardmove > 0 && cmd.rightmove < 0), 1); //WA
+		if (cg_strafeHelper.integer & SHELPER_WD)
+			DrawStrafeLine(velocityAngle, (-optimalDeltaAngle - (cg_strafeHelperOffset.value * 0.01f)), (qboolean)(cmd.forwardmove > 0 && cmd.rightmove > 0), 7); //WD
+	}
+	if (moveStyle == MV_JKA || moveStyle == MV_Q3 || moveStyle == MV_RJQ3 || moveStyle == MV_JETPACK || moveStyle == MV_SPEED || moveStyle == MV_SP || (moveStyle == MV_SLICK && onGround)) { //JKA, Q3, RJQ3, Jetpack? have A/D
+		if (cg_strafeHelper.integer & SHELPER_A)
+			DrawStrafeLine(velocityAngle, -(45.0f - (optimalDeltaAngle + (cg_strafeHelperOffset.value * 0.01f))), (qboolean)(cmd.forwardmove == 0 && cmd.rightmove < 0), 2); //A
+		if (cg_strafeHelper.integer & SHELPER_D)
+			DrawStrafeLine(velocityAngle, (45.0f - (optimalDeltaAngle + (cg_strafeHelperOffset.value * 0.01f))), (qboolean)(cmd.forwardmove == 0 && cmd.rightmove > 0), 6); //D
+
+		//A/D backwards strafe?
+		if (cg_strafeHelper.integer & SHELPER_REAR) {
+			DrawStrafeLine(velocityAngle, (225.0f - (optimalDeltaAngle + (cg_strafeHelperOffset.value * 0.01f))), (qboolean)(cmd.forwardmove == 0 && cmd.rightmove < 0), 9); //A
+			DrawStrafeLine(velocityAngle, (135.0f + (optimalDeltaAngle + (cg_strafeHelperOffset.value * 0.01f))), (qboolean)(cmd.forwardmove == 0 && cmd.rightmove > 0), 10); //D
+		}
+	}
+	if (moveStyle == MV_JKA || moveStyle == MV_Q3 || moveStyle == MV_RJQ3 || moveStyle == MV_SWOOP || moveStyle == MV_JETPACK || moveStyle == MV_SPEED || moveStyle == MV_SP) {
+		//W only
+		if (cg_strafeHelper.integer & SHELPER_W) {
+			DrawStrafeLine(velocityAngle, (45.0f + (optimalDeltaAngle + (cg_strafeHelperOffset.value * 0.01f))), (qboolean)(cmd.forwardmove > 0 && cmd.rightmove == 0), 0); //W
+			DrawStrafeLine(velocityAngle, (-45.0f - (optimalDeltaAngle + (cg_strafeHelperOffset.value * 0.01f))), (qboolean)(cmd.forwardmove > 0 && cmd.rightmove == 0), 0); //W
+		}
+	}
+}
 
 

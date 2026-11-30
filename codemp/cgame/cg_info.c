@@ -120,6 +120,88 @@ void CG_LoadingClient( int clientNum ) {
 	CG_LoadingString( personality );
 }
 
+/*
+============
+Q_vsnprintf
+
+vsnprintf portability:
+
+C99 standard: vsnprintf returns the number of characters (excluding the trailing
+'\0') which would have been written to the final string if enough space had been available
+snprintf and vsnprintf do not write more than size bytes (including the trailing '\0')
+
+win32: _vsnprintf returns the number of characters written, not including the terminating null character,
+or a negative value if an output error occurs. If the number of characters to write exceeds count, then count 
+characters are written and -1 is returned and no trailing '\0' is added.
+
+Q_vsnprintf: always appends a trailing '\0', returns number of characters written (not including terminal \0)
+or returns -1 on failure or if the buffer would be overflowed.
+============
+*/
+static int CG_InfoVsnprintf( char *dest, int size, const char *fmt, va_list argptr ) {
+	int ret;
+
+#ifdef _WIN32
+	ret = _vsnprintf( dest, size-1, fmt, argptr );
+#else
+	ret = vsnprintf( dest, size, fmt, argptr );
+#endif
+	dest[size-1] = '\0';
+	if ( ret < 0 || ret >= size ) {
+		return -1;
+	}
+	return ret;
+}
+
+static void QDECL Com_sprintf2( char *dest, int size, const char *fmt, ... ) {
+	int		ret;
+	va_list		argptr;
+
+	va_start (argptr,fmt);
+	ret = CG_InfoVsnprintf (dest, size, fmt, argptr);
+	va_end (argptr);
+	if (ret == -1) {
+		Com_Printf ("Com_sprintf: overflow of %i bytes buffer\n", size);
+	}
+}
+
+// Assumes time is in msec
+static void UI_PrintTime ( char *buf, int bufsize, int time ) {
+	time /= 1000;  // change to seconds
+
+	if (time > 3600) { // in the hours range
+		Com_sprintf2(buf, bufsize, "%d hr %2d min", time / 3600, (time % 3600) / 60);
+	} else if (time > 60) { // mins
+		Com_sprintf2(buf, bufsize, "%2d min %2d sec", time / 60, time % 60);
+	} else  { // secs
+		Com_sprintf2(buf, bufsize, "%2d sec", time);
+	}
+}
+
+// returns either string or NULL for OOR...
+//
+static const char *GetCRDelineatedString( const char *psStripFileRef, const char *psStripStringRef, int iIndex) {
+	static char sTemp[256] = {0};
+	const char *psList = CG_GetStringEdString((char *)psStripFileRef, (char *)psStripStringRef);
+	char *p;
+
+	while (iIndex--) {
+		psList = strchr(psList, '\n');
+		if (!psList) {
+			return NULL;	// OOR
+		}
+		psList++;
+	}
+
+	Q_strncpyz(sTemp, psList, sizeof(sTemp));
+	p = strchr(sTemp, '\n');
+	if (p) {
+		*p = '\0';
+	}
+
+	return sTemp;
+}
+
 
 /*
 ====================
@@ -129,6 +211,10 @@ Draw all the status / pacifier stuff during level loading
 ====================
 overlays UI_DrawConnectScreen
 */
+#ifdef WEB_DOWNLOAD
+extern void CG_ReadableSize ( char *buf, int bufsize, int value );
+extern qboolean CG_GetConfigString(int index, char *buf, int size);
+#endif
 #define UI_INFOFONT (UI_BIGFONT)
 void CG_DrawInformation( void ) {
 	const char	*s;
@@ -140,6 +226,137 @@ void CG_DrawInformation( void ) {
 	char		buf[1024];
 	int			iPropHeight = 18;	// I know, this is total crap, but as a post release asian-hack....  -Ste
 
+#ifdef WEB_DOWNLOAD
+	char sDownLoading[256];
+	char sEstimatedTimeLeft[256];
+	char sTransferRate[256];
+	char sOf[20];
+	char sCopied[256];
+	char sSec[20];
+	int downloadSize, downloadCount, downloadTime;
+	char dlSizeBuf[64], totalSizeBuf[64], xferRateBuf[64], dlTimeBuf[64];
+	int xferRate;
+	int leftWidth;
+	int centerPoint = 320;
+	int yStart = 130;
+    float scale = 1.0f;
+	const char *downloadName = cgs.dlname;
+#endif
+
+
+#ifdef WEB_DOWNLOAD
+	vec4_t colorLtGreyAlpha = {0, 0, 0, .5};
+
+	if(cgs.is_downloading!=0) {
+		char motdString[1024];
+		char dlInfo[MAX_INFO_VALUE];
+		extern int startt,t;
+		levelshot = trap->R_RegisterShaderNoMip( "menu/art/unknownmap_mp" );
+		trap->R_SetColor( NULL );
+		CG_DrawPic( 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, levelshot );
+		dlInfo[0] = '\0';
+		if( CG_GetConfigString( CS_SERVERINFO, dlInfo, sizeof(dlInfo) ) ) {
+		//if ( info = CG_ConfigString( CS_SERVERINFO ) ) {
+			const char *psLoading = CG_GetStringEdString("MENUS", "LOADING_MAPNAME");
+			CG_DrawProportionalString( 320, 128-32, va( (char *)psLoading, Info_ValueForKey( dlInfo, "mapname" )),
+				UI_CENTER|UI_INFOFONT|UI_DROPSHADOW, colorWhite );		
+		} else {
+			const char *psAwaitingSnapshot = CG_GetStringEdString("MENUS", "AWAITING_SNAPSHOT");
+			CG_DrawProportionalString( 320, 128-32, psAwaitingSnapshot,
+				UI_CENTER|UI_INFOFONT|UI_DROPSHADOW, colorWhite );			
+		}
+
+		// don't print server lines if playing a local game
+		trap->Cvar_VariableStringBuffer( "sv_running", buf, sizeof( buf ) );
+		if ( !atoi( buf ) ) {
+			trap->Cvar_VariableStringBuffer( "cl_motdString", motdString, sizeof( motdString ) );
+
+			if (motdString[0]) {
+				CG_DrawProportionalString( 320, 425, motdString,
+					UI_CENTER|UI_INFOFONT|UI_DROPSHADOW, colorWhite );
+			}
+		}
+
+		CG_FillRect( 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, colorLtGreyAlpha );
+
+    	s = GetCRDelineatedString("MENUS","DOWNLOAD_STUFF", 0);	// "Downloading:"
+		Q_strncpyz(sDownLoading,s?s:"", sizeof(sDownLoading));
+    	s = GetCRDelineatedString("MENUS","DOWNLOAD_STUFF", 1);	// "Estimated time left:"
+		Q_strncpyz(sEstimatedTimeLeft,s?s:"", sizeof(sEstimatedTimeLeft));
+    	s = GetCRDelineatedString("MENUS","DOWNLOAD_STUFF", 2);	// "Transfer rate:"
+		Q_strncpyz(sTransferRate,s?s:"", sizeof(sTransferRate));
+    	s = GetCRDelineatedString("MENUS","DOWNLOAD_STUFF", 3);	// "of"
+		Q_strncpyz(sOf,s?s:"", sizeof(sOf));
+    	s = GetCRDelineatedString("MENUS","DOWNLOAD_STUFF", 4);	// "copied"
+		Q_strncpyz(sCopied,s?s:"", sizeof(sCopied));
+	    s = GetCRDelineatedString("MENUS","DOWNLOAD_STUFF", 5);	// "sec."
+		Q_strncpyz(sSec,s?s:"", sizeof(sSec));
+
+		downloadSize = cgs.dltotal;
+		if( downloadSize == 0 ) return;
+		downloadCount = cgs.dlnow;
+		if(!t)t = trap->Milliseconds();
+		downloadTime = t - startt;
+		
+		leftWidth = 320;
+
+		trap->R_SetColor(colorWhite);
+
+		#define Text_PaintCenter(x,y,scale,color,text,adjust,iMenuFont) \
+				CG_DrawScaledProportionalString(x,y,text,UI_CENTER|UI_BIGFONT|UI_DROPSHADOW,color,scale)
+		Text_PaintCenter(centerPoint, yStart + 112, scale, colorWhite, sDownLoading, 0, iMenuFont);
+		Text_PaintCenter(centerPoint, yStart + 192, scale, colorWhite, sEstimatedTimeLeft, 0, iMenuFont);
+		Text_PaintCenter(centerPoint, yStart + 248, scale, colorWhite, sTransferRate, 0, iMenuFont);
+
+		if (downloadSize > 0) {
+			s = va("%s (%d%%)", downloadName, (int)((float)downloadCount * 100.0f / downloadSize));
+		} else {
+			s = downloadName;
+		}
+
+		Text_PaintCenter(centerPoint, yStart+136, scale, colorWhite, s, 0, iMenuFont);
+
+		CG_ReadableSize( dlSizeBuf,		sizeof dlSizeBuf,		downloadCount );
+		CG_ReadableSize( totalSizeBuf,	sizeof totalSizeBuf,	downloadSize );
+    
+		if (downloadCount < 4096 || !downloadTime) {
+			Text_PaintCenter(leftWidth, yStart+216, scale, colorWhite, "estimating", 0, iMenuFont);
+			Text_PaintCenter(leftWidth, yStart+160, scale, colorWhite, va("(%s %s %s %s)", dlSizeBuf, sOf, totalSizeBuf, sCopied), 0, iMenuFont);
+		} else {
+			if ((downloadTime) / 1000) {
+				xferRate = downloadCount / ((downloadTime) / 1000);
+			} else {
+				xferRate = 0;
+			}
+			CG_ReadableSize( xferRateBuf, sizeof xferRateBuf, xferRate );
+    
+			// Extrapolate estimated completion time
+			if (downloadSize && xferRate) {
+				int n = downloadSize / xferRate; // estimated time for entire d/l in secs
+
+				// We do it in K (/1024) because we'd overflow around 4MB
+				UI_PrintTime ( dlTimeBuf, sizeof dlTimeBuf, 
+					(n - (((downloadCount/1024) * n) / (downloadSize/1024))) * 1000);
+    
+				Text_PaintCenter(leftWidth, yStart+216, scale, colorWhite, dlTimeBuf, 0, iMenuFont);
+				Text_PaintCenter(leftWidth, yStart+160, scale, colorWhite, va("(%s %s %s %s)", dlSizeBuf, sOf, totalSizeBuf, sCopied), 0, iMenuFont);
+			} else {
+				Text_PaintCenter(leftWidth, yStart+216, scale, colorWhite, "estimating", 0, iMenuFont);
+				if (downloadSize) {
+					Text_PaintCenter(leftWidth, yStart+160, scale, colorWhite, va("(%s %s %s %s)", dlSizeBuf, sOf, totalSizeBuf, sCopied), 0, iMenuFont);
+				} else {
+					Text_PaintCenter(leftWidth, yStart+160, scale, colorWhite, va("(%s %s)", dlSizeBuf, sCopied), 0, iMenuFont);
+				}
+			}
+    
+			if (xferRate) {
+				Text_PaintCenter(leftWidth, yStart+272, scale, colorWhite, va("%s/%s", xferRateBuf,sSec), 0, iMenuFont);
+			}
+		}
+		return;
+	}
+#endif
+	
 	info = CG_ConfigString( CS_SERVERINFO );
 	sysInfo = CG_ConfigString( CS_SYSTEMINFO );
 

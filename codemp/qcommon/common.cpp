@@ -33,6 +33,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 FILE *debuglogfile;
 fileHandle_t logfile;
@@ -87,6 +90,7 @@ qboolean	com_fullyInitialized = qfalse;
 char	com_errorMessage[MAXPRINTMSG] = {0};
 
 void Com_WriteConfig_f( void );
+void Com_WriteConfiguration( void );
 
 //============================================================================
 
@@ -341,6 +345,13 @@ do the appropriate things.
 =============
 */
 void Com_Quit_f( void ) {
+#ifdef __EMSCRIPTEN__
+	// In the browser client, /quit cannot exit the process without freezing
+	// the WebGL canvas; cleanly disconnect back to the web connect screen.
+	Com_WriteConfiguration();
+	CL_WasmQuitToMenu();
+	Com_Error( ERR_DISCONNECT, "Disconnected from server" );
+#else
 	// don't try to shutdown if we are in a recursive error
 	if ( !com_errorEntered ) {
 		SV_Shutdown ("Server quit\n");
@@ -349,6 +360,7 @@ void Com_Quit_f( void ) {
 		FS_Shutdown(qtrue);
 	}
 	Sys_Quit ();
+#endif
 }
 
 
@@ -1376,6 +1388,14 @@ void Com_WriteConfiguration( void ) {
 	cvar_modifiedFlags &= ~CVAR_ARCHIVE;
 
 #ifdef __EMSCRIPTEN__
+	if ( Cvar_VariableIntegerValue( "com_wasmPersistConfig" ) ) {
+		Com_WriteConfigToFile( Q3CONFIG_CFG );
+		EM_ASM({
+			if (typeof window !== 'undefined' && typeof window.__jkOnConfigWritten === 'function') {
+				window.__jkOnConfigWritten();
+			}
+		});
+	}
 	return;
 #else
 	Com_WriteConfigToFile( Q3CONFIG_CFG );
@@ -1521,7 +1541,21 @@ int Com_TimeVal(int minMsec)
 Com_Frame
 =================
 */
+#ifdef __EMSCRIPTEN__
+qboolean g_jkInComFrame = qfalse;
+qboolean g_jkSkipRenderThisFrame = qfalse;
+namespace {
+struct ComFrameGuard {
+	ComFrameGuard() { g_jkInComFrame = qtrue; }
+	~ComFrameGuard() { g_jkInComFrame = qfalse; }
+};
+}
+#endif
+
 void Com_Frame( void ) {
+#ifdef __EMSCRIPTEN__
+	ComFrameGuard frameGuard;
+#endif
 
 	try
 	{
@@ -1539,6 +1573,9 @@ void Com_Frame( void ) {
 		int           timeAfter = 0;
 
 		// write config file if anything changed
+#ifdef __EMSCRIPTEN__
+		if ( !g_jkSkipRenderThisFrame )
+#endif
 		Com_WriteConfiguration();
 
 		//
@@ -1578,7 +1615,14 @@ void Com_Frame( void ) {
 		else
 			minMsec = 1;
 
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+		NET_PumpWebPackets();
+		if ( !g_jkSkipRenderThisFrame ) {
+			IN_Frame();
+		} else {
+			IN_ProcessEventsOnly();
+		}
+#else
 		timeVal = Com_TimeVal(minMsec);
 		do {
 			// Busy sleep the last millisecond for better timeout precision
@@ -1587,8 +1631,8 @@ void Com_Frame( void ) {
 			else
 				NET_Sleep(timeVal - 1);
 		} while( (timeVal = Com_TimeVal(minMsec)) != 0 );
-#endif
 		IN_Frame();
+#endif
 
 		lastTime = com_frameTime;
 		com_frameTime = Com_EventLoop();
@@ -1637,6 +1681,9 @@ void Com_Frame( void ) {
 				timeBeforeEvents = Sys_Milliseconds ();
 			}
 			Com_EventLoop();
+#ifdef __EMSCRIPTEN__
+			NET_PumpWebPackets();
+#endif
 			Cbuf_Execute ();
 
 

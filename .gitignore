@@ -204,4 +204,6 @@ ORIGINAL_REQUEST.md
 PROJECT.md
 TEST_INFRA.md
 TEST_READY.md
+web/.pydeps/
+web/.wt-dev-*
 

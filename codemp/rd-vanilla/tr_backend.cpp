@@ -1108,9 +1108,20 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 				rad = backEnd.currentEntity->e.radius;
 #endif
 
-				if (r)
+				if (r && glConfig.vidWidth >= 16 && glConfig.vidHeight >= 16)
 				{
 					int cX, cY;
+					int potRad = 16;
+					while ((potRad << 1) <= rad && (potRad << 1) <= glConfig.maxTextureSize)
+					{
+						potRad <<= 1;
+					}
+					while (potRad > 16 && (potRad > glConfig.vidWidth || potRad > glConfig.vidHeight))
+					{
+						potRad >>= 1;
+					}
+					rad = potRad;
+
 					cX = glConfig.vidWidth-x-(rad/2);
 					cY = glConfig.vidHeight-y-(rad/2);
 
@@ -1133,7 +1144,9 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 					}
 
 					//now copy a portion of the screen to this texture
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+					qglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, cX, cY, rad, rad, 0);
+#else
 					qglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16, cX, cY, rad, rad, 0);
 #endif
 
@@ -1187,6 +1200,18 @@ RB_SetGL2D
 
 ================
 */
+float R_Get2DVirtualWidth( void ) {
+	if ( r_wideUI && r_wideUI->integer && glConfig.vidHeight > 0 &&
+		glConfig.vidWidth * SCREEN_HEIGHT > glConfig.vidHeight * SCREEN_WIDTH ) {
+		return (float)SCREEN_HEIGHT * (float)glConfig.vidWidth / (float)glConfig.vidHeight;
+	}
+	return (float)SCREEN_WIDTH;
+}
+
+float R_Get2DBias( void ) {
+	return ( R_Get2DVirtualWidth() - (float)SCREEN_WIDTH ) * 0.5f;
+}
+
 void	RB_SetGL2D (void) {
 	backEnd.projection2D = qtrue;
 
@@ -1195,7 +1220,7 @@ void	RB_SetGL2D (void) {
 	qglScissor( 0, 0, glConfig.vidWidth, glConfig.vidHeight );
 	qglMatrixMode(GL_PROJECTION);
     qglLoadIdentity ();
-	qglOrtho (0, 640, 480, 0, 0, 1);
+	qglOrtho (0, R_Get2DVirtualWidth(), SCREEN_HEIGHT, 0, 0, 1);
 	qglMatrixMode(GL_MODELVIEW);
     qglLoadIdentity ();
 
@@ -1280,15 +1305,25 @@ void RE_StretchRaw (int x, int y, int w, int h, int cols, int rows, const byte *
 
 	qglColor3f( tr.identityLight, tr.identityLight, tr.identityLight );
 
+	const float rawBias = R_Get2DBias();
+	float rx = (float)x;
+	if ( rawBias > 0.0f ) {
+		if ( x <= 0 && y <= 0 && x + w >= SCREEN_WIDTH && y + h >= SCREEN_HEIGHT ) {
+			qglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+			qglClear( GL_COLOR_BUFFER_BIT );
+		}
+		rx += rawBias;
+	}
+
 	qglBegin (GL_QUADS);
 	qglTexCoord2f ( 0.5f / cols,  0.5f / rows );
-	qglVertex2f (x, y);
+	qglVertex2f (rx, y);
 	qglTexCoord2f ( ( cols - 0.5f ) / cols ,  0.5f / rows );
-	qglVertex2f (x+w, y);
+	qglVertex2f (rx+w, y);
 	qglTexCoord2f ( ( cols - 0.5f ) / cols, ( rows - 0.5f ) / rows );
-	qglVertex2f (x+w, y+h);
+	qglVertex2f (rx+w, y+h);
 	qglTexCoord2f ( 0.5f / cols, ( rows - 0.5f ) / rows );
-	qglVertex2f (x, y+h);
+	qglVertex2f (rx, y+h);
 	qglEnd ();
 }
 
@@ -1384,28 +1419,46 @@ const void *RB_StretchPic ( const void *data ) {
 	baDest = (byteAlias_t *)&tess.vertexColors[numVerts + 2]; baDest->ui = baSource->ui;
 	baDest = (byteAlias_t *)&tess.vertexColors[numVerts + 3]; baDest->ui = baSource->ui;
 
-	tess.xyz[ numVerts ][0] = cmd->x;
+	// On widescreen displays keep the 640x480 2D area proportional and centred,
+	// while quads spanning the full 640 width (backgrounds, fades, top menu bar)
+	// expand edge-to-edge across the wide viewport.
+	float x = cmd->x;
+	float w = cmd->w;
+	const float bias = R_Get2DBias();
+	if ( bias > 0.0f )
+	{
+		if ( x <= 0.0f && x + w >= SCREEN_WIDTH )
+		{
+			w += 2.0f * bias;
+		}
+		else
+		{
+			x += bias;
+		}
+	}
+
+	tess.xyz[ numVerts ][0] = x;
 	tess.xyz[ numVerts ][1] = cmd->y;
 	tess.xyz[ numVerts ][2] = 0;
 
 	tess.texCoords[ numVerts ][0][0] = cmd->s1;
 	tess.texCoords[ numVerts ][0][1] = cmd->t1;
 
-	tess.xyz[ numVerts + 1 ][0] = cmd->x + cmd->w;
+	tess.xyz[ numVerts + 1 ][0] = x + w;
 	tess.xyz[ numVerts + 1 ][1] = cmd->y;
 	tess.xyz[ numVerts + 1 ][2] = 0;
 
 	tess.texCoords[ numVerts + 1 ][0][0] = cmd->s2;
 	tess.texCoords[ numVerts + 1 ][0][1] = cmd->t1;
 
-	tess.xyz[ numVerts + 2 ][0] = cmd->x + cmd->w;
+	tess.xyz[ numVerts + 2 ][0] = x + w;
 	tess.xyz[ numVerts + 2 ][1] = cmd->y + cmd->h;
 	tess.xyz[ numVerts + 2 ][2] = 0;
 
 	tess.texCoords[ numVerts + 2 ][0][0] = cmd->s2;
 	tess.texCoords[ numVerts + 2 ][0][1] = cmd->t2;
 
-	tess.xyz[ numVerts + 3 ][0] = cmd->x;
+	tess.xyz[ numVerts + 3 ][0] = x;
 	tess.xyz[ numVerts + 3 ][1] = cmd->y + cmd->h;
 	tess.xyz[ numVerts + 3 ][2] = 0;
 
@@ -1457,7 +1510,7 @@ const void *RB_RotatePic ( const void *data )
 		matrix3_t m = {
 			{ c, s, 0.0f },
 			{ -s, c, 0.0f },
-			{ cmd->x + cmd->w, cmd->y, 1.0f }
+			{ cmd->x + cmd->w + R_Get2DBias(), cmd->y, 1.0f }
 		};
 
 		tess.numVertexes += 4;
@@ -1556,7 +1609,7 @@ const void *RB_RotatePic2 ( const void *data )
 			matrix3_t m = {
 				{ c, s, 0.0f },
 				{ -s, c, 0.0f },
-				{ cmd->x, cmd->y, 1.0f }
+				{ cmd->x + R_Get2DBias(), cmd->y, 1.0f }
 			};
 
 			tess.numVertexes += 4;

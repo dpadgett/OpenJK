@@ -7,6 +7,8 @@ WEB_DIR="${ROOT_DIR}/web"
 
 source /home/dan/emsdk/emsdk_env.sh >/dev/null 2>&1
 
+"${ROOT_DIR}/scripts/apply_emscripten_patches.sh"
+
 emcmake cmake -B "${BUILD_DIR}" -S "${ROOT_DIR}" -GNinja \
   -DCMAKE_BUILD_TYPE=Release \
   -DBuildMPEngine=ON \

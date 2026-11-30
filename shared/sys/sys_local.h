@@ -25,6 +25,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 void 		IN_Init( void *windowData );
 void 		IN_Frame( void );
+#ifdef __EMSCRIPTEN__
+void 		IN_ProcessEventsOnly( void );
+#endif
 void 		IN_Shutdown( void );
 void 		IN_Restart( void );
 

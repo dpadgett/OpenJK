@@ -148,6 +148,9 @@ const char	*NET_AdrToString (const netadr_t *a);
 qboolean	NET_StringToAdr ( const char *s, netadr_t *a);
 qboolean	NET_GetLoopPacket (netsrc_t sock, netadr_t *net_from, msg_t *net_message);
 void		NET_Sleep(int msec);
+#ifdef __EMSCRIPTEN__
+void		NET_PumpWebPackets( void );
+#endif
 
 void		Sys_SendPacket( int length, const void *data, const netadr_t *to );
 //Does NOT parse port numbers, only base addresses.
@@ -1058,5 +1061,9 @@ bool PD_Store ( const char *name, const void *data, size_t size );
 const void *PD_Load ( const char *name, size_t *size );
 
 uint32_t ConvertUTF8ToUTF32( char *utf8CurrentChar, char **utf8NextChar );
+
+#ifdef __EMSCRIPTEN__
+void CL_WasmQuitToMenu( void );
+#endif
 
 #include "sys/sys_public.h"

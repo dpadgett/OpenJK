@@ -1,0 +1,4616 @@
+(function () {
+  'use strict';
+
+  // Ensure popover fallback styling/polyfill only if native support is missing
+  if (typeof HTMLElement !== 'undefined' && !Object.hasOwn(HTMLElement.prototype, 'popover')) {
+    console.warn('[OpenJK] Native Popover API not supported in this browser.');
+  }
+
+  const CONN_STATE_NAMES = {
+    0: 'Uninitialized',
+    1: 'Disconnected',
+    2: 'Authorizing',
+    3: 'Connecting',
+    4: 'Challenging',
+    5: 'Connected',
+    6: 'Loading Map',
+    7: 'Primed',
+    8: 'Active (In-Game)',
+    9: 'Cinematic',
+  };
+
+  const state = {
+    engineReady: false,
+    idbfsMounted: false,
+    syncTimer: null,
+    pointerLocked: false,
+    pointerLockUnadjusted: false,
+    pointerLockAtMs: 0,
+    allowPointerLockCall: false,
+    rawMouse: false,
+    consoleDirty: false,
+    desktopMouse: {
+      dx: 0,
+      dy: 0,
+      events: 0,
+      rawEvents: 0,
+      lastRawTs: 0,
+    },
+    wheel: {
+      accum: 0,
+      lastEventMs: 0,
+      lastSign: 0,
+      triggeredCount: 0,
+    },
+    macDeaccel: {
+      enabled: false, // initialized to detectMacPlatform() in loadInitialConfig unless overridden in prefs
+      trackingNotch: 6, // 1..10 matching macOS System Settings -> Mouse (6 = 1.0 default)
+      effectiveRateHz: 125, // 50..2000 Hz effective HID report rate (mouse DPI cancels out)
+      lastTs: 0,
+      lastDx: 0,
+      lastDy: 0,
+      emaV: 0,
+      frameMs: 16.67,
+    },
+    defaultWtConfig: {
+      wtUrl: 'https://127.0.0.1:4433/jk/29070',
+      serverAddr: '127.0.0.1:29070',
+    },
+    lastConnState: 0,
+    uiMenuOpen: false,
+    mobileMode: false,
+    mobileOverride: null, // null = auto (coarse pointer + touch), true/false = ?mobile=1/0
+    isPortrait: false,
+    portraitDismissed: false,
+    pendingConnectDialog: false,
+    touchSens: 1.3,
+    autoDemo: true,
+    thirdPerson: 1,
+    appliedGamma: 1.0,
+    lastTouchMove: { forward: 0, right: 0 },
+    touchLookAccum: { dx: 0, dy: 0, count: 0 },
+    activeTouchButtons: new Map(), // pointerId -> { el, holdCmd, dragLook, lastX, lastY }
+    audioContexts: [],
+    consoleLines: [],
+    pendingCommands: [],
+    demo: {
+      sessionId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      active: null,
+      checkpointTimer: null,
+      intermissionTimer: null,
+      lastIntermission: 0,
+      db: null,
+      dbPromise: null,
+      recovered: [],
+      lastDownloads: [],
+      pendingToasts: [],
+    },
+    wtConfig: {
+      wtUrl: 'https://127.0.0.1:4433/jk/29070',
+      serverAddr: '127.0.0.1:29070',
+      certHashBase64: '',
+      fallbackCertHashBase64: '',
+      probeAvailable: true,
+      playerName: 'WebPadawan',
+      password: '',
+    },
+    net: {
+      transport: null,
+      ready: false,
+      connecting: false,
+      wtUrl: '',
+      targetAddr: '',
+      targetIp: [127, 0, 0, 1],
+      targetPort: 29070,
+      hostMap: new Map(), // synthetic IP string -> hostname
+      outboundQueue: [],
+      packetsSent: 0,
+      packetsRecv: 0,
+      streamsSent: 0,
+      streamsRecv: 0,
+      bytesSent: 0,
+      bytesRecv: 0,
+      lastError: '',
+      lastProbe: null,
+      writer: null,
+    },
+  };
+
+  // =========================================================================
+  // 1. Intercept AudioContext so user gestures cleanly unlock WebAudio
+  // =========================================================================
+  const OrigAudioContext = window.AudioContext || window.webkitAudioContext;
+  if (OrigAudioContext) {
+    const WrappedAudioContext = function (...args) {
+      let ctx;
+      if (args.length === 0) {
+        try {
+          ctx = new OrigAudioContext({ sampleRate: 44100, latencyHint: 'interactive' });
+        } catch (_) {
+          ctx = new OrigAudioContext();
+        }
+      } else {
+        ctx = new OrigAudioContext(...args);
+      }
+      state.audioContexts.push(ctx);
+      return ctx;
+    };
+    WrappedAudioContext.prototype = OrigAudioContext.prototype;
+    Object.setPrototypeOf(WrappedAudioContext, OrigAudioContext);
+    window.AudioContext = WrappedAudioContext;
+    if (window.webkitAudioContext) window.webkitAudioContext = WrappedAudioContext;
+  }
+
+  function unlockAudio() {
+    for (const ctx of state.audioContexts) {
+      if (ctx && ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        ctx.resume().catch(() => {});
+      }
+    }
+  }
+
+  // Request high-performance, compositor-synchronized WebGL context for the game canvas.
+  // Avoid `desynchronized: true` — on Windows Chrome (ANGLE/D3D11) it enables front-buffer
+  // presentation that tears mid-frame, flickers the 2D HUD, flashes black after glClear,
+  // and breaks DWM swapchain pacing.
+  const origCanvasGetContext = HTMLCanvasElement.prototype.getContext;
+  if (origCanvasGetContext) {
+    HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+      if (
+        this &&
+        this.id === 'canvas' &&
+        (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl')
+      ) {
+        const merged = Object.assign({}, attrs || {}, {
+          alpha: false,
+          antialias: false,
+          preserveDrawingBuffer: false,
+          powerPreference: 'high-performance',
+        });
+        delete merged.desynchronized;
+        return origCanvasGetContext.call(this, type, merged);
+      }
+      return origCanvasGetContext.call(this, type, attrs);
+    };
+  }
+
+  // Prevent SDL2's rAF loop from calling requestPointerLock() outside user gestures
+  const origRequestPointerLock = Element.prototype.requestPointerLock;
+  if (origRequestPointerLock) {
+    Element.prototype.requestPointerLock = function (...args) {
+      if (!state.allowPointerLockCall) {
+        return;
+      }
+      try {
+        const res = origRequestPointerLock.apply(this, args);
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
+        }
+        return res;
+      } catch (_) {
+        return;
+      }
+    };
+  }
+
+  // =========================================================================
+  // 2. IndexedDB PK3 Chunk Cache (compatible with codemp/qcommon/files.cpp)
+  // =========================================================================
+  const IDB_NAME = 'openjk_pk3_cache_v1';
+  const IDB_STORE_CHUNKS = 'pk3_chunks';
+  const PK3_CHUNK_SIZE = 262144;
+  const memChunkCache = new Map();
+  let cacheDb = null;
+
+  function openCacheDB() {
+    return new Promise((resolve) => {
+      if (typeof indexedDB === 'undefined') {
+        resolve(null);
+        return;
+      }
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = (ev) => {
+          const db = ev.target.result;
+          if (!db.objectStoreNames.contains(IDB_STORE_CHUNKS)) {
+            db.createObjectStore(IDB_STORE_CHUNKS);
+          }
+          if (!db.objectStoreNames.contains('demos')) {
+            db.createObjectStore('demos');
+          }
+        };
+        req.onsuccess = (ev) => {
+          cacheDb = ev.target.result;
+          resolve(cacheDb);
+        };
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  async function hydratePk3CacheFromIDB() {
+    const db = await openCacheDB();
+    if (!db) return;
+    await new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE_CHUNKS, 'readonly');
+        const store = tx.objectStore(IDB_STORE_CHUNKS);
+        const req = store.openCursor();
+        req.onsuccess = (ev) => {
+          const cursor = ev.target.result;
+          if (cursor) {
+            const val = cursor.value;
+            if (val instanceof Uint8Array) {
+              memChunkCache.set(String(cursor.key), val);
+            } else if (val instanceof ArrayBuffer) {
+              memChunkCache.set(String(cursor.key), new Uint8Array(val));
+            }
+            cursor.continue();
+          }
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
+  function storeChunkInIDB(key, bytes) {
+    if (!cacheDb) return;
+    try {
+      const tx = cacheDb.transaction(IDB_STORE_CHUNKS, 'readwrite');
+      tx.objectStore(IDB_STORE_CHUNKS).put(bytes.slice(), key);
+    } catch (_) {}
+  }
+
+  window.__jkPk3GetCachedCD = function (name, start, end, dst) {
+    if (!window.Module || !window.Module.HEAPU8) return 0;
+    const key = `cd:${name}:${start}:${end}`;
+    const bytes = memChunkCache.get(key);
+    if (!bytes) return 0;
+    const copyLen = Math.min(bytes.length, (end - start) + 1);
+    window.Module.HEAPU8.set(bytes.subarray(0, copyLen), dst);
+    return copyLen;
+  };
+
+  window.__jkPk3HasCachedChunk = function (name, chunkIdx) {
+    return memChunkCache.has(`ck:${name}:${chunkIdx}`);
+  };
+
+  window.__jkPk3GetCachedChunk = function (name, chunkIdx, dst, maxLen) {
+    if (!window.Module || !window.Module.HEAPU8) return 0;
+    const bytes = memChunkCache.get(`ck:${name}:${chunkIdx}`);
+    if (!bytes) return 0;
+    const copyLen = Math.min(bytes.length, maxLen);
+    window.Module.HEAPU8.set(bytes.subarray(0, copyLen), dst);
+    return copyLen;
+  };
+
+  window.__jkPk3OnRangeFetched = function (name, start, end, subarray) {
+    if (!subarray || subarray.length === 0) return;
+    if (start % PK3_CHUNK_SIZE === 0 && (subarray.length === PK3_CHUNK_SIZE || subarray.length > PK3_CHUNK_SIZE)) {
+      const firstChunk = Math.floor(start / PK3_CHUNK_SIZE);
+      for (let off = 0; off < subarray.length; off += PK3_CHUNK_SIZE) {
+        const cIdx = firstChunk + Math.floor(off / PK3_CHUNK_SIZE);
+        const slice = subarray.slice(off, Math.min(off + PK3_CHUNK_SIZE, subarray.length));
+        const key = `ck:${name}:${cIdx}`;
+        memChunkCache.set(key, slice);
+        storeChunkInIDB(key, slice);
+      }
+    } else {
+      const key = `cd:${name}:${start}:${end}`;
+      const copy = subarray.slice();
+      memChunkCache.set(key, copy);
+      storeChunkInIDB(key, copy);
+    }
+  };
+
+  window.__jkOnPk3DownloadStatus = function (phase, pk3Name, detail) {
+    if (!pk3Name) return;
+    if (phase === 'start') {
+      appendConsole(`[FastDL] Downloading ${pk3Name}...`);
+      showToast(`Downloading map ${pk3Name}...`, 'info', 2500);
+    } else if (phase === 'done') {
+      appendConsole(`[FastDL] Ready: ${pk3Name}${detail ? ` (${detail})` : ''}`);
+      showToast(`Map ready: ${pk3Name}`, 'ok', 2200);
+    } else if (phase === 'error') {
+      appendConsole(`[FastDL] Failed to fetch ${pk3Name}: ${detail || 'unavailable'}`);
+    }
+  };
+
+  // =========================================================================
+  // 3. SDL2 Input Gating (allow typing in modals/inputs without game capture)
+  // =========================================================================
+  let interceptingSDL = false;
+  const origWinAddEventListener = window.addEventListener;
+  const origDocAddEventListener = document.addEventListener;
+  const origCanvasAddEventListener = HTMLCanvasElement.prototype.addEventListener;
+
+  function isEditableElement(el) {
+    if (!el || typeof el !== 'object') return false;
+    const tag = (el.tagName || '').toUpperCase();
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!el.isContentEditable;
+  }
+
+  function isModalOrConsoleOpen() {
+    const dlg = document.getElementById('connect-dialog');
+    if (dlg && dlg.open) return true;
+    const calDlg = document.getElementById('deaccel-cal-dialog');
+    if (calDlg && calDlg.open) return true;
+    const consolePanel = document.getElementById('console-panel');
+    if (consolePanel && consolePanel.matches(':popover-open')) return true;
+    return false;
+  }
+
+  function shouldBlockSDLInput(ev) {
+    if (!ev) return false;
+    const type = ev.type || '';
+    if (isModalOrConsoleOpen()) {
+      return true;
+    }
+    if (type === 'touchstart' || type === 'touchmove' || type === 'touchend' || type === 'touchcancel') {
+      if (state.mobileMode || state.uiMenuOpen) {
+        return true;
+      }
+    }
+    if (type === 'keydown' || type === 'keyup' || type === 'keypress') {
+      if (isEditableElement(ev.target) || isEditableElement(document.activeElement)) {
+        return true;
+      }
+      if (!state.pointerLocked && ev.code === 'Escape') {
+        return true;
+      }
+    }
+    if (type === 'mousedown' || type === 'mouseup' || type === 'mousemove' || type === 'wheel') {
+      if (!state.pointerLocked) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function wrapEventTargetAdd(origFn, isCanvasProto = false) {
+    return function (type, listener, options) {
+      if (isCanvasProto && (!this || this.id !== 'canvas')) {
+        return origFn.call(this, type, listener, options);
+      }
+      if (interceptingSDL && typeof listener === 'function' && type === 'mousemove') {
+        // Bypass Emscripten SDL2's mousemove handler completely: it triggers 2x
+        // getBoundingClientRect() layout reflows per event and truncates fractional
+        // movementX/Y to int32 (HEAP32). Our direct mousemove float accumulator
+        // feeds Wasm cleanly with zero reflows and full precision.
+        return;
+      }
+      if (interceptingSDL && typeof listener === 'function' && type === 'wheel') {
+        // Emscripten SDL2 divides DOM_DELTA_PIXEL by 100, which forces macOS notched
+        // wheels (deltaY = 4..25px per click) to take 4+ clicks for a single step.
+        // Normalize discrete wheel clicks to trigger immediately on the 1st notch
+        // while still thresholding continuous 60-120Hz trackpad/inertial streams.
+        const wrappedWheel = function (ev) {
+          if (shouldBlockSDLInput(ev)) {
+            return;
+          }
+          if (typeof ev.preventDefault === 'function') {
+            ev.preventDefault();
+          }
+          const rawDy = Number(ev.deltaY);
+          if (!Number.isFinite(rawDy) || rawDy === 0) {
+            return;
+          }
+          const mode = ev.deltaMode | 0;
+          const px = mode === 1 ? rawDy * 33.33 : mode === 2 ? rawDy * 100 : rawDy;
+          const sign = px > 0 ? 1 : -1;
+          const now = performance.now();
+          const dt = now - state.wheel.lastEventMs;
+          let trigger = false;
+          if (sign !== state.wheel.lastSign || dt >= 45) {
+            trigger = true;
+            state.wheel.accum = 0;
+          } else {
+            state.wheel.accum += Math.abs(px);
+            if (state.wheel.accum >= 40) {
+              trigger = true;
+              state.wheel.accum = 0;
+            }
+          }
+          state.wheel.lastEventMs = now;
+          state.wheel.lastSign = sign;
+          if (!trigger) {
+            return;
+          }
+          state.wheel.triggeredCount++;
+          const synth = {
+            type: 'wheel',
+            timeStamp: ev.timeStamp || now,
+            screenX: ev.screenX || 0,
+            screenY: ev.screenY || 0,
+            clientX: ev.clientX || 0,
+            clientY: ev.clientY || 0,
+            pageX: ev.pageX || 0,
+            pageY: ev.pageY || 0,
+            ctrlKey: Boolean(ev.ctrlKey),
+            shiftKey: Boolean(ev.shiftKey),
+            altKey: Boolean(ev.altKey),
+            metaKey: Boolean(ev.metaKey),
+            button: ev.button || 0,
+            buttons: ev.buttons || 0,
+            movementX: 0,
+            movementY: 0,
+            deltaX: 0,
+            deltaY: sign * 100,
+            deltaZ: 0,
+            deltaMode: 0,
+            preventDefault() {
+              try {
+                ev.preventDefault();
+              } catch (_) {}
+            },
+          };
+          return listener.call(this, synth);
+        };
+        const capture = Boolean(typeof options === 'boolean' ? options : options && options.capture);
+        return origFn.call(this, type, wrappedWheel, { capture, passive: false });
+      }
+      if (
+        interceptingSDL &&
+        typeof listener === 'function' &&
+        (type === 'keydown' ||
+          type === 'keyup' ||
+          type === 'keypress' ||
+          type === 'mousedown' ||
+          type === 'mouseup' ||
+          type === 'mousewheel' ||
+          type === 'touchstart' ||
+          type === 'touchmove' ||
+          type === 'touchend' ||
+          type === 'touchcancel')
+      ) {
+        const wrapped = function (ev) {
+          if (shouldBlockSDLInput(ev)) {
+            return;
+          }
+          if (state.pointerLocked && type === 'keydown') {
+            const k = ev.code || '';
+            // Never preventDefault() on Space during keydown: browsers suppress
+            // keypress (which Emscripten SDL2 uses for SDL_TEXTINPUT -> SE_CHAR),
+            // breaking spaces in the in-game console and chat.
+            if (
+              k === 'Tab' ||
+              k.startsWith('Arrow') ||
+              /^F([1-9]|1[0-2])$/.test(k)
+            ) {
+              ev.preventDefault();
+            }
+          } else if (state.pointerLocked && type === 'keyup' && ev.code === 'Space') {
+            // Prevent Space keyup from activating any focused button without affecting keypress.
+            ev.preventDefault();
+          }
+          return listener.apply(this, arguments);
+        };
+        return origFn.call(this, type, wrapped, options);
+      }
+      return origFn.call(this, type, listener, options);
+    };
+  }
+
+  window.addEventListener = wrapEventTargetAdd(origWinAddEventListener);
+  document.addEventListener = wrapEventTargetAdd(origDocAddEventListener);
+  HTMLCanvasElement.prototype.addEventListener = wrapEventTargetAdd(origCanvasAddEventListener, true);
+
+  function detectMacPlatform() {
+    try {
+      if (navigator.userAgentData && typeof navigator.userAgentData.platform === 'string') {
+        return /mac/i.test(navigator.userAgentData.platform);
+      }
+    } catch (_) {}
+    const plat = navigator.platform || navigator.userAgent || '';
+    return /Mac/i.test(plat) && !/iPhone|iPad|iPod/i.test(plat);
+  }
+
+  // Exact macOS mouse pointer acceleration curves from Apple's open-source IOHIDFamily
+  // (IOHIDEventDriverSafeBoot.plist HIDAccelCurves + IOHIDParametricAcceleration).
+  // All 10 entries correspond 1:1 to the 10 Tracking Speed notches in macOS System Settings -> Mouse.
+  const APPLE_CURSOR_SCALE = 96.0 / 67.0;
+  const APPLE_HID_ACCEL_RAW = [
+    // [index16, gLin16, gPar16, gCub16, tLin16, tRoot16, label]
+    [0,      65536, 0,      0,     524288, 0,       '0.0'],
+    [8192,   60293, 26214,  5243,  537395, 1245184, '0.125'],
+    [32768,  60948, 36045,  6554,  543949, 1179648, '0.5'],
+    [45056,  61604, 46531,  7864,  550502, 1114112, '0.6875'],
+    [57344,  62259, 57672,  9830,  557056, 1048576, '0.875'],
+    [65536,  62915, 69468,  11796, 563610, 983040,  '1.0'],
+    [98304,  63570, 81920,  14418, 570163, 917504,  '1.5'],
+    [131072, 64225, 95027,  17695, 576717, 851968,  '2.0'],
+    [163840, 64881, 108790, 21627, 583270, 786432,  '2.5'],
+    [196608, 65536, 123208, 26214, 589824, 786432,  '3.0'],
+  ];
+
+  const APPLE_ACCEL_MODELS = APPLE_HID_ACCEL_RAW.map((row, idx) => {
+    const scale = row[0] / 65536;
+    const g1 = row[1] / 65536;
+    const g2 = row[2] / 65536;
+    const g3 = row[3] / 65536;
+    const tLin = row[4] / 65536;
+    const tRoot = row[5] / 65536;
+    const g2_2 = g2 * g2;
+    const g3_3 = g3 * g3 * g3;
+    const y0 = g1 * tLin + g2_2 * tLin * tLin + g3_3 * tLin * tLin * tLin;
+    const m0 = g1 + 2 * tLin * g2_2 + 3 * tLin * tLin * g3_3;
+    const b0 = y0 - m0 * tLin;
+    const y1 = tRoot > 0 ? m0 * tRoot + b0 : Infinity;
+    const m1 = tRoot > 0 ? 2 * y1 * m0 : 0;
+    const b1 = tRoot > 0 ? y1 * y1 - m1 * tRoot : 0;
+    return {
+      notch: idx + 1,
+      scale,
+      label: row[6],
+      isLinear: g2_2 === 0 && g3_3 === 0,
+      g1,
+      g2_2,
+      g3_3,
+      tLin,
+      tRoot,
+      y0,
+      m0,
+      b0,
+      y1,
+      m1,
+      b1,
+    };
+  });
+
+  function clampMacTrackingNotch(n) {
+    const v = Math.round(Number(n));
+    return Number.isFinite(v) ? Math.max(1, Math.min(10, v)) : 6;
+  }
+
+  function clampMacRateHz(hz) {
+    const v = Number(hz);
+    return Number.isFinite(v) ? Math.max(50, Math.min(2000, v)) : 125;
+  }
+
+  function getAppleAccelModel(notch) {
+    return APPLE_ACCEL_MODELS[clampMacTrackingNotch(notch) - 1];
+  }
+
+  function formatMacNotchLabel(notch) {
+    const m = getAppleAccelModel(notch);
+    return `${m.notch}/10 (${m.label})`;
+  }
+
+  // Forward evaluation F(u) of Apple's IOHIDParametricAcceleration (before kCursorScale)
+  function appleAccelForward(u, notch) {
+    if (!Number.isFinite(u) || u <= 0) return 0;
+    const m = getAppleAccelModel(notch);
+    if (m.isLinear) return m.g1 * u;
+    if (u <= m.tLin) {
+      return m.g1 * u + m.g2_2 * u * u + m.g3_3 * u * u * u;
+    }
+    if (u <= m.tRoot || m.tRoot === 0) {
+      return m.m0 * u + m.b0;
+    }
+    return Math.sqrt(Math.max(0, m.m1 * u + m.b1));
+  }
+
+  // Exact inverse F^-1(w) of Apple's IOHIDParametricAcceleration (~1e-16 accuracy across all speeds)
+  function appleAccelInverse(w, notch) {
+    if (!Number.isFinite(w) || w <= 0) return 0;
+    const m = getAppleAccelModel(notch);
+    if (m.isLinear) return w / m.g1;
+    if (w <= m.y0) {
+      // Strictly convex cubic g1*u + g2^2*u^2 + g3^3*u^3 = w; 8 Newton steps hit float64 precision
+      let u = Math.min(m.tLin, w / m.g1);
+      for (let i = 0; i < 8; i++) {
+        const u2 = u * u;
+        const f = m.g1 * u + m.g2_2 * u2 + m.g3_3 * u2 * u - w;
+        const df = m.g1 + 2 * m.g2_2 * u + 3 * m.g3_3 * u2;
+        u -= f / df;
+        if (u < 0) u = 0;
+        else if (u > m.tLin) u = m.tLin;
+      }
+      return u;
+    }
+    if (w <= m.y1 || m.tRoot === 0) {
+      return (w - m.b0) / m.m0;
+    }
+    return (w * w - m.b1) / m.m1;
+  }
+
+  // Invert macOS accelerated output speed vOut (browser px/ms) back to proportional raw speed.
+  // Physical mouse DPI cancels out completely in IOHIDPointerAccelerator; only Tracking Speed
+  // notch (1..10) and effective HID report rate (Hz) enter w = vOut * (67/96) * (1000/rateHz).
+  // Normalized at 1.0 px/ms so changing notch or report rate preserves mid-speed sensitivity.
+  function invertMacAccelSpeed(vOut, trackingNotch, effectiveRateHz) {
+    if (!Number.isFinite(vOut) || vOut <= 0) return 0;
+    const m = getAppleAccelModel(trackingNotch);
+    if (m.isLinear) return vOut;
+    const rate = clampMacRateHz(effectiveRateHz);
+    const wPerV = (1000.0 / rate) / APPLE_CURSOR_SCALE;
+    const w = vOut * wPerV;
+    const u = appleAccelInverse(w, m.notch);
+    const wRef = wPerV; // vRef = 1.0 px/ms
+    const uRef = appleAccelInverse(wRef, m.notch);
+    const normRatio = wRef > 1e-9 ? uRef / wRef : 1.0;
+    return normRatio > 1e-9 ? (u / normRatio) / wPerV : vOut;
+  }
+
+  function buildDeaccelVelocityStream(events) {
+    let lastTs = 0;
+    let lastDx = 0;
+    let lastDy = 0;
+    let emaV = 0;
+    let frameMs = 16.67;
+    const out = [];
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (!ev || !Number.isFinite(ev.dx) || !Number.isFinite(ev.dy)) continue;
+      const dist = Math.hypot(ev.dx, ev.dy);
+      if (dist <= 0) continue;
+      const ts = typeof ev.ts === 'number' && Number.isFinite(ev.ts) && ev.ts > 0 ? ev.ts : lastTs + frameMs;
+      const rawDt = lastTs > 0 ? ts - lastTs : frameMs;
+      lastTs = ts;
+      if (rawDt >= 4 && rawDt <= 24) {
+        frameMs = frameMs * 0.9 + rawDt * 0.1;
+      }
+      const isFresh = rawDt > 60 || rawDt <= 0;
+      const dt = isFresh ? frameMs : Math.max(Math.min(4.0, frameMs * 0.5), Math.min(45.0, rawDt));
+      const instV = dist / dt;
+      const rev = ev.dx * lastDx + ev.dy * lastDy < 0;
+      lastDx = ev.dx;
+      lastDy = ev.dy;
+      const jumped = emaV > 0 && (instV > emaV * 1.6 || instV < emaV * 0.55);
+      const vOut =
+        isFresh || rev || jumped || emaV <= 0
+          ? instV
+          : emaV + (1.0 - Math.exp(-dt / 8.0)) * (instV - emaV);
+      emaV = vOut;
+      out.push({ dx: ev.dx, dy: ev.dy, vOut });
+    }
+    return out;
+  }
+
+  function evalDeaccelNetDistance(stream, trackingNotch, effectiveRateHz) {
+    let sx = 0;
+    let sy = 0;
+    for (let i = 0; i < stream.length; i++) {
+      const pt = stream[i];
+      const vRaw = invertMacAccelSpeed(pt.vOut, trackingNotch, effectiveRateHz);
+      const scale = pt.vOut > 1e-6 ? vRaw / pt.vOut : 1.0;
+      sx += pt.dx * scale;
+      sy += pt.dy * scale;
+    }
+    return Math.hypot(sx, sy);
+  }
+
+  function fitEffectiveRateForNotch(orderedStreams, notch) {
+    const [sSlow, sMed, sFast] = orderedStreams;
+    const score = (r) => {
+      const d1 = evalDeaccelNetDistance(sSlow.stream, notch, r);
+      const d2 = evalDeaccelNetDistance(sMed.stream, notch, r);
+      const d3 = evalDeaccelNetDistance(sFast.stream, notch, r);
+      if (d1 <= 1e-3 || d2 <= 1e-3 || d3 <= 1e-3) return 1e9;
+      const e1 = Math.log(d3 / d1);
+      const e2 = Math.log(d2 / d1);
+      const e3 = Math.log(d3 / d2);
+      return e1 * e1 + e2 * e2 + e3 * e3;
+    };
+
+    // 1D log-spaced search over effective report rate [50..2000 Hz], then local refinement
+    let bestR = 125;
+    let bestErr = score(bestR);
+    const minR = 50;
+    const maxR = 2000;
+    const logSpan = Math.log(maxR / minR);
+    for (let i = 0; i <= 200; i++) {
+      const r = minR * Math.exp((logSpan * i) / 200);
+      const err = score(r);
+      if (err < bestErr) {
+        bestErr = err;
+        bestR = r;
+      }
+    }
+    const lo = Math.max(minR, bestR * 0.85);
+    const hi = Math.min(maxR, bestR * 1.15);
+    for (let i = 0; i <= 60; i++) {
+      const r = lo + ((hi - lo) * i) / 60;
+      const err = score(r);
+      if (err < bestErr) {
+        bestErr = err;
+        bestR = r;
+      }
+    }
+    const snappedR = clampMacRateHz(Math.round(bestR / 5) * 5);
+    const fitSlow = evalDeaccelNetDistance(sSlow.stream, notch, snappedR);
+    const fitMed = evalDeaccelNetDistance(sMed.stream, notch, snappedR);
+    const fitFast = evalDeaccelNetDistance(sFast.stream, notch, snappedR);
+    const afterRatio = fitFast / Math.max(1e-3, fitSlow);
+    const afterSpreadPct =
+      (Math.max(fitSlow, fitMed, fitFast) / Math.max(1e-3, Math.min(fitSlow, fitMed, fitFast)) - 1) * 100;
+    return {
+      rateHz: snappedR,
+      exactRateHz: bestR,
+      err: bestErr,
+      afterRatio,
+      afterSpreadPct,
+      fitDists: [fitSlow, fitMed, fitFast],
+    };
+  }
+
+  function fitMacDeaccelFromSwipes(rawSwipes, trackingNotch) {
+    const notch = clampMacTrackingNotch(
+      trackingNotch !== undefined ? trackingNotch : state.macDeaccel.trackingNotch
+    );
+    const streams = (rawSwipes || []).map((evs) => {
+      const st = buildDeaccelVelocityStream(evs || []);
+      let sumV = 0;
+      let sumW = 0;
+      for (const pt of st) {
+        const w = Math.hypot(pt.dx, pt.dy);
+        sumV += pt.vOut * w;
+        sumW += w;
+      }
+      const weightedV = sumW > 0 ? sumV / sumW : 0;
+      return { stream: st, weightedV, rawDist: evalDeaccelNetDistance(st, 1, 125) };
+    });
+
+    if (streams.length < 3 || streams.some((x) => x.stream.length < 2 || x.rawDist < 10)) {
+      return { ok: false, error: 'Not enough movement captured in one or more swipes.' };
+    }
+
+    // Order by actual measured speed so swipe order mistakes don't break fitting
+    streams.sort((a, b) => a.weightedV - b.weightedV);
+    const [sSlow, sMed, sFast] = streams;
+    if (sFast.weightedV < sSlow.weightedV * 1.45) {
+      return {
+        ok: false,
+        error: `Slow (${sSlow.weightedV.toFixed(2)} px/ms) and fast (${sFast.weightedV.toFixed(2)} px/ms) speeds were too similar—try a slower 1st swipe and quicker 3rd flick.`,
+      };
+    }
+
+    const beforeRatio = sFast.rawDist / Math.max(1e-3, sSlow.rawDist);
+    const rawSpreadPct =
+      (Math.max(sSlow.rawDist, sMed.rawDist, sFast.rawDist) /
+        Math.max(1e-3, Math.min(sSlow.rawDist, sMed.rawDist, sFast.rawDist)) - 1) * 100;
+    if (beforeRatio <= 1.08 && rawSpreadPct <= 10) {
+      return {
+        ok: true,
+        enabled: false,
+        trackingNotch: notch,
+        effectiveRateHz: state.macDeaccel.effectiveRateHz,
+        beforeRatio,
+        afterRatio: beforeRatio,
+        afterSpreadPct: rawSpreadPct,
+        rawDists: [sSlow.rawDist, sMed.rawDist, sFast.rawDist],
+        fitDists: [sSlow.rawDist, sMed.rawDist, sFast.rawDist],
+        speeds: [sSlow.weightedV, sMed.weightedV, sFast.weightedV],
+        suggestedNotch: null,
+      };
+    }
+
+    if (getAppleAccelModel(notch).isLinear) {
+      return {
+        ok: false,
+        error: 'Tracking Speed notch 1 (0.0) is linear in macOS—set the Tracking Speed slider (2–10) to match System Settings → Mouse, then retry.',
+      };
+    }
+
+    const chosen = fitEffectiveRateForNotch(streams, notch);
+
+    // Non-intrusively check if a different Tracking Speed notch fits significantly tighter
+    let suggestedNotch = null;
+    if (chosen.afterSpreadPct > 4.0) {
+      let bestAlt = null;
+      for (let alt = 2; alt <= 10; alt++) {
+        if (alt === notch) continue;
+        const cand = fitEffectiveRateForNotch(streams, alt);
+        if (!bestAlt || cand.afterSpreadPct < bestAlt.spreadPct) {
+          bestAlt = { notch: alt, rateHz: cand.rateHz, spreadPct: cand.afterSpreadPct };
+        }
+      }
+      if (bestAlt && bestAlt.spreadPct + 3.0 < chosen.afterSpreadPct) {
+        suggestedNotch = bestAlt;
+      }
+    }
+
+    return {
+      ok: true,
+      enabled: true,
+      trackingNotch: notch,
+      effectiveRateHz: chosen.rateHz,
+      beforeRatio,
+      afterRatio: chosen.afterRatio,
+      afterSpreadPct: chosen.afterSpreadPct,
+      rawDists: [sSlow.rawDist, sMed.rawDist, sFast.rawDist],
+      fitDists: chosen.fitDists,
+      speeds: [sSlow.weightedV, sMed.weightedV, sFast.weightedV],
+      suggestedNotch,
+    };
+  }
+
+  function applyMacDeaccel(dx, dy, ts) {
+    const cfg = state.macDeaccel;
+    if (!cfg.enabled || state.pointerLockUnadjusted || getAppleAccelModel(cfg.trackingNotch).isLinear) {
+      return { dx, dy };
+    }
+    const now = typeof ts === 'number' && Number.isFinite(ts) && ts > 0 ? ts : performance.now();
+    const rawDt = cfg.lastTs > 0 ? now - cfg.lastTs : cfg.frameMs;
+    cfg.lastTs = now;
+
+    // Auto-adapt to 60Hz / 120Hz ProMotion / 144Hz+ mousemove cadence
+    if (rawDt >= 4 && rawDt <= 24) {
+      cfg.frameMs = cfg.frameMs * 0.9 + rawDt * 0.1;
+    }
+    const isFreshStart = rawDt > 60 || rawDt <= 0;
+    const dt = isFreshStart
+      ? cfg.frameMs
+      : Math.max(Math.min(4.0, cfg.frameMs * 0.5), Math.min(45.0, rawDt));
+
+    const dist = Math.hypot(dx, dy);
+    const instV = dist / dt; // output px/ms
+
+    // Reset velocity EMA on fresh motion, >90deg direction reversal, or sudden flick step
+    const reversed = dx * cfg.lastDx + dy * cfg.lastDy < 0;
+    cfg.lastDx = dx;
+    cfg.lastDy = dy;
+    const jumped = cfg.emaV > 0 && (instV > cfg.emaV * 1.6 || instV < cfg.emaV * 0.55);
+
+    let vOut;
+    if (isFreshStart || reversed || jumped || cfg.emaV <= 0) {
+      vOut = instV;
+    } else {
+      const alpha = 1.0 - Math.exp(-dt / 8.0);
+      vOut = cfg.emaV + alpha * (instV - cfg.emaV);
+    }
+    cfg.emaV = vOut;
+
+    const vRaw = invertMacAccelSpeed(vOut, cfg.trackingNotch, cfg.effectiveRateHz);
+    const scale = vOut > 1e-6 ? vRaw / vOut : 1.0;
+    return { dx: dx * scale, dy: dy * scale };
+  }
+
+  // Direct zero-reflow, full-precision floating-point desktop mouse capture
+  function recordDesktopMouseDelta(dx, dy, isRaw, ts) {
+    if (!state.pointerLocked || state.mobileMode || state.uiMenuOpen || isModalOrConsoleOpen()) {
+      return;
+    }
+    if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) {
+      return;
+    }
+    // Suppress Chromium's occasional pointer-lock entry coordinate jump spike
+    if (performance.now() - state.pointerLockAtMs < 120 && (Math.abs(dx) > 250 || Math.abs(dy) > 250)) {
+      return;
+    }
+    // Feed event deltas at 1:1 without multiplying by devicePixelRatio, optionally
+    // applying the monotonic inverse of macOS's pointer acceleration curve.
+    const adj = applyMacDeaccel(dx, dy, ts);
+    state.desktopMouse.dx += adj.dx;
+    state.desktopMouse.dy += adj.dy;
+    state.desktopMouse.events++;
+    if (isRaw) state.desktopMouse.rawEvents++;
+  }
+
+  window.__jkTakeDesktopMouse = function () {
+    const dx = state.desktopMouse.dx;
+    const dy = state.desktopMouse.dy;
+    if (dx === 0 && dy === 0) return null;
+    state.desktopMouse.dx = 0;
+    state.desktopMouse.dy = 0;
+    return { dx, dy };
+  };
+
+  // Use direct zero-reflow `mousemove` rather than `pointerrawupdate`:
+  // Blink exposes MouseEvent/PointerEvent `movementX`/`movementY` as integers, so
+  // uncoalesced `pointerrawupdate` events can truncate slow sub-pixel macOS drags
+  // (< 1.0 per raw HID packet) to 0 on every packet, whereas `mousemove` coalesces
+  // sub-pixel deltas across the frame before integer rounding with zero extra frame latency.
+  origDocAddEventListener.call(
+    document,
+    'mousemove',
+    (ev) => {
+      if (!state.pointerLocked) return;
+      recordDesktopMouseDelta(ev.movementX, ev.movementY, false, ev.timeStamp);
+    },
+    { passive: true }
+  );
+
+  // =========================================================================
+  // 4. Safe Wasm Helpers (read HEAPU8 fresh after malloc/memory growth)
+  // =========================================================================
+  function callWasm(fnName, returnType, argTypes, args) {
+    const mod = window.Module;
+    if (!mod || typeof mod.ccall !== 'function') return null;
+    if (mod.Asyncify && mod.Asyncify.state !== 0) return null;
+    try {
+      return mod.ccall(fnName, returnType, argTypes, args);
+    } catch (e) {
+      console.warn('[OpenJK] callWasm failed:', fnName, e);
+      return null;
+    }
+  }
+
+  function execCommand(cmd) {
+    if (!cmd) return;
+    if (!state.engineReady) {
+      state.pendingCommands.push(cmd);
+      return;
+    }
+    callWasm('JK_DemoExecCommand', 'number', ['string'], [cmd]);
+  }
+
+  function pushPacketToWasm(ipTuple, port, bytes) {
+    const mod = window.Module;
+    if (!mod || !state.engineReady || !bytes || bytes.byteLength === 0) return false;
+    if (typeof mod._malloc !== 'function' || typeof mod._JK_NetPushPacket !== 'function') return false;
+    const len = bytes.byteLength;
+    const ptr = mod._malloc(len);
+    if (!ptr) return false;
+    try {
+      // Read HEAPU8 fresh after _malloc in case ALLOW_MEMORY_GROWTH resized the buffer
+      mod.HEAPU8.set(bytes, ptr);
+      const ok = mod._JK_NetPushPacket(
+        ipTuple[0] & 0xff,
+        ipTuple[1] & 0xff,
+        ipTuple[2] & 0xff,
+        ipTuple[3] & 0xff,
+        port & 0xffff,
+        ptr,
+        len
+      );
+      return Boolean(ok);
+    } finally {
+      mod._free(ptr);
+    }
+  }
+
+  function getLiveStatus() {
+    const raw = callWasm('JK_GetLiveStatusJSON', 'string', [], []);
+    if (raw) {
+      try {
+        return JSON.parse(raw);
+      } catch (_) {}
+    }
+    return {
+      state: 0,
+      demoplaying: 0,
+      servername: '',
+      mapname: '',
+      ping: -1,
+      clientNum: -1,
+      serverTime: 0,
+      snapValid: 0,
+      pure: 0,
+      keyCatcher: 0,
+      connectPacketCount: 0,
+      serverMessage: '',
+      errorMessage: '',
+      frameCount: 0,
+    };
+  }
+
+  // =========================================================================
+  // 5. WebTransport Networking Bridge
+  // =========================================================================
+  function decodeBase64Bytes(b64) {
+    const clean = String(b64 || '').trim();
+    if (!clean) return null;
+    const bin = atob(clean);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i) & 0xff;
+    }
+    return out;
+  }
+
+  function parseServerAddress(addrStr) {
+    const trimmed = String(addrStr || '127.0.0.1:29070').trim();
+    const parts = trimmed.split(':');
+    const host = parts[0] || '127.0.0.1';
+    const port = parts[1] ? parseInt(parts[1], 10) || 29070 : 29070;
+    let ipTuple = [127, 0, 0, 1];
+    if (host.toLowerCase() === 'localhost') {
+      ipTuple = [127, 0, 0, 1];
+    } else if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) {
+      ipTuple = host.split('.').map((n) => parseInt(n, 10) & 0xff);
+    } else {
+      // Synthetic RFC 2544 IPv4 registered with Wasm
+      ipTuple = [198, 18, 0, 1];
+      callWasm('JK_NetRegisterHost', 'number', ['string', 'number', 'number', 'number', 'number'], [
+        host,
+        ipTuple[0],
+        ipTuple[1],
+        ipTuple[2],
+        ipTuple[3],
+      ]);
+      state.net.hostMap.set(ipTuple.join('.'), host);
+    }
+    return { host, port, ipTuple, canonical: `${host}:${port}` };
+  }
+
+  async function closeTransport() {
+    cancelSimSubTicks();
+    simSched.activeLive = false;
+    simSched.subdivisions = 1;
+    const tr = state.net.transport;
+    state.net.transport = null;
+    state.net.ready = false;
+    state.net.connecting = false;
+    state.net.writer = null;
+    state.net.outboundQueue = [];
+    if (tr) {
+      try {
+        tr.close();
+      } catch (_) {}
+    }
+  }
+
+  function sendPayloadOverTransport(bytes) {
+    const tr = state.net.transport;
+    if (!tr || !state.net.ready) {
+      if (state.net.connecting && state.net.outboundQueue.length < 64) {
+        state.net.outboundQueue.push(bytes);
+      }
+      return;
+    }
+    const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
+    if (bytes.byteLength <= maxDgram && state.net.writer) {
+      try {
+        // Call writer.write synchronously so Chromium hands the datagram to the
+        // network service immediately without waiting for extra async microtasks.
+        state.net.packetsSent++;
+        state.net.bytesSent += bytes.byteLength;
+        const p = state.net.writer.write(bytes);
+        if (p && typeof p.catch === 'function') {
+          p.catch((err) => {
+            state.net.lastError = String(err && err.message ? err.message : err);
+          });
+        }
+      } catch (err) {
+        state.net.lastError = String(err && err.message ? err.message : err);
+      }
+      return;
+    }
+    // Fallback to a unidirectional WebTransport stream for oversized packets
+    (async () => {
+      try {
+        const uni = await tr.createUnidirectionalStream();
+        const w = uni.getWriter();
+        await w.write(bytes);
+        await w.close();
+        state.net.streamsSent++;
+        state.net.bytesSent += bytes.byteLength;
+      } catch (err) {
+        state.net.lastError = String(err && err.message ? err.message : err);
+      }
+    })();
+  }
+
+  // Harmonic rAF-anchored sim sub-tick scheduler:
+  // Keeps WebGL rendering strictly synced to display VSync (rAF) while firing
+  // lightweight non-rendering input/net/3P-camera ticks evenly between rAF frames
+  // (e.g., 120Hz = 2x60Hz when com_maxfps is 125 on a 60Hz display).
+  const simSched = {
+    timerId: null,
+    mcGen: 0,
+    mcCallback: null,
+    lastRafOrigin: 0,
+    rafDtRing: [],
+    rafDtIdx: 0,
+    rafPeriodMs: 16.67,
+    subdivisions: 1,
+    targetMaxFps: 125,
+    activeLive: false,
+    ticksRun: 0,
+    ticksSkipped: 0,
+  };
+
+  let simImmediateChannel = null;
+  if (typeof MessageChannel !== 'undefined') {
+    simImmediateChannel = new MessageChannel();
+    simImmediateChannel.port1.onmessage = (ev) => {
+      if (ev.data !== simSched.mcGen) return;
+      const fn = simSched.mcCallback;
+      simSched.mcCallback = null;
+      if (typeof fn === 'function') fn();
+    };
+  }
+
+  function cancelSimSubTicks() {
+    simSched.mcGen++;
+    simSched.mcCallback = null;
+    if (simSched.timerId !== null) {
+      clearTimeout(simSched.timerId);
+      simSched.timerId = null;
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      cancelSimSubTicks();
+    }
+  });
+
+  window.__jkOnRenderFrame = function (activeLive, targetMaxFps, frameElapsedMs) {
+    cancelSimSubTicks();
+    const now = performance.now();
+    const renderMs =
+      typeof frameElapsedMs === 'number' && Number.isFinite(frameElapsedMs)
+        ? Math.max(0, Math.min(200, frameElapsedMs))
+        : 0;
+    const rafOrigin = now - renderMs;
+    if (simSched.lastRafOrigin > 0) {
+      const dt = rafOrigin - simSched.lastRafOrigin;
+      if (dt >= 3.0 && dt <= 50.0) {
+        // 15-sample rolling median locks onto true display VSync period while
+        // rejecting both dropped-frame spikes (2x VSync) and short catch-up intervals.
+        const ring = simSched.rafDtRing;
+        if (ring.length < 15) {
+          ring.push(dt);
+        } else {
+          ring[simSched.rafDtIdx] = dt;
+          simSched.rafDtIdx = (simSched.rafDtIdx + 1) % 15;
+        }
+        if (ring.length >= 3) {
+          const sorted = ring.slice().sort((a, b) => a - b);
+          simSched.rafPeriodMs = sorted[sorted.length >> 1];
+        }
+      }
+    }
+    simSched.lastRafOrigin = rafOrigin;
+    simSched.activeLive = Boolean(activeLive);
+    const maxFps = Number.isFinite(targetMaxFps)
+      ? Math.max(0, Math.min(250, Math.round(targetMaxFps)))
+      : 0;
+    simSched.targetMaxFps = maxFps;
+
+    if (!simSched.activeLive || maxFps <= 0 || document.hidden) {
+      simSched.subdivisions = 1;
+      return;
+    }
+    const mod = window.Module;
+    if (!mod || !state.engineReady || typeof mod._JK_RunSimTick !== 'function') {
+      simSched.subdivisions = 1;
+      return;
+    }
+
+    const targetPeriodMs = Math.max(4, Math.floor(1000 / maxFps));
+    const period = Math.max(4.0, simSched.rafPeriodMs);
+    if (period <= targetPeriodMs * 1.35 && renderMs < targetPeriodMs) {
+      simSched.subdivisions = 1;
+      return;
+    }
+
+    // Align sub-ticks evenly inside the window until the next expected rAF VSync slot.
+    // If a render frame ran long (overran one VSync interval), compute the upcoming
+    // VSync slot rather than skipping all intermediate input/net/camera ticks.
+    const vsyncSlots = Math.max(1, Math.ceil(renderMs / period));
+    const windowMs = vsyncSlots * period;
+    const subdivisions = Math.min(4, Math.max(2, Math.round(windowMs / targetPeriodMs)));
+    simSched.subdivisions = subdivisions;
+    const stepMs = windowMs / subdivisions;
+    const minGuardMs = Math.max(4, Math.floor(Math.min(stepMs, targetPeriodMs) * 0.65));
+    const preRafGuardMs = Math.min(4.6, stepMs * 0.55);
+    const nextRafTs = rafOrigin + windowMs;
+
+    const scheduleStep = (stepIdx) => {
+      if (stepIdx >= subdivisions || !simSched.activeLive || document.hidden) {
+        simSched.timerId = null;
+        return;
+      }
+      const targetTs = rafOrigin + stepIdx * stepMs;
+      const remainingMs = targetTs - performance.now();
+      const runStep = () => {
+        simSched.timerId = null;
+        if (!simSched.activeLive || document.hidden) return;
+        const curNow = performance.now();
+        if (curNow >= nextRafTs - preRafGuardMs) {
+          simSched.ticksSkipped++;
+          return;
+        }
+        if (mod.Asyncify && mod.Asyncify.state !== 0) {
+          simSched.ticksSkipped++;
+          return;
+        }
+        try {
+          const ran = mod._JK_RunSimTick(minGuardMs);
+          if (ran) simSched.ticksRun++;
+          else simSched.ticksSkipped++;
+        } catch (_) {}
+        if (stepIdx + 1 < subdivisions) {
+          scheduleStep(stepIdx + 1);
+        }
+      };
+
+      // Use a one-shot MessageChannel macrotask when we're already at/past the
+      // target slot time so the browser's 4ms setTimeout floor doesn't push the
+      // sub-tick into the pre-rAF guard window.
+      if (remainingMs <= 1.0 && simImmediateChannel) {
+        const gen = ++simSched.mcGen;
+        simSched.mcCallback = runStep;
+        simImmediateChannel.port2.postMessage(gen);
+      } else {
+        const delay = Math.max(1, Math.round(remainingMs));
+        simSched.timerId = setTimeout(runStep, delay);
+      }
+    };
+
+    if (now < nextRafTs - preRafGuardMs) {
+      const firstStep = Math.min(
+        subdivisions - 1,
+        Math.max(1, Math.floor((now - rafOrigin) / stepMs))
+      );
+      scheduleStep(firstStep);
+    }
+  };
+
+  async function readDatagramsLoop(tr, ipTuple, port) {
+    const reader = tr.datagrams.readable.getReader();
+    try {
+      while (state.net.transport === tr) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.byteLength > 0) {
+          state.net.packetsRecv++;
+          state.net.bytesRecv += value.byteLength;
+          pushPacketToWasm(ipTuple, port, value);
+        }
+      }
+    } catch (_) {
+      // Closed cleanly or aborted
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch (_) {}
+    }
+  }
+
+  async function readIncomingUniStreamsLoop(tr, ipTuple, port) {
+    const streamReader = tr.incomingUnidirectionalStreams.getReader();
+    try {
+      while (state.net.transport === tr) {
+        const { value: readable, done } = await streamReader.read();
+        if (done) break;
+        (async (rs) => {
+          const r = rs.getReader();
+          const chunks = [];
+          let total = 0;
+          try {
+            while (true) {
+              const step = await r.read();
+              if (step.done) break;
+              if (step.value && step.value.byteLength > 0) {
+                chunks.push(step.value);
+                total += step.value.byteLength;
+                if (total > 65536) break;
+              }
+            }
+            if (total > 0 && state.net.transport === tr) {
+              const assembled = new Uint8Array(total);
+              let off = 0;
+              for (const c of chunks) {
+                assembled.set(c, off);
+                off += c.byteLength;
+              }
+              state.net.streamsRecv++;
+              state.net.bytesRecv += total;
+              pushPacketToWasm(ipTuple, port, assembled);
+            }
+          } catch (_) {
+          } finally {
+            try {
+              r.releaseLock();
+            } catch (_) {}
+          }
+        })(readable);
+      }
+    } catch (_) {
+    } finally {
+      try {
+        streamReader.releaseLock();
+      } catch (_) {}
+    }
+  }
+
+  window.__jkNetRegisterHost = function (host, ipStr) {
+    state.net.hostMap.set(ipStr, host);
+  };
+
+  window.__jkNetSend = function (ipStr, port, bytesCopy) {
+    sendPayloadOverTransport(bytesCopy);
+  };
+
+  function normalizeWtUrl(rawUrl, fallbackGamePort) {
+    let s = (rawUrl || '').trim();
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) {
+      s = 'https://' + s;
+    }
+    try {
+      const u = new URL(s);
+      if (!u.pathname || u.pathname === '/') {
+        const gp = fallbackGamePort || 29070;
+        u.pathname = `/jk/${gp}`;
+      }
+      return u.toString();
+    } catch (_) {
+      return s;
+    }
+  }
+
+  function deriveServerAddrFromWtUrl(wtUrl) {
+    try {
+      const u = new URL(wtUrl);
+      const pm = u.pathname.match(/^\/jk\/proxy\/([^/]+)\/(\d{2,5})\/?$/);
+      if (pm) {
+        const pHost = decodeURIComponent(pm[1]).replace(/^\[|\]$/g, '');
+        return `${pHost}:${parseInt(pm[2], 10)}`;
+      }
+      const host = u.hostname.replace(/^\[|\]$/g, '');
+      const m = u.pathname.match(/^\/jk\/(\d{2,5})\/?$/);
+      const gamePort = m ? parseInt(m[1], 10) : 29070;
+      return `${host}:${gamePort}`;
+    } catch (_) {
+      return '127.0.0.1:29070';
+    }
+  }
+
+  function isBareGameAddress(str) {
+    const s = (str || '').trim();
+    if (!s || /^https?:\/\//i.test(s) || s.includes('/')) return false;
+    const m = s.match(/^([^:\s]+):(\d{2,5})$/);
+    if (m) {
+      const p = parseInt(m[2], 10);
+      return p >= 27000 && p <= 30000;
+    }
+    return !s.includes(':');
+  }
+
+  function resolveConnectionPlan(rawWtUrl, rawServerAddr) {
+    const fallbackDefaultWt = normalizeWtUrl(
+      state.defaultWtConfig.wtUrl || state.wtConfig.wtUrl,
+      29070
+    );
+    let wtInput = (rawWtUrl || '').trim();
+    let srvInput = (rawServerAddr || '').trim();
+
+    // If the user pasted a bare JKA game server (e.g. 192.248.161.177:29070) into the
+    // gateway URL input, automatically route it through the default WebTransport gateway.
+    if (wtInput && isBareGameAddress(wtInput)) {
+      if (!srvInput || srvInput === state.defaultWtConfig.serverAddr) {
+        srvInput = wtInput;
+      }
+      wtInput = fallbackDefaultWt;
+    }
+
+    const fallbackPort = srvInput ? parseServerAddress(srvInput).port : 29070;
+    const baseWtUrl = normalizeWtUrl(wtInput || fallbackDefaultWt, fallbackPort);
+    if (!baseWtUrl) {
+      throw new Error('Missing WebTransport gateway URL.');
+    }
+
+    const effectiveServerAddr = srvInput || deriveServerAddrFromWtUrl(baseWtUrl);
+    const parsedServer = parseServerAddress(effectiveServerAddr);
+
+    let finalWtUrl = baseWtUrl;
+    let viaProxy = false;
+    try {
+      const u = new URL(baseWtUrl);
+      const wtHost = u.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      const srvHost = parsedServer.host.replace(/^\[|\]$/g, '').toLowerCase();
+      const isAlreadyProxy = u.pathname.startsWith('/jk/proxy/');
+      const routeMatch = u.pathname.match(/^\/jk\/(\d{2,5})\/?$/);
+      const routePort = routeMatch ? parseInt(routeMatch[1], 10) : 29070;
+      const isLocalLoopback = srvHost === '127.0.0.1' || srvHost === 'localhost';
+      const matchesSidecarLocal =
+        srvHost === wtHost ||
+        (isLocalLoopback && (wtHost === '127.0.0.1' || wtHost === 'localhost'));
+
+      if (!isAlreadyProxy && (!matchesSidecarLocal || parsedServer.port !== routePort)) {
+        const hostSegment =
+          parsedServer.host.includes(':') && !parsedServer.host.startsWith('[')
+            ? `[${parsedServer.host}]`
+            : parsedServer.host;
+        u.pathname = `/jk/proxy/${encodeURIComponent(hostSegment)}/${parsedServer.port}`;
+        finalWtUrl = u.toString();
+        viaProxy = true;
+      }
+    } catch (_) {}
+
+    return { wtUrl: finalWtUrl, parsedServer, viaProxy };
+  }
+
+  async function probeWtCertificate(wtUrl, { refresh = false } = {}) {
+    const params = new URLSearchParams();
+    params.set('url', wtUrl);
+    if (refresh) params.set('refresh', '1');
+    const resp = await fetch(`/api/wt-probe?${params.toString()}`, { cache: 'no-store' });
+    let data = null;
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = null;
+    }
+    if (resp.status === 404 || resp.status === 501) {
+      return { unavailable: true, status: resp.status, error: (data && data.error) || 'Probe endpoint unavailable' };
+    }
+    if (!resp.ok || !data || !data.ok) {
+      const msg = (data && data.error) || `Cert probe failed (HTTP ${resp.status})`;
+      throw new Error(msg);
+    }
+    return data;
+  }
+
+  function buildWebTransportOptions(certHashBase64) {
+    const wtOptions = {};
+    const hashBytes = decodeBase64Bytes(certHashBase64);
+    if (hashBytes && hashBytes.byteLength === 32) {
+      wtOptions.serverCertificateHashes = [
+        {
+          algorithm: 'sha-256',
+          value: hashBytes,
+        },
+      ];
+    }
+    return wtOptions;
+  }
+
+  async function openWebTransportSession(wtUrl, certHashBase64) {
+    const wtOptions = buildWebTransportOptions(certHashBase64);
+    const tr = new WebTransport(wtUrl, wtOptions);
+    state.net.transport = tr;
+
+    tr.closed
+      .then(() => {
+        if (state.net.transport === tr) {
+          state.net.ready = false;
+          state.net.connecting = false;
+          state.net.writer = null;
+          appendConsole('[WT] WebTransport session closed.');
+        }
+      })
+      .catch((err) => {
+        if (state.net.transport === tr) {
+          state.net.ready = false;
+          state.net.connecting = false;
+          state.net.writer = null;
+          state.net.lastError = String(err && err.message ? err.message : err);
+          appendConsole(`[WT] WebTransport error: ${state.net.lastError}`);
+        }
+      });
+
+    await tr.ready;
+    return tr;
+  }
+
+  async function connectToServer(opts) {
+    const merged = Object.assign({}, state.wtConfig, opts || {});
+    if (typeof WebTransport === 'undefined') {
+      throw new Error('This browser does not support WebTransport.');
+    }
+
+    await closeTransport();
+
+    const plan = resolveConnectionPlan(merged.wtUrl, merged.serverAddr);
+    const wtUrl = plan.wtUrl;
+    const parsed = plan.parsedServer;
+    const manualHash = (opts && typeof opts.certHashBase64 === 'string')
+      ? opts.certHashBase64.trim()
+      : (state.wtConfig.certHashBase64 || '').trim();
+    const playerName = merged.playerName;
+
+    state.net.wtUrl = wtUrl;
+    state.net.targetAddr = parsed.canonical;
+    state.net.targetIp = parsed.ipTuple;
+    state.net.targetPort = parsed.port;
+    state.net.viaProxy = plan.viaProxy;
+    state.net.packetsSent = 0;
+    state.net.packetsRecv = 0;
+    state.net.streamsSent = 0;
+    state.net.streamsRecv = 0;
+    state.net.bytesSent = 0;
+    state.net.bytesRecv = 0;
+    state.net.lastError = '';
+    state.net.lastProbe = null;
+    state.net.connecting = true;
+
+    let effectiveHash = manualHash;
+    let probeResult = null;
+    if (!manualHash) {
+      appendConsole(`[WT] Probing TLS certificate for ${wtUrl}...`);
+      probeResult = await probeWtCertificate(wtUrl, { refresh: false });
+      if (probeResult && !probeResult.unavailable) {
+        state.net.lastProbe = probeResult;
+        if (probeResult.warning) {
+          appendConsole(`[WT] Probe warning: ${probeResult.warning}`);
+        }
+        if (probeResult.requiresHash && probeResult.certHashBase64) {
+          effectiveHash = probeResult.certHashBase64;
+          const daysLeft = (probeResult.remainingSeconds / 86400).toFixed(1);
+          appendConsole(
+            `[WT] Probed ${probeResult.keyType} cert (${probeResult.cached ? 'cached' : `${probeResult.probeRttMs}ms`}, ${daysLeft}d left)`
+          );
+        } else {
+          effectiveHash = '';
+          appendConsole(`[WT] Remote sidecar uses CA-signed/standard TLS (${probeResult.keyType}); skipping cert hash pinning.`);
+        }
+      } else if (state.wtConfig.fallbackCertHashBase64 && wtUrl === normalizeWtUrl(state.wtConfig.wtUrl)) {
+        effectiveHash = state.wtConfig.fallbackCertHashBase64;
+      }
+    }
+
+    appendConsole(`[WT] Opening WebTransport session to ${wtUrl}...`);
+    let tr;
+    try {
+      tr = await openWebTransportSession(wtUrl, effectiveHash);
+    } catch (firstErr) {
+      // If a cached probed hash just went stale due to sidecar cert rotation, re-probe once.
+      let finalErr = firstErr;
+      let recovered = false;
+      if (!manualHash && probeResult && !probeResult.unavailable && probeResult.cached) {
+        appendConsole('[WT] Cached cert hash rejected; refreshing on-demand probe...');
+        const freshProbe = await probeWtCertificate(wtUrl, { refresh: true });
+        if (freshProbe && !freshProbe.unavailable) {
+          state.net.lastProbe = freshProbe;
+          const freshHash = freshProbe.requiresHash ? (freshProbe.certHashBase64 || '') : '';
+          if (freshHash !== effectiveHash) {
+            appendConsole('[WT] Detected rotated remote certificate; retrying WebTransport...');
+            effectiveHash = freshHash;
+            tr = await openWebTransportSession(wtUrl, effectiveHash);
+            recovered = true;
+          }
+        }
+      }
+      if (!recovered) {
+        if (plan.viaProxy) {
+          throw new Error(
+            'Gateway rejected remote server proxy (remote-to-remote proxying is LAN-only; connect to a local server or use that server\'s own WebTransport sidecar URL).'
+          );
+        }
+        throw finalErr;
+      }
+    }
+
+    if (state.net.transport !== tr) {
+      return;
+    }
+
+    state.net.ready = true;
+    state.net.connecting = false;
+    state.net.sessionStartedAt = Date.now();
+    state.net.writer = tr.datagrams.writable.getWriter();
+
+    const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 0;
+    appendConsole(`[WT] Session ready (maxDatagramSize=${maxDgram}B). Connecting OpenJK to ${parsed.canonical}...`);
+
+    // Start receive loops before sending OpenJK connect packet
+    readDatagramsLoop(tr, parsed.ipTuple, parsed.port);
+    readIncomingUniStreamsLoop(tr, parsed.ipTuple, parsed.port);
+
+    // Flush any queued packets
+    const queued = state.net.outboundQueue.splice(0);
+    for (const pkt of queued) {
+      sendPayloadOverTransport(pkt);
+    }
+
+    if (playerName && playerName.trim()) {
+      const safeName = playerName.trim().replace(/[";\r\n]/g, '');
+      execCommand(`name "${safeName}"`);
+    }
+    const serverPassword = (typeof merged.password === 'string' ? merged.password : '').replace(/[";\r\n]/g, '');
+    if (serverPassword) {
+      execCommand(`password "${serverPassword}"`);
+    } else if (opts && typeof opts.password === 'string') {
+      execCommand('password ""');
+    }
+
+    // Issue OpenJK connect command
+    callWasm('JK_ConnectServer', 'number', ['string'], [parsed.canonical]);
+  }
+
+  async function disconnectFromServer() {
+    releaseAllTouchInputs();
+    callWasm('JK_Disconnect', null, [], []);
+    // Allow 2-3 Com_Frame ticks so CL_Disconnect can transmit its reliable
+    // "disconnect" commands to the server before tearing down the QUIC session.
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    await closeTransport();
+    exitPointerLockSafe();
+    updateHud();
+  }
+
+  // =========================================================================
+  // 6. Pointer Lock, Fullscreen, Resize, Mobile Orientation & Touch Controls
+  // =========================================================================
+  let touchMovePointerId = null;
+  let touchMoveOriginX = 0;
+  let touchMoveOriginY = 0;
+  let touchLookPointerId = null;
+  let touchLookLastX = 0;
+  let touchLookLastY = 0;
+  const STICK_MAX_RADIUS = 46;
+  const STICK_DEADZONE = 0.12;
+
+  function savePreferences() {
+    try {
+      const wtUrl = (document.getElementById('input-wt-url')?.value || state.wtConfig.wtUrl || '').trim();
+      const serverAddr = (document.getElementById('input-server-addr')?.value || state.wtConfig.serverAddr || '').trim();
+      const playerName = (document.getElementById('input-player-name')?.value || state.wtConfig.playerName || 'WebPadawan').trim();
+      localStorage.setItem(
+        'openjk_live_prefs_v1',
+        JSON.stringify({
+          wtUrl,
+          serverAddr,
+          playerName,
+          touchSens: state.touchSens,
+          autoDemo: state.autoDemo,
+          rawMouse: state.rawMouse,
+          macDeaccel: state.macDeaccel.enabled,
+          macTrackingNotch: state.macDeaccel.trackingNotch,
+          macEffectiveRateHz: state.macDeaccel.effectiveRateHz,
+        })
+      );
+    } catch (_) {}
+  }
+
+  function detectMobileMode() {
+    if (state.mobileOverride !== null) {
+      return state.mobileOverride;
+    }
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    const hasTouch = (navigator.maxTouchPoints || 0) > 0 || 'ontouchstart' in window;
+    return Boolean(coarse && hasTouch);
+  }
+
+  function isViewportPortrait() {
+    const w = (window.visualViewport && window.visualViewport.width) || window.innerWidth || 0;
+    const h = (window.visualViewport && window.visualViewport.height) || window.innerHeight || 0;
+    return h > w;
+  }
+
+  function resetStickVisual() {
+    touchMovePointerId = null;
+    const stickBase = document.getElementById('touch-stick-base');
+    const stickKnob = document.getElementById('touch-stick-knob');
+    if (stickBase) {
+      stickBase.classList.remove('active');
+      stickBase.style.left = '';
+      stickBase.style.top = '';
+      stickBase.style.bottom = '';
+    }
+    if (stickKnob) {
+      stickKnob.style.transform = 'translate3d(0px, 0px, 0)';
+    }
+  }
+
+  function releaseAllTouchInputs() {
+    resetStickVisual();
+    touchLookPointerId = null;
+    if (state.activeTouchButtons.size > 0) {
+      const cmdsToRelease = new Set();
+      for (const entry of state.activeTouchButtons.values()) {
+        if (entry.el) entry.el.classList.remove('pressed');
+        if (entry.holdCmd) cmdsToRelease.add(entry.holdCmd);
+      }
+      state.activeTouchButtons.clear();
+      for (const cmd of cmdsToRelease) {
+        execCommand(`-${cmd}`);
+      }
+    }
+    callWasm('JK_TouchReset', null, [], []);
+  }
+
+  function sendTouchMove(forward, right) {
+    state.lastTouchMove.forward = forward;
+    state.lastTouchMove.right = right;
+    callWasm('JK_TouchMove', null, ['number', 'number'], [forward, right]);
+  }
+
+  function sendTouchLookDelta(dx, dy) {
+    const clampedX = Math.max(-240, Math.min(240, dx));
+    const clampedY = Math.max(-240, Math.min(240, dy));
+    state.touchLookAccum.dx += clampedX;
+    state.touchLookAccum.dy += clampedY;
+    state.touchLookAccum.count += 1;
+    const scaleX = state.touchSens * 2.6;
+    const scaleY = state.touchSens * 2.0;
+    callWasm('JK_TouchLook', null, ['number', 'number'], [clampedX * scaleX, clampedY * scaleY]);
+  }
+
+  async function tryLockLandscapeFullscreen() {
+    unlockAudio();
+    const root = document.documentElement;
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (!fsEl && root) {
+      try {
+        if (typeof root.requestFullscreen === 'function') {
+          try {
+            await root.requestFullscreen({ navigationUI: 'hide' });
+          } catch (_) {
+            await root.requestFullscreen();
+          }
+        } else if (typeof root.webkitRequestFullscreen === 'function') {
+          root.webkitRequestFullscreen();
+        }
+      } catch (_) {}
+    }
+    if (screen.orientation && typeof screen.orientation.lock === 'function') {
+      try {
+        await screen.orientation.lock('landscape');
+      } catch (_) {}
+    }
+    updateOrientationUI();
+    setTimeout(() => {
+      updateOrientationUI();
+    }, 120);
+  }
+
+  function updateMobileControlsVisibility(statusOpt) {
+    const mc = document.getElementById('mobile-controls');
+    if (!mc) return;
+    const rotateOverlay = document.getElementById('rotate-overlay');
+    const rotateShown = Boolean(rotateOverlay && !rotateOverlay.hidden);
+    const st = statusOpt || (state.engineReady ? getLiveStatus() : { state: 0, keyCatcher: 0 });
+    const show =
+      state.mobileMode &&
+      st.state === 8 &&
+      !isModalOrConsoleOpen() &&
+      !rotateShown &&
+      st.keyCatcher === 0;
+    const wasVisible = !mc.hidden;
+    mc.hidden = !show;
+    if (!show && wasVisible) {
+      releaseAllTouchInputs();
+    }
+  }
+
+  function updateOrientationUI(statusOpt, { skipResize = false } = {}) {
+    const portrait = isViewportPortrait();
+    const wasPortrait = state.isPortrait;
+    state.isPortrait = portrait;
+    document.body.classList.toggle('is-portrait', portrait);
+
+    if (!portrait) {
+      state.portraitDismissed = false;
+    } else if (!wasPortrait && state.mobileMode) {
+      releaseAllTouchInputs();
+    }
+
+    // Defer portrait rotate-to-landscape & fullscreen prompt until the user has
+    // submitted the Connect form (connecting or in-game), so filling out the
+    // initial join screen is never covered by Chrome's fullscreen toast.
+    const st = statusOpt || (state.engineReady ? getLiveStatus() : { state: 0 });
+    const inSession = state.net.connecting || state.net.ready || st.state >= 3;
+    const showRotate =
+      state.mobileMode &&
+      portrait &&
+      !state.portraitDismissed &&
+      inSession &&
+      !isModalOrConsoleOpen();
+    const rotateOverlay = document.getElementById('rotate-overlay');
+    if (rotateOverlay) {
+      rotateOverlay.hidden = !showRotate;
+    }
+    if (showRotate) {
+      releaseAllTouchInputs();
+    }
+
+    updateMobileControlsVisibility(st);
+    if (!skipResize) {
+      resizeCanvasToViewport();
+    }
+  }
+
+  function applyMobileMode(enabled) {
+    const next = Boolean(enabled);
+    state.mobileMode = next;
+    document.body.classList.toggle('mobile-mode', next);
+    if (!next) {
+      releaseAllTouchInputs();
+    }
+    updateOrientationUI();
+    updateResumeBanner();
+  }
+
+  function wireMobileControls() {
+    const mobileControls = document.getElementById('mobile-controls');
+    const moveZone = document.getElementById('touch-move-zone');
+    const stickBase = document.getElementById('touch-stick-base');
+    const stickKnob = document.getElementById('touch-stick-knob');
+    const lookZone = document.getElementById('touch-look-zone');
+    const btnLockLandscape = document.getElementById('btn-lock-landscape');
+    const btnDismissRotate = document.getElementById('btn-dismiss-rotate');
+    const touchSensInput = document.getElementById('input-touch-sens');
+    const touchSensOutput = document.getElementById('output-touch-sens');
+
+    // Suppress Android Chrome / iOS Safari long-press haptic vibration, context menu,
+    // and text-selection callouts on all in-game touch zones and buttons.
+    // Calling preventDefault() on non-passive touchstart cancels the OS GestureDetector
+    // long-press timer (preventing the 500ms vibrate buzz) while Pointer Events still fire.
+    if (mobileControls) {
+      mobileControls.addEventListener(
+        'touchstart',
+        (ev) => {
+          if (!state.mobileMode) return;
+          ev.preventDefault();
+        },
+        { passive: false }
+      );
+      mobileControls.addEventListener(
+        'touchmove',
+        (ev) => {
+          if (!state.mobileMode) return;
+          ev.preventDefault();
+        },
+        { passive: false }
+      );
+      mobileControls.addEventListener('contextmenu', (ev) => ev.preventDefault());
+      mobileControls.addEventListener('selectstart', (ev) => ev.preventDefault());
+      mobileControls.addEventListener('dragstart', (ev) => ev.preventDefault());
+    }
+    const hudBar = document.getElementById('hud-bar');
+    if (hudBar) hudBar.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    const inGameMenuBar = document.getElementById('ingame-menu-bar');
+    if (inGameMenuBar) inGameMenuBar.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+    if (moveZone && stickBase && stickKnob) {
+      moveZone.addEventListener('pointerdown', (ev) => {
+        if (!state.mobileMode || touchMovePointerId !== null) return;
+        ev.preventDefault();
+        unlockAudio();
+        touchMovePointerId = ev.pointerId;
+        try {
+          moveZone.setPointerCapture(ev.pointerId);
+        } catch (_) {}
+
+        const rect = moveZone.getBoundingClientRect();
+        const half = 62;
+        const relX = Math.max(half, Math.min(Math.max(half, rect.width - half), ev.clientX - rect.left));
+        const relY = Math.max(half, Math.min(Math.max(half, rect.height - half), ev.clientY - rect.top));
+        touchMoveOriginX = rect.left + relX;
+        touchMoveOriginY = rect.top + relY;
+
+        stickBase.style.left = `${(relX - half).toFixed(1)}px`;
+        stickBase.style.top = `${(relY - half).toFixed(1)}px`;
+        stickBase.style.bottom = 'auto';
+        stickBase.classList.add('active');
+        stickKnob.style.transform = 'translate3d(0px, 0px, 0)';
+        sendTouchMove(0, 0);
+      });
+
+      moveZone.addEventListener('pointermove', (ev) => {
+        if (ev.pointerId !== touchMovePointerId) return;
+        ev.preventDefault();
+        const rawDx = ev.clientX - touchMoveOriginX;
+        const rawDy = ev.clientY - touchMoveOriginY;
+        const dist = Math.hypot(rawDx, rawDy);
+        const ux = dist > 0.001 ? rawDx / dist : 0;
+        const uy = dist > 0.001 ? rawDy / dist : 0;
+        const clampedDist = Math.min(dist, STICK_MAX_RADIUS);
+        const knobX = ux * clampedDist;
+        const knobY = uy * clampedDist;
+        stickKnob.style.transform = `translate3d(${knobX.toFixed(1)}px, ${knobY.toFixed(1)}px, 0)`;
+
+        const rawMag = Math.min(1, dist / STICK_MAX_RADIUS);
+        let forward = 0;
+        let right = 0;
+        if (rawMag > STICK_DEADZONE && dist > 0.001) {
+          const scaled = (rawMag - STICK_DEADZONE) / (1 - STICK_DEADZONE);
+          right = ux * scaled;
+          forward = -uy * scaled;
+        }
+        sendTouchMove(forward, right);
+      });
+
+      const endMovePointer = (ev) => {
+        if (ev.pointerId !== touchMovePointerId) return;
+        ev.preventDefault();
+        resetStickVisual();
+        sendTouchMove(0, 0);
+      };
+      moveZone.addEventListener('pointerup', endMovePointer);
+      moveZone.addEventListener('pointercancel', endMovePointer);
+      moveZone.addEventListener('lostpointercapture', endMovePointer);
+    }
+
+    if (lookZone) {
+      lookZone.addEventListener('pointerdown', (ev) => {
+        if (!state.mobileMode || touchLookPointerId !== null) return;
+        ev.preventDefault();
+        unlockAudio();
+        touchLookPointerId = ev.pointerId;
+        touchLookLastX = ev.clientX;
+        touchLookLastY = ev.clientY;
+        try {
+          lookZone.setPointerCapture(ev.pointerId);
+        } catch (_) {}
+      });
+
+      lookZone.addEventListener('pointermove', (ev) => {
+        if (ev.pointerId !== touchLookPointerId) return;
+        ev.preventDefault();
+        const dx = ev.clientX - touchLookLastX;
+        const dy = ev.clientY - touchLookLastY;
+        touchLookLastX = ev.clientX;
+        touchLookLastY = ev.clientY;
+        if (dx !== 0 || dy !== 0) {
+          sendTouchLookDelta(dx, dy);
+        }
+      });
+
+      const endLookPointer = (ev) => {
+        if (ev.pointerId !== touchLookPointerId) return;
+        touchLookPointerId = null;
+      };
+      lookZone.addEventListener('pointerup', endLookPointer);
+      lookZone.addEventListener('pointercancel', endLookPointer);
+      lookZone.addEventListener('lostpointercapture', endLookPointer);
+    }
+
+    function releaseTouchButtonPointer(pointerId) {
+      const entry = state.activeTouchButtons.get(pointerId);
+      if (!entry) return;
+      state.activeTouchButtons.delete(pointerId);
+
+      let sameElStillHeld = false;
+      let sameCmdStillHeld = false;
+      for (const other of state.activeTouchButtons.values()) {
+        if (other.el === entry.el) sameElStillHeld = true;
+        if (other.holdCmd === entry.holdCmd) sameCmdStillHeld = true;
+      }
+      if (!sameElStillHeld && entry.el) {
+        entry.el.classList.remove('pressed');
+      }
+      if (!sameCmdStillHeld && entry.holdCmd) {
+        execCommand(`-${entry.holdCmd}`);
+      }
+    }
+
+    document.querySelectorAll('.touch-btn[data-hold-cmd]').forEach((btn) => {
+      const holdCmd = btn.dataset.holdCmd;
+      const dragLook = btn.dataset.dragLook === '1';
+
+      btn.addEventListener('pointerdown', (ev) => {
+        if (!state.mobileMode || !holdCmd) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        unlockAudio();
+        try {
+          btn.setPointerCapture(ev.pointerId);
+        } catch (_) {}
+
+        let alreadyHeld = false;
+        for (const other of state.activeTouchButtons.values()) {
+          if (other.holdCmd === holdCmd) {
+            alreadyHeld = true;
+            break;
+          }
+        }
+        state.activeTouchButtons.set(ev.pointerId, {
+          el: btn,
+          holdCmd,
+          dragLook,
+          lastX: ev.clientX,
+          lastY: ev.clientY,
+        });
+        btn.classList.add('pressed');
+        if (!alreadyHeld) {
+          execCommand(`+${holdCmd}`);
+        }
+      });
+
+      btn.addEventListener('pointermove', (ev) => {
+        const entry = state.activeTouchButtons.get(ev.pointerId);
+        if (!entry || !entry.dragLook) return;
+        ev.preventDefault();
+        const dx = ev.clientX - entry.lastX;
+        const dy = ev.clientY - entry.lastY;
+        entry.lastX = ev.clientX;
+        entry.lastY = ev.clientY;
+        if (dx !== 0 || dy !== 0) {
+          sendTouchLookDelta(dx, dy);
+        }
+      });
+
+      const endBtn = (ev) => {
+        releaseTouchButtonPointer(ev.pointerId);
+      };
+      btn.addEventListener('pointerup', endBtn);
+      btn.addEventListener('pointercancel', endBtn);
+      btn.addEventListener('lostpointercapture', endBtn);
+    });
+
+    document.querySelectorAll('.touch-btn[data-tap-cmd]').forEach((btn) => {
+      const tapCmd = btn.dataset.tapCmd;
+      const dragLook = btn.dataset.dragLook === '1';
+      btn.addEventListener('pointerdown', (ev) => {
+        if (!state.mobileMode || !tapCmd) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        unlockAudio();
+        if (dragLook) {
+          try {
+            btn.setPointerCapture(ev.pointerId);
+          } catch (_) {}
+          state.activeTouchButtons.set(ev.pointerId, {
+            el: btn,
+            holdCmd: null,
+            dragLook: true,
+            lastX: ev.clientX,
+            lastY: ev.clientY,
+          });
+        }
+        btn.classList.add('pressed');
+        execCommand(tapCmd);
+      });
+      if (dragLook) {
+        btn.addEventListener('pointermove', (ev) => {
+          const entry = state.activeTouchButtons.get(ev.pointerId);
+          if (!entry || !entry.dragLook) return;
+          ev.preventDefault();
+          const dx = ev.clientX - entry.lastX;
+          const dy = ev.clientY - entry.lastY;
+          entry.lastX = ev.clientX;
+          entry.lastY = ev.clientY;
+          if (dx !== 0 || dy !== 0) {
+            sendTouchLookDelta(dx, dy);
+          }
+        });
+        const endTap = (ev) => releaseTouchButtonPointer(ev.pointerId);
+        btn.addEventListener('pointerup', endTap);
+        btn.addEventListener('pointercancel', endTap);
+        btn.addEventListener('lostpointercapture', endTap);
+      } else {
+        const clearPressed = () => btn.classList.remove('pressed');
+        btn.addEventListener('pointerup', clearPressed);
+        btn.addEventListener('pointercancel', clearPressed);
+        btn.addEventListener('pointerleave', clearPressed);
+      }
+    });
+
+    document.querySelectorAll('.touch-btn[data-toggle-3p]').forEach((btn) => {
+      const dragLook = btn.dataset.dragLook === '1';
+      btn.addEventListener('pointerdown', (ev) => {
+        if (!state.mobileMode) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        unlockAudio();
+        if (dragLook) {
+          try {
+            btn.setPointerCapture(ev.pointerId);
+          } catch (_) {}
+          state.activeTouchButtons.set(ev.pointerId, {
+            el: btn,
+            holdCmd: null,
+            dragLook: true,
+            lastX: ev.clientX,
+            lastY: ev.clientY,
+          });
+        }
+        btn.classList.add('pressed');
+        state.thirdPerson = state.thirdPerson ? 0 : 1;
+        execCommand(`cg_thirdPerson ${state.thirdPerson}`);
+        btn.textContent = state.thirdPerson ? '3P' : '1P';
+      });
+      if (dragLook) {
+        btn.addEventListener('pointermove', (ev) => {
+          const entry = state.activeTouchButtons.get(ev.pointerId);
+          if (!entry || !entry.dragLook) return;
+          ev.preventDefault();
+          const dx = ev.clientX - entry.lastX;
+          const dy = ev.clientY - entry.lastY;
+          entry.lastX = ev.clientX;
+          entry.lastY = ev.clientY;
+          if (dx !== 0 || dy !== 0) {
+            sendTouchLookDelta(dx, dy);
+          }
+        });
+        const endToggle = (ev) => releaseTouchButtonPointer(ev.pointerId);
+        btn.addEventListener('pointerup', endToggle);
+        btn.addEventListener('pointercancel', endToggle);
+        btn.addEventListener('lostpointercapture', endToggle);
+      } else {
+        const clearPressed = () => btn.classList.remove('pressed');
+        btn.addEventListener('pointerup', clearPressed);
+        btn.addEventListener('pointercancel', clearPressed);
+        btn.addEventListener('pointerleave', clearPressed);
+      }
+    });
+
+    if (btnLockLandscape) {
+      btnLockLandscape.addEventListener('click', () => {
+        tryLockLandscapeFullscreen();
+      });
+    }
+
+    if (btnDismissRotate) {
+      btnDismissRotate.addEventListener('click', () => {
+        state.portraitDismissed = true;
+        updateOrientationUI();
+      });
+    }
+
+    if (touchSensInput) {
+      const syncSens = () => {
+        const val = parseFloat(touchSensInput.value);
+        if (Number.isFinite(val)) {
+          state.touchSens = Math.max(0.4, Math.min(3.0, val));
+          if (touchSensOutput) touchSensOutput.textContent = state.touchSens.toFixed(1);
+          savePreferences();
+        }
+      };
+      touchSensInput.addEventListener('input', syncSens);
+    }
+
+    // Listen to capability changes (e.g. tablet docking/detaching keyboard) & orientation changes
+    if (typeof window.matchMedia === 'function') {
+      const coarseMql = window.matchMedia('(pointer: coarse)');
+      const onPointerChange = () => {
+        if (state.mobileOverride === null) {
+          applyMobileMode(detectMobileMode());
+        }
+      };
+      if (typeof coarseMql.addEventListener === 'function') {
+        coarseMql.addEventListener('change', onPointerChange);
+      }
+    }
+
+    if (screen.orientation && typeof screen.orientation.addEventListener === 'function') {
+      screen.orientation.addEventListener('change', () => updateOrientationUI());
+    }
+    origWinAddEventListener.call(window, 'orientationchange', () => {
+      updateOrientationUI();
+      setTimeout(() => updateOrientationUI(), 120);
+    });
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+      window.visualViewport.addEventListener('resize', () => updateOrientationUI());
+    }
+    origDocAddEventListener.call(document, 'visibilitychange', () => {
+      if (document.hidden) {
+        releaseAllTouchInputs();
+        callWasm('JK_ClearKeyStates', null, [], []);
+        checkpointActiveDemo({ sync: true });
+      }
+    });
+  }
+
+  function requestPointerLockOnCanvas() {
+    const canvas = document.getElementById('canvas');
+    if (!canvas) return;
+    unlockAudio();
+    if (state.mobileMode) {
+      tryLockLandscapeFullscreen();
+      return;
+    }
+    canvas.focus();
+    state.allowPointerLockCall = true;
+    try {
+      if (state.rawMouse) {
+        state.pointerLockUnadjusted = true;
+        const promise = canvas.requestPointerLock({ unadjustedMovement: true });
+        if (promise && typeof promise.catch === 'function') {
+          promise.catch((err) => {
+            appendConsole(
+              `[Mouse] unadjustedMovement rejected (${err && err.name ? err.name : err}); falling back to standard pointer lock`
+            );
+            state.pointerLockUnadjusted = false;
+            state.allowPointerLockCall = true;
+            try {
+              const fb = canvas.requestPointerLock();
+              if (fb && typeof fb.catch === 'function') fb.catch(() => {});
+            } finally {
+              state.allowPointerLockCall = false;
+            }
+          });
+        }
+      } else {
+        state.pointerLockUnadjusted = false;
+        const p = canvas.requestPointerLock();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      }
+    } catch (_) {
+      state.pointerLockUnadjusted = false;
+      try {
+        const fb = canvas.requestPointerLock();
+        if (fb && typeof fb.catch === 'function') fb.catch(() => {});
+      } catch (_2) {}
+    } finally {
+      state.allowPointerLockCall = false;
+    }
+  }
+
+  function exitPointerLockSafe() {
+    try {
+      if (document.pointerLockElement && typeof document.exitPointerLock === 'function') {
+        document.exitPointerLock();
+      }
+    } catch (_) {}
+  }
+
+  function onPointerLockChange() {
+    const canvas = document.getElementById('canvas');
+    const locked = Boolean(canvas && document.pointerLockElement === canvas);
+    state.pointerLocked = locked;
+    state.desktopMouse.dx = 0;
+    state.desktopMouse.dy = 0;
+    state.wheel.accum = 0;
+    state.wheel.lastSign = 0;
+    state.macDeaccel.lastTs = 0;
+    state.macDeaccel.lastDx = 0;
+    state.macDeaccel.lastDy = 0;
+    state.macDeaccel.emaV = 0;
+    if (locked) {
+      state.pointerLockAtMs = performance.now();
+      const deaccelActive = state.macDeaccel.enabled && !state.pointerLockUnadjusted;
+      appendConsole(
+        `[Mouse] Pointer locked (unadjustedMovement=${state.pointerLockUnadjusted}, macDeaccel=${deaccelActive ? `on notch=${formatMacNotchLabel(state.macDeaccel.trackingNotch)} rate=${Math.round(state.macDeaccel.effectiveRateHz)}Hz` : 'off'})`
+      );
+    }
+    document.body.classList.toggle('pointer-locked', locked);
+    callWasm('JK_DemoSetInteractive', 'number', ['number'], [locked ? 1 : 0]);
+    if (!locked) {
+      callWasm('JK_ClearKeyStates', null, [], []);
+      updateHud();
+    } else {
+      updateResumeBanner();
+    }
+  }
+
+  let lastWasmViewportW = 0;
+  let lastWasmViewportH = 0;
+
+  function resizeCanvasToViewport({ force = false } = {}) {
+    const canvas = document.getElementById('canvas');
+    const wrap = document.getElementById('viewport-wrap');
+    if (!canvas || !wrap) return { width: 1280, height: 720 };
+    const rect = wrap.getBoundingClientRect();
+    const minW = state.mobileMode ? 320 : 640;
+    const minH = state.mobileMode ? 240 : 360;
+    const width = Math.max(minW, Math.round(rect.width)) & ~1;
+    const height = Math.max(minH, Math.round(rect.height)) & ~1;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    if (state.engineReady && (force || width !== lastWasmViewportW || height !== lastWasmViewportH)) {
+      lastWasmViewportW = width;
+      lastWasmViewportH = height;
+      callWasm('JK_DemoResizeViewport', 'number', ['number', 'number'], [width, height]);
+    }
+    return { width, height };
+  }
+
+  function flushConsoleDOM() {
+    const logEl = document.getElementById('console-log');
+    if (!logEl) return;
+    logEl.textContent = state.consoleLines.join('\n');
+    logEl.scrollTop = logEl.scrollHeight;
+    state.consoleDirty = false;
+  }
+
+  function appendConsole(line) {
+    const str = String(line || '').replace(/\r/g, '');
+    if (!str) return;
+    state.consoleLines.push(str);
+    if (state.consoleLines.length > 400) {
+      state.consoleLines.splice(0, state.consoleLines.length - 400);
+    }
+    const consolePanel = document.getElementById('console-panel');
+    if (consolePanel && consolePanel.matches(':popover-open')) {
+      flushConsoleDOM();
+    } else {
+      state.consoleDirty = true;
+    }
+  }
+
+  function updateResumeBanner(statusOpt) {
+    const banner = document.getElementById('resume-banner');
+    const dlg = document.getElementById('connect-dialog');
+    const st = statusOpt || (state.engineReady ? getLiveStatus() : { state: 0, keyCatcher: 0 });
+    if (banner) {
+      if (state.mobileMode) {
+        banner.hidden = true;
+      } else {
+        const show =
+          st.state === 8 &&
+          !state.pointerLocked &&
+          !(dlg && dlg.open) &&
+          st.keyCatcher === 0;
+        banner.hidden = !show;
+      }
+    }
+    updateMobileControlsVisibility(st);
+  }
+
+  function uiPointerMove(normX, normY) {
+    const nx = Math.max(0, Math.min(1, normX));
+    const ny = Math.max(0, Math.min(1, normY));
+    callWasm('JK_UIPointerMove', null, ['number', 'number'], [nx, ny]);
+  }
+
+  function uiPointerButton(normX, normY, down) {
+    const nx = Math.max(0, Math.min(1, normX));
+    const ny = Math.max(0, Math.min(1, normY));
+    callWasm('JK_UIPointerButton', null, ['number', 'number', 'number'], [nx, ny, down ? 1 : 0]);
+  }
+
+  function syncUiMenuState(st) {
+    const open = Boolean(st && st.state === 8 && (st.keyCatcher & 2));
+    const wasOpen = state.uiMenuOpen;
+    state.uiMenuOpen = open;
+    document.body.classList.toggle('ui-menu-open', open);
+
+    const bar = document.getElementById('ingame-menu-bar');
+    if (bar) bar.hidden = !open;
+    const btnInGame = document.getElementById('btn-ingame-menu');
+    if (btnInGame) btnInGame.hidden = !(st && st.state === 8);
+
+    if (open && !wasOpen) {
+      releaseAllTouchInputs();
+      exitPointerLockSafe();
+    }
+  }
+
+  function toggleInGameMenu() {
+    if (!state.engineReady) return 0;
+    const st = getLiveStatus();
+    if (st.state !== 8) return 0;
+    unlockAudio();
+    releaseAllTouchInputs();
+    exitPointerLockSafe();
+    const res = callWasm('JK_ToggleInGameMenu', 'number', [], []);
+    updateHud();
+    return res ? 1 : 0;
+  }
+
+  function sendUiEscape() {
+    if (!state.engineReady || !state.uiMenuOpen) return 0;
+    const res = callWasm('JK_UISendEscape', 'number', [], []);
+    updateHud();
+    return res ? 1 : 0;
+  }
+
+  function wireInGameMenuInput() {
+    const canvas = document.getElementById('canvas');
+    const btnInGame = document.getElementById('btn-ingame-menu');
+    const btnDialogInGame = document.getElementById('btn-dialog-ingame-menu');
+    const btnUiBack = document.getElementById('btn-ui-back');
+    const btnUiClose = document.getElementById('btn-ui-close');
+    const dlg = document.getElementById('connect-dialog');
+
+    let uiPointerId = null;
+
+    function getCanvasNormCoords(ev) {
+      const rect = canvas.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return { nx: 0.5, ny: 0.5 };
+      return {
+        nx: Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)),
+        ny: Math.max(0, Math.min(1, (ev.clientY - rect.top) / rect.height)),
+      };
+    }
+
+    if (canvas) {
+      canvas.addEventListener('pointermove', (ev) => {
+        if (!state.uiMenuOpen || isModalOrConsoleOpen()) return;
+        if (uiPointerId !== null && ev.pointerId !== uiPointerId) return;
+        const { nx, ny } = getCanvasNormCoords(ev);
+        uiPointerMove(nx, ny);
+      });
+
+      canvas.addEventListener('pointerdown', (ev) => {
+        if (!state.uiMenuOpen || isModalOrConsoleOpen()) return;
+        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+        ev.preventDefault();
+        unlockAudio();
+        uiPointerId = ev.pointerId;
+        try {
+          canvas.setPointerCapture(ev.pointerId);
+        } catch (_) {}
+        const { nx, ny } = getCanvasNormCoords(ev);
+        uiPointerButton(nx, ny, 1);
+        setTimeout(() => updateHud(), 40);
+      });
+
+      const endUiPointer = (ev) => {
+        if (ev.pointerId !== uiPointerId) return;
+        uiPointerId = null;
+        if (!state.uiMenuOpen) return;
+        const { nx, ny } = getCanvasNormCoords(ev);
+        uiPointerButton(nx, ny, 0);
+        setTimeout(() => updateHud(), 40);
+      };
+      canvas.addEventListener('pointerup', endUiPointer);
+      canvas.addEventListener('pointercancel', endUiPointer);
+      canvas.addEventListener('lostpointercapture', endUiPointer);
+    }
+
+    if (btnInGame) {
+      btnInGame.addEventListener('click', () => {
+        toggleInGameMenu();
+      });
+    }
+
+    if (btnDialogInGame) {
+      btnDialogInGame.addEventListener('click', () => {
+        if (dlg && dlg.open) {
+          dlg.close('ingame-menu');
+        }
+        toggleInGameMenu();
+      });
+    }
+
+    if (btnUiBack) {
+      btnUiBack.addEventListener('click', () => {
+        sendUiEscape();
+      });
+    }
+
+    if (btnUiClose) {
+      btnUiClose.addEventListener('click', () => {
+        if (state.uiMenuOpen) {
+          toggleInGameMenu();
+        }
+      });
+    }
+
+    origWinAddEventListener.call(window, 'keydown', (ev) => {
+      if (ev.code !== 'Escape' || isModalOrConsoleOpen() || !state.engineReady) return;
+      if (state.uiMenuOpen) {
+        ev.preventDefault();
+        sendUiEscape();
+      } else if (!state.pointerLocked) {
+        const st = getLiveStatus();
+        if (st.state === 8) {
+          ev.preventDefault();
+          toggleInGameMenu();
+        }
+      }
+    });
+  }
+
+  function syncCanvasGamma(gammaVal) {
+    const g = typeof gammaVal === 'number' && Number.isFinite(gammaVal)
+      ? Math.max(0.5, Math.min(3.0, gammaVal))
+      : 1.0;
+    if (Math.abs(g - state.appliedGamma) < 0.005) return;
+    state.appliedGamma = g;
+    const canvas = document.getElementById('canvas');
+    if (!canvas) return;
+    if (Math.abs(g - 1.0) < 0.01) {
+      canvas.style.filter = '';
+      return;
+    }
+    const exp = (1.0 / g).toFixed(4);
+    for (const id of ['jk-gamma-func-r', 'jk-gamma-func-g', 'jk-gamma-func-b']) {
+      const fn = document.getElementById(id);
+      if (fn) fn.setAttribute('exponent', exp);
+    }
+    canvas.style.filter = 'url(#jk-gamma-filter)';
+  }
+
+  function updateHud() {
+    const dot = document.getElementById('status-dot');
+    const hudState = document.getElementById('hud-state');
+    const hudMap = document.getElementById('hud-map');
+    const hudPing = document.getElementById('hud-ping');
+    const hudNet = document.getElementById('hud-net');
+    const btnDisconnect = document.getElementById('btn-disconnect');
+    const btnResume = document.getElementById('btn-resume');
+    const teamActions = document.getElementById('team-actions');
+
+    if (!state.engineReady) {
+      if (hudState) hudState.textContent = 'Booting OpenJK Wasm...';
+      return;
+    }
+
+    const st = getLiveStatus();
+    const prevConnState = state.lastConnState;
+    state.lastConnState = st.state;
+
+    // If the engine dropped from a connected/connecting state back to CA_DISCONNECTED
+    // (e.g. /disconnect, /quit, server kick, or timeout), close WebTransport and return
+    // cleanly to the connect dialog.
+    const droppedFromActive = prevConnState >= 3 && st.state === 1;
+    const staleIdleTransport =
+      st.state === 1 &&
+      state.net.ready &&
+      Date.now() - (state.net.sessionStartedAt || 0) > 3000;
+    if (!state.net.connecting && (droppedFromActive || staleIdleTransport)) {
+      releaseAllTouchInputs();
+      closeTransport();
+      exitPointerLockSafe();
+      const reason = st.errorMessage || st.serverMessage || '';
+      if (reason) {
+        state.net.lastError = reason;
+      }
+      openConnectDialog();
+    }
+
+    if (!state.pointerLocked) {
+      const stateLabel = CONN_STATE_NAMES[st.state] || `State ${st.state}`;
+      if (hudState) {
+        const pureTag = st.state >= 6 ? (st.pure ? ' [Pure]' : ' [Unpure]') : '';
+        hudState.textContent = `${stateLabel}${pureTag}`;
+      }
+      if (dot) {
+        dot.className = 'status-dot ' + (st.state === 8 ? 'ok' : st.state >= 3 ? 'warn' : state.net.lastError ? 'err' : '');
+      }
+      if (hudMap) {
+        hudMap.textContent = st.mapname && st.state >= 6 ? `Map: ${st.mapname}` : '';
+      }
+      if (hudPing) {
+        const displayPing =
+          typeof st.serverPing === 'number' && st.serverPing >= 0 && st.serverPing < 999
+            ? st.serverPing
+            : st.ping;
+        hudPing.textContent = st.state === 8 && displayPing >= 0 ? `Ping: ${displayPing} ms` : '';
+      }
+      if (hudNet) {
+        if (state.net.ready || state.net.packetsSent > 0) {
+          hudNet.textContent = `WT TX:${state.net.packetsSent} RX:${state.net.packetsRecv}` +
+            (state.net.streamsRecv > 0 ? ` (S:${state.net.streamsRecv})` : '');
+        } else {
+          hudNet.textContent = '';
+        }
+      }
+      if (btnDisconnect) btnDisconnect.hidden = st.state < 3 && !state.net.ready;
+      if (btnResume) btnResume.hidden = st.state !== 8;
+      if (teamActions) teamActions.hidden = st.state !== 8;
+    }
+
+    syncCanvasGamma(st.gamma);
+    syncUiMenuState(st);
+    syncAutoDemoHud(st);
+    updateOrientationUI(st, { skipResize: true });
+    updateResumeBanner(st);
+  }
+
+  // =========================================================================
+  // 7. IDBFS Sync & Auto-Demo Download / Page-Kill Recovery (IndexedDB)
+  // =========================================================================
+  const DEMO_DB_NAME = 'openjk-demos-v1';
+  const DEMO_DB_VERSION = 1;
+  const DEMO_META_STORE = 'pending_meta';
+  const DEMO_CHUNK_STORE = 'pending_chunks';
+  const DEMO_EOF_TRAILER = new Uint8Array([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+  const DEMO_CHECKPOINT_MS = 2500;
+  const DEMO_INTERMISSION_DELAY_MS = 1500;
+  const DEMO_STALE_MS = 7 * 24 * 60 * 60 * 1000;
+
+  let toastSeq = 0;
+
+  function announceNotification(message, hasExtraActions) {
+    const announcement = hasExtraActions ? `${message} Actions available` : message;
+    if (typeof document.ariaNotify === 'function') {
+      try {
+        document.ariaNotify(announcement);
+        return;
+      } catch (_) {}
+    }
+    const live = document.getElementById('aria-live-region');
+    if (live) {
+      live.textContent = '';
+      setTimeout(() => {
+        live.textContent = announcement;
+      }, 20);
+    }
+  }
+
+  function layoutToasts() {
+    const region = document.getElementById('toast-region');
+    if (!region) return;
+    const hud = document.getElementById('hud-bar');
+    const hudBottom = hud && hud.getBoundingClientRect().height > 0
+      ? Math.round(hud.getBoundingClientRect().bottom + 8)
+      : 56;
+    // On mobile, sit below the top utility pill row (CROUCH/TAB/KILL & WEAP/PWR/STYLE/3P)
+    let top = state.mobileMode ? Math.max(hudBottom + 52, 108) : hudBottom;
+    const items = Array.from(region.querySelectorAll('.toast-item'));
+    for (const el of items) {
+      el.style.setProperty('--toast-top', `${top}px`);
+      const h = el.getBoundingClientRect().height || 46;
+      top += Math.round(h + 8);
+    }
+  }
+
+  function removeToastElement(toastEl, restoreFocus) {
+    if (!toastEl || !toastEl.isConnected) return;
+    if (toastEl._dismissTimer) {
+      clearTimeout(toastEl._dismissTimer);
+      toastEl._dismissTimer = null;
+    }
+    const wasFocused = toastEl.contains(document.activeElement);
+    const prevFocus = toastEl._prevFocus;
+    const region = document.getElementById('toast-region');
+    try {
+      if (typeof toastEl.hidePopover === 'function' && toastEl.matches(':popover-open')) {
+        toastEl.hidePopover();
+      }
+    } catch (_) {}
+    toastEl.classList.remove(':popover-open');
+    toastEl.remove();
+    layoutToasts();
+
+    if (restoreFocus && wasFocused) {
+      const nextBtn = region && region.querySelector('.toast-item button');
+      if (nextBtn && typeof nextBtn.focus === 'function') {
+        nextBtn.focus();
+      } else if (prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
+        prevFocus.focus();
+      }
+    }
+  }
+
+  function showToast({ text, tone = 'info', autoHideMs = 5000, actions = [] }) {
+    if (!text) return null;
+    const dlg = document.getElementById('connect-dialog');
+    if (dlg && dlg.open) {
+      // Per persistent-toast-notifications: suppress toasts while a modal dialog is open.
+      state.demo.pendingToasts.push({ text, tone, autoHideMs, actions });
+      if (state.demo.pendingToasts.length > 4) state.demo.pendingToasts.shift();
+      return null;
+    }
+
+    const region = document.getElementById('toast-region');
+    if (!region) return null;
+
+    const id = `jk-toast-${++toastSeq}`;
+    const el = document.createElement('div');
+    el.id = id;
+    el.className = `toast-item toast-${tone}`;
+    el.setAttribute('popover', 'manual');
+    el._prevFocus = document.activeElement;
+
+    const body = document.createElement('div');
+    body.className = 'toast-body';
+    body.textContent = text;
+    el.appendChild(body);
+
+    const actionsWrap = document.createElement('div');
+    actionsWrap.className = 'toast-actions';
+    for (const act of actions) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      if (act.primary) btn.className = 'primary';
+      btn.textContent = act.label;
+      btn.addEventListener('click', () => {
+        try {
+          act.onClick();
+        } finally {
+          if (act.dismiss !== false) {
+            removeToastElement(el, true);
+          }
+        }
+      });
+      actionsWrap.appendChild(btn);
+    }
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = 'Close';
+    closeBtn.setAttribute('popovertarget', id);
+    closeBtn.setAttribute('popovertargetaction', 'hide');
+    closeBtn.addEventListener('click', () => {
+      removeToastElement(el, true);
+    });
+    actionsWrap.appendChild(closeBtn);
+    el.appendChild(actionsWrap);
+
+    el.addEventListener('toggle', (ev) => {
+      if (ev.newState === 'closed' && el.isConnected) {
+        removeToastElement(el, true);
+      }
+    });
+
+    region.appendChild(el);
+    try {
+      if (typeof el.showPopover === 'function') {
+        el.showPopover();
+      } else {
+        el.classList.add(':popover-open');
+      }
+    } catch (_) {
+      el.classList.add(':popover-open');
+    }
+    layoutToasts();
+    announceNotification(text, actions.length > 0);
+
+    if (autoHideMs > 0) {
+      const scheduleHide = () => {
+        if (el._dismissTimer) clearTimeout(el._dismissTimer);
+        el._dismissTimer = setTimeout(() => {
+          if (!el.isConnected) return;
+          if (el.contains(document.activeElement)) {
+            scheduleHide();
+            return;
+          }
+          removeToastElement(el, false);
+        }, autoHideMs);
+      };
+      el.addEventListener('focusout', () => {
+        if (el.isConnected && !el.contains(document.activeElement)) {
+          scheduleHide();
+        }
+      });
+      scheduleHide();
+    }
+
+    return el;
+  }
+
+  function suppressActiveToastsForModal() {
+    const region = document.getElementById('toast-region');
+    if (!region) return;
+    const items = Array.from(region.querySelectorAll('.toast-item'));
+    for (const el of items) {
+      removeToastElement(el, false);
+    }
+  }
+
+  function flushSuppressedToasts() {
+    const dlg = document.getElementById('connect-dialog');
+    if (dlg && dlg.open) return;
+    const queued = state.demo.pendingToasts.splice(0);
+    for (const item of queued) {
+      showToast(item);
+    }
+  }
+
+  function formatBytesCompact(bytes) {
+    const n = Math.max(0, Number(bytes) || 0);
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  function formatMapTimeParts(ms) {
+    const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return {
+      token: `${String(mins).padStart(2, '0')}m${String(secs).padStart(2, '0')}s`,
+      label: `${mins}:${String(secs).padStart(2, '0')}`,
+    };
+  }
+
+  function sanitizeFilenamePart(str) {
+    return String(str || '')
+      .replace(/^.*[\\/]/, '')
+      .replace(/\.dm_\d+$/i, '')
+      .replace(/[^A-Za-z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 96);
+  }
+
+  function buildDemoDownloadFilename(rec) {
+    const now = new Date();
+    const fallbackStamp =
+      `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}-` +
+      `${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}${String(now.getSeconds()).padStart(2, '0')}`;
+    const mapShort = sanitizeFilenamePart(rec && rec.mapname) || 'match';
+    const base = sanitizeFilenamePart(rec && rec.demoName) || `${fallbackStamp}-${mapShort}`;
+    const marks = Array.isArray(rec && rec.marks) ? rec.marks.filter(Boolean).slice(0, 6) : [];
+    const suffix = marks.length > 0 ? `_${marks.join('_')}` : '';
+    return `${base}${suffix}.dm_26`;
+  }
+
+  // Validates Quake3/OpenJK .dm_26 message framing ([seq:i32][len:i32][data:len])
+  // and ensures a clean [-1, -1] 8-byte EOF trailer so recovered crash/reload demos
+  // always play back cleanly in OpenJK and jaMME.
+  function ensureValidDm26(bytes) {
+    if (!bytes || bytes.byteLength < 8) {
+      return bytes || new Uint8Array(0);
+    }
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let off = 0;
+    let hasCleanEof = false;
+    while (off + 8 <= bytes.byteLength) {
+      const seq = dv.getInt32(off, true);
+      const len = dv.getInt32(off + 4, true);
+      if (seq === -1 && len === -1) {
+        hasCleanEof = true;
+        off += 8;
+        break;
+      }
+      if (len < 0 || len > 0x200000 || off + 8 + len > bytes.byteLength) {
+        break;
+      }
+      off += 8 + len;
+    }
+    if (hasCleanEof) {
+      return off === bytes.byteLength ? bytes : bytes.slice(0, off);
+    }
+    const out = new Uint8Array(off + 8);
+    out.set(bytes.subarray(0, off), 0);
+    out.set(DEMO_EOF_TRAILER, off);
+    return out;
+  }
+
+  function triggerBrowserDownload(bytes, filename) {
+    if (!bytes || bytes.byteLength === 0) return false;
+    const blob = new Blob([bytes], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.rel = 'noopener';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      state.demo.lastDownloads.push({
+        filename,
+        bytes: bytes.byteLength,
+        at: Date.now(),
+      });
+      if (state.demo.lastDownloads.length > 10) state.demo.lastDownloads.shift();
+      return true;
+    } catch (e) {
+      console.warn('[OpenJK] Demo download trigger failed:', e);
+      return false;
+    } finally {
+      setTimeout(() => {
+        try {
+          URL.revokeObjectURL(url);
+        } catch (_) {}
+      }, 30000);
+    }
+  }
+
+  function openDemoDb() {
+    if (state.demo.db) return Promise.resolve(state.demo.db);
+    if (state.demo.dbPromise) return state.demo.dbPromise;
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    state.demo.dbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(DEMO_DB_NAME, DEMO_DB_VERSION);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(DEMO_META_STORE)) {
+            db.createObjectStore(DEMO_META_STORE, { keyPath: 'key' });
+          }
+          if (!db.objectStoreNames.contains(DEMO_CHUNK_STORE)) {
+            db.createObjectStore(DEMO_CHUNK_STORE, { keyPath: ['key', 'idx'] });
+          }
+        };
+        req.onsuccess = () => {
+          state.demo.db = req.result;
+          resolve(req.result);
+        };
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    return state.demo.dbPromise;
+  }
+
+  function deletePendingDemoFromDb(storageKey) {
+    if (!storageKey) return Promise.resolve();
+    return openDemoDb().then((db) => {
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction([DEMO_META_STORE, DEMO_CHUNK_STORE], 'readwrite');
+          tx.objectStore(DEMO_META_STORE).delete(storageKey);
+          const range = IDBKeyRange.bound([storageKey, 0], [storageKey, 0x7fffffff]);
+          tx.objectStore(DEMO_CHUNK_STORE).delete(range);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+    });
+  }
+
+  function writeActiveDemoDeltaToDb(db, active, delta, meta) {
+    try {
+      const tx = db.transaction([DEMO_META_STORE, DEMO_CHUNK_STORE], 'readwrite');
+      if (delta && delta.byteLength > 0) {
+        tx.objectStore(DEMO_CHUNK_STORE).put({
+          key: active.storageKey,
+          idx: active.chunkCount,
+          data: delta,
+        });
+        active.chunkCount += 1;
+        meta.chunkCount = active.chunkCount;
+      }
+      tx.objectStore(DEMO_META_STORE).put(meta);
+      return true;
+    } catch (e) {
+      console.warn('[OpenJK] Demo checkpoint IDB write failed:', e);
+      return false;
+    }
+  }
+
+  function checkpointActiveDemo({ metaOnly = false, sync = false } = {}) {
+    const active = state.demo.active;
+    if (!active || !active.marked || !active.osPath) return false;
+    const mod = window.Module;
+    if (!mod || !mod.FS) return false;
+
+    callWasm('JK_DemoRecFlush', 'number', [], []);
+
+    let raw;
+    try {
+      raw = mod.FS.readFile(active.osPath);
+    } catch (_) {
+      return false;
+    }
+    if (!raw || raw.byteLength === 0) return false;
+
+    let delta = null;
+    if (raw.byteLength > active.lastCheckpointedBytes) {
+      delta = raw.slice(active.lastCheckpointedBytes);
+      active.lastCheckpointedBytes = raw.byteLength;
+    } else if (!metaOnly) {
+      return true;
+    }
+
+    const meta = {
+      key: active.storageKey,
+      filename: buildDemoDownloadFilename(active),
+      demoName: active.demoName,
+      mapname: active.mapname,
+      marks: active.marks.slice(),
+      markLabels: active.markLabels.slice(),
+      totalBytes: active.lastCheckpointedBytes,
+      chunkCount: active.chunkCount,
+      autoDownloadAttempted: false,
+      updatedAt: Date.now(),
+    };
+
+    if (state.demo.db) {
+      return writeActiveDemoDeltaToDb(state.demo.db, active, delta, meta);
+    }
+    if (sync) return false;
+    openDemoDb().then((db) => {
+      if (db && state.demo.active === active && active.marked) {
+        writeActiveDemoDeltaToDb(db, active, delta, meta);
+      }
+    });
+    return true;
+  }
+
+  function startDemoCheckpointLoop() {
+    if (state.demo.checkpointTimer) return;
+    state.demo.checkpointTimer = setInterval(() => {
+      if (!state.demo.active || !state.demo.active.marked) {
+        stopDemoCheckpointLoop();
+        return;
+      }
+      checkpointActiveDemo();
+    }, DEMO_CHECKPOINT_MS);
+  }
+
+  function stopDemoCheckpointLoop() {
+    if (state.demo.checkpointTimer) {
+      clearInterval(state.demo.checkpointTimer);
+      state.demo.checkpointTimer = null;
+    }
+  }
+
+  function clearIntermissionDemoTimer() {
+    if (state.demo.intermissionTimer) {
+      clearTimeout(state.demo.intermissionTimer);
+      state.demo.intermissionTimer = null;
+    }
+  }
+
+  function loadAndReassemblePendingDemo(db, meta) {
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction([DEMO_CHUNK_STORE], 'readonly');
+        const range = IDBKeyRange.bound([meta.key, 0], [meta.key, 0x7fffffff]);
+        const req = tx.objectStore(DEMO_CHUNK_STORE).getAll(range);
+        req.onsuccess = () => {
+          const rows = (req.result || []).sort((a, b) => a.idx - b.idx);
+          let total = 0;
+          for (const r of rows) {
+            if (r && r.data) total += r.data.byteLength;
+          }
+          if (total < 16) {
+            resolve(null);
+            return;
+          }
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const r of rows) {
+            if (!r || !r.data) continue;
+            const u8 = r.data instanceof Uint8Array ? r.data : new Uint8Array(r.data);
+            merged.set(u8, off);
+            off += u8.byteLength;
+          }
+          resolve(ensureValidDm26(merged));
+        };
+        req.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+  }
+
+  function renderRecoveredDemosPanel() {
+    const panel = document.getElementById('demo-recovery-panel');
+    const list = document.getElementById('demo-recovery-list');
+    const subtitle = document.getElementById('demo-recovery-subtitle');
+    if (!panel || !list) return;
+
+    const items = state.demo.recovered;
+    if (!items || items.length === 0) {
+      panel.hidden = true;
+      list.textContent = '';
+      return;
+    }
+
+    const hasCrashRecovered = items.some((it) => !it.fromSession);
+    if (subtitle) {
+      subtitle.textContent = hasCrashRecovered
+        ? 'Recovered from previous session'
+        : 'Saved during this session';
+    }
+
+    list.textContent = '';
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'demo-recovery-row';
+
+      const metaDiv = document.createElement('div');
+      metaDiv.className = 'demo-recovery-meta';
+      metaDiv.textContent = item.filename;
+      const small = document.createElement('small');
+      small.textContent = `${formatBytesCompact(item.bytes ? item.bytes.byteLength : item.totalBytes)}` +
+        (item.fromSession ? ' • Downloaded at match end' : ' • Recovered after page reload');
+      metaDiv.appendChild(small);
+
+      const btns = document.createElement('div');
+      btns.className = 'demo-panel-actions';
+
+      const dlBtn = document.createElement('button');
+      dlBtn.type = 'button';
+      dlBtn.className = 'primary';
+      dlBtn.textContent = 'Download';
+      dlBtn.addEventListener('click', () => {
+        downloadRecoveredDemo(item.key);
+      });
+
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.textContent = 'Dismiss';
+      dismissBtn.addEventListener('click', () => {
+        dismissRecoveredDemo(item.key);
+      });
+
+      btns.appendChild(dlBtn);
+      btns.appendChild(dismissBtn);
+      row.appendChild(metaDiv);
+      row.appendChild(btns);
+      list.appendChild(row);
+    }
+
+    panel.hidden = false;
+  }
+
+  function downloadRecoveredDemo(key) {
+    const idx = state.demo.recovered.findIndex((it) => it.key === key);
+    if (idx === -1) return false;
+    const item = state.demo.recovered[idx];
+    if (!item.bytes || item.bytes.byteLength === 0) return false;
+    const ok = triggerBrowserDownload(item.bytes, item.filename);
+    if (ok) {
+      appendConsole(`[Demo] Downloaded ${item.filename} (${formatBytesCompact(item.bytes.byteLength)}).`);
+      if (!item.fromSession) {
+        deletePendingDemoFromDb(item.key);
+        state.demo.recovered.splice(idx, 1);
+        renderRecoveredDemosPanel();
+      }
+    }
+    return ok;
+  }
+
+  function dismissRecoveredDemo(key) {
+    const idx = state.demo.recovered.findIndex((it) => it.key === key);
+    if (idx === -1) return;
+    const [removed] = state.demo.recovered.splice(idx, 1);
+    if (removed && !removed.fromSession) {
+      deletePendingDemoFromDb(removed.key);
+    }
+    renderRecoveredDemosPanel();
+  }
+
+  async function recoverPendingDemosOnBoot({ willOpenModal = false } = {}) {
+    const db = await openDemoDb();
+    if (!db) return;
+
+    const metas = await new Promise((resolve) => {
+      try {
+        const tx = db.transaction([DEMO_META_STORE], 'readonly');
+        const req = tx.objectStore(DEMO_META_STORE).getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => resolve([]);
+      } catch (_) {
+        resolve([]);
+      }
+    });
+
+    if (!metas.length) return;
+
+    const now = Date.now();
+    metas.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+
+    for (const meta of metas) {
+      if (!meta || !meta.key) continue;
+      if (now - (meta.updatedAt || 0) > DEMO_STALE_MS) {
+        await deletePendingDemoFromDb(meta.key);
+        continue;
+      }
+      const validBytes = await loadAndReassemblePendingDemo(db, meta);
+      if (!validBytes || validBytes.byteLength < 16) {
+        await deletePendingDemoFromDb(meta.key);
+        continue;
+      }
+
+      const entry = {
+        key: meta.key,
+        filename: meta.filename || buildDemoDownloadFilename(meta),
+        totalBytes: validBytes.byteLength,
+        marks: meta.marks || [],
+        mapname: meta.mapname || '',
+        updatedAt: meta.updatedAt || now,
+        bytes: validBytes,
+        fromSession: false,
+      };
+      state.demo.recovered.push(entry);
+
+      if (!meta.autoDownloadAttempted) {
+        meta.autoDownloadAttempted = true;
+        try {
+          const tx = db.transaction([DEMO_META_STORE], 'readwrite');
+          tx.objectStore(DEMO_META_STORE).put(meta);
+        } catch (_) {}
+
+        triggerBrowserDownload(validBytes, entry.filename);
+        appendConsole(`[Demo] Recovered demo after reload and triggered download: ${entry.filename} (${formatBytesCompact(validBytes.byteLength)}).`);
+        if (!willOpenModal) {
+          showToast({
+            text: `Recovered demo saved: ${entry.filename} (${formatBytesCompact(validBytes.byteLength)})`,
+            tone: 'ok',
+            autoHideMs: 0,
+            actions: [
+              {
+                label: 'Download Again',
+                primary: true,
+                onClick: () => downloadRecoveredDemo(entry.key),
+              },
+            ],
+          });
+        }
+      }
+    }
+
+    renderRecoveredDemosPanel();
+  }
+
+  function markCurrentDemoForDownload({ mapTimeMs = null, fromEngine = false } = {}) {
+    if (!state.engineReady) return null;
+    const st = getLiveStatus();
+    if (st.state !== 8) return null;
+
+    if (!state.demo.active) {
+      if (!st.demoRecording) {
+        appendConsole('[Demo] No active demo recording to mark.');
+        return null;
+      }
+      state.demo.active = {
+        recId: st.demoRecId || 1,
+        storageKey: `rec:${state.demo.sessionId}:${st.demoRecId || 1}`,
+        demoName: st.demoRecName || '',
+        osPath: '',
+        mapname: st.mapname || '',
+        marks: [],
+        markLabels: [],
+        marked: false,
+        lastCheckpointedBytes: 0,
+        chunkCount: 0,
+        restartAfterStop: false,
+      };
+    }
+
+    const active = state.demo.active;
+    let timeMs = typeof mapTimeMs === 'number' && Number.isFinite(mapTimeMs) ? mapTimeMs : null;
+    if (timeMs === null) {
+      if (!fromEngine) {
+        const ret = callWasm('JK_DemoRecMark', 'number', [], []);
+        timeMs = typeof ret === 'number' && ret >= 0 ? ret : (st.mapTimeMs || 0);
+      } else {
+        timeMs = st.mapTimeMs || 0;
+      }
+    }
+
+    const { token, label } = formatMapTimeParts(timeMs);
+    const isNewMark = !active.marks.includes(token);
+    if (isNewMark) {
+      active.marks.push(token);
+      active.markLabels.push(label);
+    }
+    active.marked = true;
+
+    checkpointActiveDemo({ metaOnly: true });
+    startDemoCheckpointLoop();
+
+    const targetFilename = buildDemoDownloadFilename(active);
+    appendConsole(`[Demo] Marked at map time ${label} -> ${targetFilename} (will download at match end or reload).`);
+
+    // If match is already in intermission, finalize & download immediately!
+    if (st.intermission === 1) {
+      callWasm('JK_DemoRecStop', 'number', ['string'], ['intermission']);
+    } else {
+      syncAutoDemoHud(st);
+      showToast({
+        text: `Demo marked at ${label} — saves automatically at match end (or reload).`,
+        tone: 'ok',
+        autoHideMs: 4500,
+      });
+    }
+
+    return {
+      recId: active.recId,
+      token,
+      label,
+      filename: targetFilename,
+      marks: active.marks.slice(),
+    };
+  }
+
+  function downloadCurrentDemoNow() {
+    if (!state.engineReady) return false;
+    const active = state.demo.active;
+    if (!active) return false;
+    if (!active.marked) {
+      markCurrentDemoForDownload();
+    }
+    if (!state.demo.active) return true; // already finalized (e.g. intermission)
+    state.demo.active.restartAfterStop = true;
+    callWasm('JK_DemoRecStop', 'number', ['string'], ['download_now']);
+    return true;
+  }
+
+  function cancelQueuedDemo() {
+    const active = state.demo.active;
+    if (!active || !active.marked) return;
+    active.marked = false;
+    active.marks = [];
+    active.markLabels = [];
+    active.lastCheckpointedBytes = 0;
+    active.chunkCount = 0;
+    stopDemoCheckpointLoop();
+    clearIntermissionDemoTimer();
+    deletePendingDemoFromDb(active.storageKey);
+    execCommand('set cg_demoData ""');
+    appendConsole('[Demo] Cancelled queued auto-demo download.');
+    syncAutoDemoHud(getLiveStatus());
+  }
+
+  function buildFreshRecordName(mapname) {
+    const d = new Date();
+    const mapShort = sanitizeFilenamePart(mapname) || 'match';
+    return (
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}-` +
+      `${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}-${mapShort}`
+    );
+  }
+
+  function syncAutoDemoHud(st) {
+    const btnHud = document.getElementById('btn-save-demo');
+    const lblHud = document.getElementById('btn-save-demo-label');
+    const panel = document.getElementById('demo-match-panel');
+    const statusEl = document.getElementById('demo-match-status');
+    const btnDlgSave = document.getElementById('btn-dialog-save-demo');
+    const btnDlgNow = document.getElementById('btn-dialog-download-now');
+    const btnDlgCancel = document.getElementById('btn-dialog-cancel-demo');
+
+    const inGame = Boolean(st && st.state === 8);
+    const recording = Boolean(inGame && st.demoRecording && state.demo.active);
+    const active = state.demo.active;
+
+    if (btnHud) {
+      btnHud.hidden = !recording;
+      if (recording && active) {
+        const armed = Boolean(active.marked);
+        btnHud.classList.toggle('demo-armed', armed);
+        btnHud.setAttribute('aria-pressed', armed ? 'true' : 'false');
+        if (lblHud) {
+          if (armed && active.markLabels.length > 0) {
+            const first = active.markLabels[0];
+            const extra = active.markLabels.length > 1 ? ` +${active.markLabels.length - 1}` : '';
+            lblHud.textContent = state.mobileMode ? `${first}${extra}` : `Demo ${first}${extra}`;
+          } else {
+            lblHud.textContent = state.mobileMode ? 'Save' : 'Save Demo';
+          }
+        }
+      }
+    }
+
+    if (panel) {
+      panel.hidden = !inGame;
+      if (inGame) {
+        const { label: curTime } = formatMapTimeParts(st.mapTimeMs || 0);
+        if (recording && active) {
+          const sizeStr = formatBytesCompact(st.demoRecBytes || 0);
+          if (statusEl) {
+            statusEl.textContent = active.marked
+              ? `Queued (${active.markLabels.join(', ')}) • ${sizeStr}`
+              : `Recording • ${sizeStr}`;
+          }
+          if (btnDlgSave) {
+            btnDlgSave.disabled = false;
+            btnDlgSave.textContent = active.marked
+              ? `Add Mark (${curTime})`
+              : `Save Demo (${curTime})`;
+          }
+          if (btnDlgNow) btnDlgNow.disabled = false;
+          if (btnDlgCancel) btnDlgCancel.hidden = !active.marked;
+        } else {
+          if (statusEl) {
+            statusEl.textContent = st.autoDemo ? 'Starting recording...' : 'Auto-record disabled';
+          }
+          if (btnDlgSave) {
+            btnDlgSave.disabled = true;
+            btnDlgSave.textContent = 'Save Demo';
+          }
+          if (btnDlgNow) btnDlgNow.disabled = true;
+          if (btnDlgCancel) btnDlgCancel.hidden = true;
+        }
+      }
+    }
+
+    // Match-end intermission detection: finalize & auto-download 1.5s after entering PM_INTERMISSION
+    const inIntermission = inGame && st.intermission === 1 ? 1 : 0;
+    if (inIntermission && !state.demo.lastIntermission) {
+      if (active && active.marked && !state.demo.intermissionTimer) {
+        const targetRecId = active.recId;
+        state.demo.intermissionTimer = setTimeout(() => {
+          state.demo.intermissionTimer = null;
+          if (state.demo.active && state.demo.active.recId === targetRecId && state.demo.active.marked) {
+            const cur = getLiveStatus();
+            if (cur.state === 8 && cur.intermission === 1 && cur.demoRecording) {
+              callWasm('JK_DemoRecStop', 'number', ['string'], ['intermission']);
+            }
+          }
+        }, DEMO_INTERMISSION_DELAY_MS);
+      }
+    } else if (!inIntermission && state.demo.lastIntermission) {
+      clearIntermissionDemoTimer();
+    }
+    state.demo.lastIntermission = inIntermission;
+  }
+
+  window.__jkOnDemoRecStarted = function (recId, demoName, osPath, mapname) {
+    stopDemoCheckpointLoop();
+    clearIntermissionDemoTimer();
+    state.demo.active = {
+      recId,
+      storageKey: `rec:${state.demo.sessionId}:${recId}`,
+      demoName: demoName || '',
+      osPath: osPath || '',
+      mapname: mapname || '',
+      marks: [],
+      markLabels: [],
+      marked: false,
+      lastCheckpointedBytes: 0,
+      chunkCount: 0,
+      restartAfterStop: false,
+    };
+    syncAutoDemoHud(getLiveStatus());
+  };
+
+  window.__jkOnDemoMark = function (mapTimeMs) {
+    markCurrentDemoForDownload({ mapTimeMs, fromEngine: true });
+  };
+
+  window.__jkOnDemoRecStopped = function (recId, demoName, osPath, byteSize, reason) {
+    stopDemoCheckpointLoop();
+    clearIntermissionDemoTimer();
+    const active = state.demo.active && state.demo.active.recId === recId ? state.demo.active : null;
+    if (active) {
+      state.demo.active = null;
+    }
+
+    if (active && active.marked && osPath && window.Module && window.Module.FS) {
+      try {
+        const raw = window.Module.FS.readFile(osPath);
+        if (raw && raw.byteLength >= 16) {
+          const validBytes = ensureValidDm26(raw);
+          const filename = buildDemoDownloadFilename(active);
+          triggerBrowserDownload(validBytes, filename);
+          appendConsole(`[Demo] Saved ${filename} (${formatBytesCompact(validBytes.byteLength)}, trigger: ${reason || 'end'}).`);
+
+          // Keep a session-only re-download entry in memory (not IDB) in case browser blocked background download
+          state.demo.recovered.unshift({
+            key: `session:${active.storageKey}`,
+            filename,
+            totalBytes: validBytes.byteLength,
+            marks: active.marks.slice(),
+            mapname: active.mapname,
+            updatedAt: Date.now(),
+            bytes: validBytes,
+            fromSession: true,
+          });
+          if (state.demo.recovered.length > 5) state.demo.recovered.pop();
+          renderRecoveredDemosPanel();
+
+          showToast({
+            text: `Demo downloaded: ${filename} (${formatBytesCompact(validBytes.byteLength)})`,
+            tone: 'ok',
+            autoHideMs: 6500,
+          });
+        }
+      } catch (e) {
+        console.warn('[OpenJK] Failed to read finalized demo:', e);
+      } finally {
+        deletePendingDemoFromDb(active.storageKey);
+      }
+
+      if (active.restartAfterStop && state.autoDemo) {
+        setTimeout(() => {
+          const cur = getLiveStatus();
+          if (cur.state === 8 && !cur.intermission && !cur.demoRecording && cur.autoDemo) {
+            execCommand(`record ${buildFreshRecordName(cur.mapname)}`);
+          }
+        }, 120);
+      }
+    } else if (active) {
+      deletePendingDemoFromDb(active.storageKey);
+    }
+
+    syncAutoDemoHud(getLiveStatus());
+  };
+
+  function scheduleIdbfsFlush() {
+    if (!state.idbfsMounted || !window.Module || !window.Module.FS) return;
+    if (state.syncTimer) clearTimeout(state.syncTimer);
+    state.syncTimer = setTimeout(() => {
+      state.syncTimer = null;
+      try {
+        window.Module.FS.syncfs(false, (err) => {
+          if (err) console.warn('[OpenJK] IDBFS flush failed:', err);
+        });
+      } catch (_) {}
+    }, 400);
+  }
+
+  window.__jkOnConfigWritten = scheduleIdbfsFlush;
+  window.__jkOnQuitRequested = function () {
+    // Immediately unlock pointer, clear touch state, and show the connect screen,
+    // while giving CL_Disconnect's 3 reliable disconnect packets 60ms to flush over QUIC.
+    releaseAllTouchInputs();
+    exitPointerLockSafe();
+    state.net.lastError = '';
+    state.lastConnState = 1;
+    openConnectDialog();
+    setTimeout(() => {
+      closeTransport();
+      updateHud();
+    }, 60);
+  };
+
+  // =========================================================================
+  // 8. UI Wiring & Engine Boot
+  // =========================================================================
+  function openConnectDialog() {
+    const dlg = document.getElementById('connect-dialog');
+    if (!dlg || dlg.open) return;
+    state.pendingConnectDialog = false;
+    releaseAllTouchInputs();
+    exitPointerLockSafe();
+    callWasm('JK_ClearKeyStates', null, [], []);
+    const errEl = document.getElementById('connect-error');
+    if (errEl) errEl.textContent = state.net.lastError || '';
+    suppressActiveToastsForModal();
+    dlg.showModal();
+    updateOrientationUI();
+    updateMobileControlsVisibility();
+  }
+
+  function wireUI() {
+    const canvas = document.getElementById('canvas');
+    const dlg = document.getElementById('connect-dialog');
+    const form = document.getElementById('connect-form');
+    const resumeBanner = document.getElementById('resume-banner');
+    const btnOpenConnect = document.getElementById('btn-open-connect');
+    const btnDisconnect = document.getElementById('btn-disconnect');
+    const btnFullscreen = document.getElementById('btn-fullscreen');
+    const consoleForm = document.getElementById('console-form');
+    const consoleInput = document.getElementById('console-input');
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const mobileParam = urlParams.get('mobile');
+    if (mobileParam === '1' || mobileParam === 'true') {
+      state.mobileOverride = true;
+    } else if (mobileParam === '0' || mobileParam === 'false') {
+      state.mobileOverride = false;
+    }
+    wireMobileControls();
+    wireInGameMenuInput();
+    applyMobileMode(detectMobileMode());
+
+    document.addEventListener('pointerlockchange', onPointerLockChange);
+    origWinAddEventListener.call(window, 'blur', () => {
+      releaseAllTouchInputs();
+      callWasm('JK_ClearKeyStates', null, [], []);
+    });
+    origWinAddEventListener.call(window, 'pagehide', () => {
+      releaseAllTouchInputs();
+      checkpointActiveDemo({ sync: true });
+      scheduleIdbfsFlush();
+    });
+    origWinAddEventListener.call(window, 'beforeunload', () => {
+      checkpointActiveDemo({ sync: true });
+    });
+    origWinAddEventListener.call(window, 'resize', () => {
+      updateOrientationUI();
+      layoutToasts();
+    });
+    origDocAddEventListener.call(document, 'fullscreenchange', () => {
+      updateOrientationUI();
+      setTimeout(() => updateOrientationUI(), 80);
+    });
+
+    if (canvas) {
+      canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+      canvas.addEventListener('mousedown', (e) => {
+        if (state.mobileMode || state.uiMenuOpen) return;
+        if (e.button === 3 || e.button === 4) {
+          e.preventDefault();
+        }
+        const st = state.engineReady ? getLiveStatus() : { state: 0 };
+        if (st.state === 8 && st.keyCatcher === 0 && !state.pointerLocked && !isModalOrConsoleOpen()) {
+          requestPointerLockOnCanvas();
+        }
+      });
+    }
+
+    if (resumeBanner) {
+      resumeBanner.addEventListener('click', () => {
+        requestPointerLockOnCanvas();
+      });
+    }
+
+    if (btnOpenConnect) {
+      btnOpenConnect.addEventListener('click', () => openConnectDialog({ force: true }));
+    }
+
+    const btnSaveDemo = document.getElementById('btn-save-demo');
+    const btnDialogSaveDemo = document.getElementById('btn-dialog-save-demo');
+    const btnDialogDownloadNow = document.getElementById('btn-dialog-download-now');
+    const btnDialogCancelDemo = document.getElementById('btn-dialog-cancel-demo');
+    const autoDemoInput = document.getElementById('input-auto-demo');
+    const rawMouseInput = document.getElementById('input-raw-mouse');
+    const macDeaccelInput = document.getElementById('input-mac-deaccel');
+    const macDeaccelControls = document.getElementById('mac-deaccel-controls');
+    const macNotchInput = document.getElementById('input-mac-tracking-notch');
+    const macNotchOutput = document.getElementById('output-mac-tracking-notch');
+    const macRateInput = document.getElementById('input-mac-rate-hz');
+    const macRateOutput = document.getElementById('output-mac-rate-hz');
+    const macRatePresetBtns = Array.from(document.querySelectorAll('.rate-preset-btn[data-mac-rate]'));
+    const calNotchInput = document.getElementById('input-cal-tracking-notch');
+    const calNotchOutput = document.getElementById('output-cal-tracking-notch');
+
+    function syncRangeProgress(el) {
+      if (!el) return;
+      const min = parseFloat(el.min) || 0;
+      const max = parseFloat(el.max) || 100;
+      const val = parseFloat(el.value) || 0;
+      const pct = max > min ? ((val - min) / (max - min)) * 100 : 0;
+      el.style.setProperty('--progress', `${pct.toFixed(1)}%`);
+    }
+
+    function syncMacDeaccelUI() {
+      const notch = clampMacTrackingNotch(state.macDeaccel.trackingNotch);
+      const rateHz = Math.round(clampMacRateHz(state.macDeaccel.effectiveRateHz));
+      const notchLabel = formatMacNotchLabel(notch);
+      if (macDeaccelInput) macDeaccelInput.checked = state.macDeaccel.enabled;
+      if (macDeaccelControls) {
+        macDeaccelControls.hidden = !state.macDeaccel.enabled || state.rawMouse;
+      }
+      if (macNotchInput) {
+        macNotchInput.value = String(notch);
+        syncRangeProgress(macNotchInput);
+      }
+      if (macNotchOutput) {
+        macNotchOutput.textContent = notchLabel;
+      }
+      if (calNotchInput) {
+        calNotchInput.value = String(notch);
+        syncRangeProgress(calNotchInput);
+      }
+      if (calNotchOutput) {
+        calNotchOutput.textContent = notchLabel;
+      }
+      if (macRateInput) {
+        macRateInput.value = String(rateHz);
+        syncRangeProgress(macRateInput);
+      }
+      if (macRateOutput) {
+        macRateOutput.textContent = `${rateHz} Hz`;
+      }
+      for (const btn of macRatePresetBtns) {
+        const presetVal = parseInt(btn.dataset.macRate || '0', 10);
+        btn.setAttribute('aria-pressed', String(presetVal === rateHz));
+      }
+    }
+
+    if (rawMouseInput) {
+      rawMouseInput.addEventListener('change', () => {
+        state.rawMouse = Boolean(rawMouseInput.checked);
+        try {
+          localStorage.setItem('openjk_rawmouse_v2_migrated', '1');
+        } catch (_) {}
+        syncMacDeaccelUI();
+        savePreferences();
+      });
+    }
+
+    if (macDeaccelInput) {
+      macDeaccelInput.addEventListener('change', () => {
+        state.macDeaccel.enabled = Boolean(macDeaccelInput.checked);
+        state.macDeaccel.emaV = 0;
+        state.macDeaccel.lastTs = 0;
+        syncMacDeaccelUI();
+        savePreferences();
+      });
+    }
+    if (macNotchInput) {
+      macNotchInput.addEventListener('input', () => {
+        const v = parseInt(macNotchInput.value, 10);
+        if (Number.isFinite(v)) {
+          state.macDeaccel.trackingNotch = clampMacTrackingNotch(v);
+          syncMacDeaccelUI();
+          savePreferences();
+        }
+      });
+    }
+    if (macRateInput) {
+      macRateInput.addEventListener('input', () => {
+        const v = parseFloat(macRateInput.value);
+        if (Number.isFinite(v)) {
+          state.macDeaccel.effectiveRateHz = clampMacRateHz(v);
+          syncMacDeaccelUI();
+          savePreferences();
+        }
+      });
+    }
+    for (const btn of macRatePresetBtns) {
+      btn.addEventListener('click', () => {
+        const v = parseFloat(btn.dataset.macRate || '125');
+        if (Number.isFinite(v)) {
+          state.macDeaccel.effectiveRateHz = clampMacRateHz(v);
+          syncMacDeaccelUI();
+          savePreferences();
+        }
+      });
+    }
+    if (calNotchInput) {
+      calNotchInput.addEventListener('input', () => {
+        const v = parseInt(calNotchInput.value, 10);
+        if (Number.isFinite(v)) {
+          state.macDeaccel.trackingNotch = clampMacTrackingNotch(v);
+          syncMacDeaccelUI();
+          savePreferences();
+          // If calibration swipes are already captured, re-fit immediately for the newly picked notch
+          if (cal.phase === 'done' && cal.swipes.every((s) => s.length >= 2)) {
+            const refit = fitMacDeaccelFromSwipes(cal.swipes, state.macDeaccel.trackingNotch);
+            if (refit.ok) {
+              cal.result = refit;
+              renderCalResult(refit);
+              if (calErrorEl) calErrorEl.textContent = '';
+            } else if (calErrorEl) {
+              calErrorEl.textContent = refit.error || '';
+            }
+          }
+        }
+      });
+    }
+
+    // Guided 3-swipe Auto-Calibrator for macOS mouse acceleration inversion
+    const btnAutoCal = document.getElementById('btn-auto-calibrate');
+    const calDlg = document.getElementById('deaccel-cal-dialog');
+    const calPad = document.getElementById('deaccel-cal-pad');
+    const calPrompt = document.getElementById('cal-prompt');
+    const calSubprompt = document.getElementById('cal-subprompt');
+    const calMetric = document.getElementById('cal-live-metric');
+    const calResultEl = document.getElementById('cal-result');
+    const calErrorEl = document.getElementById('cal-error');
+    const btnCalStart = document.getElementById('btn-cal-start');
+    const btnCalRetry = document.getElementById('btn-cal-retry');
+    const btnCalApply = document.getElementById('btn-cal-apply');
+    const btnCalCancel = document.getElementById('btn-cal-cancel');
+    const calPills = [
+      document.getElementById('cal-pill-0'),
+      document.getElementById('cal-pill-1'),
+      document.getElementById('cal-pill-2'),
+    ];
+
+    const CAL_STEPS = [
+      {
+        title: 'Step 1/3: Drag SLOWLY right (A → B)',
+        sub: 'Move smoothly across ~4 inches at slow aiming speed, then Left-Click (or press Space) at B.',
+      },
+      {
+        title: 'Step 2/3: Drag MEDIUM speed left (B → A)',
+        sub: 'Return at normal tracking speed back to spot A, then Left-Click (or press Space) at A.',
+      },
+      {
+        title: 'Step 3/3: FLICK FAST right (A → B)',
+        sub: 'Swipe quickly back to spot B, then Left-Click (or press Space) at B.',
+      },
+    ];
+
+    const cal = {
+      phase: 'idle', // 'idle' | 'running' | 'paused' | 'done'
+      stepIdx: 0,
+      stepStartMs: 0,
+      swipes: [[], [], []],
+      curSumX: 0,
+      curSumY: 0,
+      result: null,
+    };
+
+    function renderCalUI() {
+      for (let i = 0; i < calPills.length; i++) {
+        const pill = calPills[i];
+        if (!pill) continue;
+        pill.classList.toggle('done', cal.phase === 'done' || i < cal.stepIdx);
+        pill.classList.toggle('active', cal.phase === 'running' && i === cal.stepIdx);
+      }
+      if (calPad) {
+        calPad.classList.toggle('locked', cal.phase === 'running' && document.pointerLockElement === calPad);
+      }
+      if (cal.phase === 'idle') {
+        if (calPrompt) calPrompt.textContent = 'Place mouse at spot A (left), then click Start';
+        if (calSubprompt) calSubprompt.textContent = 'Uses standard OS pointer lock (no raw mode needed). Press Esc anytime to cancel.';
+        if (calMetric) calMetric.textContent = '';
+        if (calResultEl) calResultEl.hidden = true;
+        if (btnCalStart) { btnCalStart.hidden = false; btnCalStart.textContent = 'Start Calibration'; }
+        if (btnCalRetry) btnCalRetry.hidden = true;
+        if (btnCalApply) btnCalApply.hidden = true;
+      } else if (cal.phase === 'running') {
+        const meta = CAL_STEPS[cal.stepIdx] || CAL_STEPS[0];
+        if (calPrompt) calPrompt.textContent = meta.title;
+        if (calSubprompt) calSubprompt.textContent = meta.sub;
+        if (calResultEl) calResultEl.hidden = true;
+        if (btnCalStart) btnCalStart.hidden = true;
+        if (btnCalRetry) btnCalRetry.hidden = false;
+        if (btnCalApply) btnCalApply.hidden = true;
+      } else if (cal.phase === 'paused') {
+        if (calPrompt) calPrompt.textContent = 'Pointer lock paused';
+        if (calSubprompt) calSubprompt.textContent = 'Place mouse at the start of the current swipe and click Resume, or Retry from scratch.';
+        if (btnCalStart) { btnCalStart.hidden = false; btnCalStart.textContent = 'Resume Calibration'; }
+        if (btnCalRetry) btnCalRetry.hidden = false;
+        if (btnCalApply) btnCalApply.hidden = true;
+      } else if (cal.phase === 'done') {
+        if (calPrompt) calPrompt.textContent = 'Calibration complete!';
+        if (calSubprompt) calSubprompt.textContent = 'Review your fitted macOS de-acceleration curve below.';
+        if (calMetric) calMetric.textContent = '';
+        if (btnCalStart) btnCalStart.hidden = true;
+        if (btnCalRetry) btnCalRetry.hidden = false;
+        if (btnCalApply) btnCalApply.hidden = false;
+      }
+    }
+
+    function resetCalState() {
+      cal.phase = 'idle';
+      cal.stepIdx = 0;
+      cal.stepStartMs = 0;
+      cal.swipes = [[], [], []];
+      cal.curSumX = 0;
+      cal.curSumY = 0;
+      cal.result = null;
+      if (calErrorEl) calErrorEl.textContent = '';
+      if (calResultEl) {
+        calResultEl.textContent = '';
+        calResultEl.hidden = true;
+      }
+      renderCalUI();
+    }
+
+    function lockCalPad() {
+      if (!calPad) return;
+      state.allowPointerLockCall = true;
+      try {
+        const p = calPad.requestPointerLock();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+      } catch (_) {} finally {
+        state.allowPointerLockCall = false;
+      }
+    }
+
+    function renderCalResult(fit) {
+      if (!calResultEl || !fit) return;
+      calResultEl.textContent = '';
+      const line1 = document.createElement('div');
+      line1.textContent = `Measured OS swipes: Slow ${Math.round(fit.rawDists[0])} px (${fit.speeds[0].toFixed(2)} px/ms) · Med ${Math.round(fit.rawDists[1])} px · Fast ${Math.round(fit.rawDists[2])} px (${fit.speeds[2].toFixed(2)} px/ms)`;
+      const line2 = document.createElement('div');
+      if (!fit.enabled) {
+        line2.textContent = `Fast vs. slow ratio is already ${fit.beforeRatio.toFixed(2)}× (minimal OS acceleration detected)—recommending De-Accel OFF.`;
+      } else {
+        line2.textContent = `Apple Notch ${formatMacNotchLabel(fit.trackingNotch)}: Before fast turned ${fit.beforeRatio.toFixed(2)}× farther than slow → Fitted Rate = ${Math.round(fit.effectiveRateHz)} Hz → After: ${fit.afterRatio.toFixed(2)}× (${fit.afterSpreadPct.toFixed(1)}% max spread).`;
+      }
+      calResultEl.appendChild(line1);
+      calResultEl.appendChild(line2);
+      if (fit.suggestedNotch) {
+        const line3 = document.createElement('div');
+        line3.style.color = '#93c5fd';
+        line3.textContent = `Tip: Notch ${formatMacNotchLabel(fit.suggestedNotch.notch)} @ ${Math.round(fit.suggestedNotch.rateHz)} Hz fits your swipes even closer (${fit.suggestedNotch.spreadPct.toFixed(1)}% spread)—slide Tracking Speed above to preview.`;
+        calResultEl.appendChild(line3);
+      }
+      calResultEl.hidden = false;
+    }
+
+    function finishCalStep() {
+      const evs = cal.swipes[cal.stepIdx];
+      const netDist = Math.hypot(cal.curSumX, cal.curSumY);
+      if (evs.length < 2 || netDist < 15) {
+        if (calErrorEl) {
+          calErrorEl.textContent = 'Swipe too short—slide smoothly between your two spots, then click again.';
+        }
+        cal.swipes[cal.stepIdx] = [];
+        cal.curSumX = 0;
+        cal.curSumY = 0;
+        cal.stepStartMs = performance.now();
+        if (calMetric) calMetric.textContent = 'Moved: 0 px';
+        return;
+      }
+      if (calErrorEl) calErrorEl.textContent = '';
+      cal.stepIdx += 1;
+      cal.curSumX = 0;
+      cal.curSumY = 0;
+      cal.stepStartMs = performance.now();
+      if (calMetric) calMetric.textContent = 'Moved: 0 px';
+
+      if (cal.stepIdx >= 3) {
+        exitPointerLockSafe();
+        const fit = fitMacDeaccelFromSwipes(cal.swipes, state.macDeaccel.trackingNotch);
+        if (!fit.ok) {
+          cal.phase = 'idle';
+          cal.stepIdx = 0;
+          cal.swipes = [[], [], []];
+          if (calErrorEl) calErrorEl.textContent = fit.error || 'Calibration failed—please try again.';
+          renderCalUI();
+          return;
+        }
+        cal.result = fit;
+        cal.phase = 'done';
+        renderCalResult(fit);
+        renderCalUI();
+        if (btnCalApply) btnCalApply.focus();
+        return;
+      }
+      renderCalUI();
+    }
+
+    if (btnAutoCal && calDlg) {
+      btnAutoCal.addEventListener('click', () => {
+        resetCalState();
+        syncMacDeaccelUI();
+        if (!calDlg.open) {
+          calDlg.showModal();
+        }
+      });
+    }
+    if (btnCalStart && calDlg) {
+      btnCalStart.addEventListener('click', () => {
+        if (calErrorEl) calErrorEl.textContent = '';
+        if (cal.phase === 'paused') {
+          cal.swipes[cal.stepIdx] = [];
+          cal.curSumX = 0;
+          cal.curSumY = 0;
+        }
+        cal.phase = 'running';
+        cal.stepStartMs = performance.now();
+        if (calMetric) calMetric.textContent = 'Moved: 0 px';
+        renderCalUI();
+        lockCalPad();
+      });
+    }
+    if (btnCalRetry) {
+      btnCalRetry.addEventListener('click', () => {
+        resetCalState();
+        cal.phase = 'running';
+        cal.stepStartMs = performance.now();
+        if (calMetric) calMetric.textContent = 'Moved: 0 px';
+        renderCalUI();
+        lockCalPad();
+      });
+    }
+    if (btnCalApply && calDlg) {
+      btnCalApply.addEventListener('click', () => {
+        if (cal.result && cal.result.ok) {
+          state.macDeaccel.enabled = Boolean(cal.result.enabled);
+          if (cal.result.enabled) {
+            state.macDeaccel.trackingNotch = clampMacTrackingNotch(cal.result.trackingNotch);
+            state.macDeaccel.effectiveRateHz = clampMacRateHz(cal.result.effectiveRateHz);
+          }
+          state.macDeaccel.emaV = 0;
+          state.macDeaccel.lastTs = 0;
+          syncMacDeaccelUI();
+          savePreferences();
+          const msg = cal.result.enabled
+            ? `Calibrated Apple curve: Notch ${formatMacNotchLabel(cal.result.trackingNotch)} @ ${Math.round(cal.result.effectiveRateHz)} Hz (${cal.result.beforeRatio.toFixed(2)}× → ${cal.result.afterRatio.toFixed(2)}×)`
+            : `Auto-calibrate detected linear input (${cal.result.beforeRatio.toFixed(2)}×); macOS de-accel disabled`;
+          appendConsole(`[Mouse] ${msg}`);
+          showToast(msg, 'ok', 3500);
+        }
+        calDlg.close('apply');
+      });
+    }
+    if (btnCalCancel && calDlg) {
+      btnCalCancel.addEventListener('click', () => {
+        exitPointerLockSafe();
+        calDlg.close('cancel');
+      });
+    }
+    if (calDlg) {
+      calDlg.addEventListener('close', () => {
+        calDlg.returnValue = '';
+        if (document.pointerLockElement === calPad) {
+          exitPointerLockSafe();
+        }
+        cal.phase = 'idle';
+      });
+    }
+
+    origDocAddEventListener.call(
+      document,
+      'mousemove',
+      (ev) => {
+        if (!calDlg || !calDlg.open || cal.phase !== 'running') return;
+        if (document.pointerLockElement !== calPad) return;
+        const now = performance.now();
+        if (now - cal.stepStartMs < 60) return;
+        const dx = ev.movementX;
+        const dy = ev.movementY;
+        if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return;
+        // Suppress Chromium's pointer-lock entry jump without dropping genuine fast macOS flicks
+        if (now - cal.stepStartMs < 120 && (Math.abs(dx) > 350 || Math.abs(dy) > 350)) return;
+        if (Math.abs(dx) > 5000 || Math.abs(dy) > 5000) return;
+        cal.swipes[cal.stepIdx].push({ dx, dy, ts: ev.timeStamp || now });
+        cal.curSumX += dx;
+        cal.curSumY += dy;
+        if (calMetric) {
+          const dist = Math.round(Math.hypot(cal.curSumX, cal.curSumY));
+          calMetric.textContent = `Moved: ${dist} px (${cal.swipes[cal.stepIdx].length} samples) · Click at endpoint`;
+        }
+      },
+      { passive: true }
+    );
+
+    origDocAddEventListener.call(document, 'mousedown', (ev) => {
+      if (!calDlg || !calDlg.open || cal.phase !== 'running') return;
+      if (document.pointerLockElement !== calPad) return;
+      if (ev.button !== 0) return;
+      if (performance.now() - cal.stepStartMs < 140) return;
+      ev.preventDefault();
+      finishCalStep();
+    });
+
+    origDocAddEventListener.call(document, 'keydown', (ev) => {
+      if (!calDlg || !calDlg.open || cal.phase !== 'running') return;
+      if (document.pointerLockElement !== calPad) return;
+      if (ev.code === 'Space' || ev.code === 'Enter') {
+        ev.preventDefault();
+        if (performance.now() - cal.stepStartMs >= 140) {
+          finishCalStep();
+        }
+      }
+    });
+
+    origDocAddEventListener.call(document, 'pointerlockchange', () => {
+      if (!calDlg || !calDlg.open) return;
+      if (document.pointerLockElement === calPad) {
+        if (cal.phase === 'running') {
+          cal.stepStartMs = performance.now();
+        }
+        renderCalUI();
+      } else if (cal.phase === 'running') {
+        cal.phase = 'paused';
+        renderCalUI();
+      }
+    });
+
+    if (btnSaveDemo) {
+      btnSaveDemo.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        markCurrentDemoForDownload();
+      });
+    }
+    if (btnDialogSaveDemo) {
+      btnDialogSaveDemo.addEventListener('click', () => {
+        markCurrentDemoForDownload();
+      });
+    }
+    if (btnDialogDownloadNow) {
+      btnDialogDownloadNow.addEventListener('click', () => {
+        downloadCurrentDemoNow();
+      });
+    }
+    if (btnDialogCancelDemo) {
+      btnDialogCancelDemo.addEventListener('click', () => {
+        cancelQueuedDemo();
+      });
+    }
+    if (autoDemoInput) {
+      autoDemoInput.addEventListener('change', () => {
+        state.autoDemo = Boolean(autoDemoInput.checked);
+        savePreferences();
+        try {
+          localStorage.setItem('openjk_autodemo_v1_migrated', '1');
+        } catch (_) {}
+        execCommand(`cg_noAutoDemo ${state.autoDemo ? 0 : 1}`);
+        if (state.engineReady) {
+          const st = getLiveStatus();
+          if (state.autoDemo && st.state === 8 && !st.demoRecording && !st.intermission) {
+            execCommand(`record ${buildFreshRecordName(st.mapname)}`);
+          } else if (!state.autoDemo && st.demoRecording && state.demo.active && !state.demo.active.marked) {
+            callWasm('JK_DemoRecStop', 'number', ['string'], ['disabled']);
+          }
+          syncAutoDemoHud(st);
+        }
+      });
+    }
+
+    if (btnDisconnect) {
+      btnDisconnect.addEventListener('click', async () => {
+        await disconnectFromServer();
+      });
+    }
+
+    document.querySelectorAll('[data-team-cmd]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cmd = btn.dataset.teamCmd;
+        if (!cmd) return;
+        execCommand(cmd);
+        if (dlg && dlg.open) {
+          dlg.close('team');
+        }
+        requestPointerLockOnCanvas();
+      });
+    });
+
+    if (btnFullscreen) {
+      btnFullscreen.addEventListener('click', async () => {
+        const root = document.documentElement;
+        if (!root) return;
+        try {
+          if (document.fullscreenElement || document.webkitFullscreenElement) {
+            if (typeof document.exitFullscreen === 'function') {
+              await document.exitFullscreen();
+            } else if (typeof document.webkitExitFullscreen === 'function') {
+              document.webkitExitFullscreen();
+            }
+            if (navigator.keyboard && typeof navigator.keyboard.unlock === 'function') {
+              navigator.keyboard.unlock();
+            }
+          } else {
+            if (state.mobileMode) {
+              await tryLockLandscapeFullscreen();
+            } else {
+              await root.requestFullscreen();
+              if (navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+                navigator.keyboard.lock(['Escape', 'Tab', 'KeyW']).catch(() => {});
+              }
+            }
+          }
+        } catch (_) {}
+      });
+    }
+
+    const wtUrlInput = document.getElementById('input-wt-url');
+    const serverAddrInput = document.getElementById('input-server-addr');
+    let serverAddrTouched = false;
+    if (serverAddrInput) {
+      serverAddrInput.addEventListener('input', () => {
+        serverAddrTouched = serverAddrInput.value.trim().length > 0;
+        serverAddrInput.removeAttribute('aria-invalid');
+      });
+    }
+    if (wtUrlInput && serverAddrInput) {
+      wtUrlInput.addEventListener('input', () => {
+        wtUrlInput.removeAttribute('aria-invalid');
+        if (!serverAddrTouched && !isBareGameAddress(wtUrlInput.value)) {
+          const norm = normalizeWtUrl(wtUrlInput.value);
+          serverAddrInput.value = norm ? deriveServerAddrFromWtUrl(norm) : '';
+        }
+      });
+    }
+
+    if (form && dlg) {
+      form.addEventListener('submit', async (ev) => {
+        const submitter = ev.submitter;
+        const action = submitter ? submitter.value : 'connect';
+        if (action === 'resume') {
+          dlg.close('resume');
+          requestPointerLockOnCanvas();
+          return;
+        }
+        ev.preventDefault();
+        const errEl = document.getElementById('connect-error');
+        const wtUrl = (document.getElementById('input-wt-url')?.value || '').trim();
+        const serverAddr = (document.getElementById('input-server-addr')?.value || '').trim();
+        const certHashBase64 = (document.getElementById('input-cert-hash')?.value || '').trim();
+        const playerName = (document.getElementById('input-player-name')?.value || 'WebPadawan').trim();
+        const password = (document.getElementById('input-password')?.value || '').trim();
+
+        if (!wtUrl && !serverAddr) {
+          if (errEl) errEl.textContent = 'Please enter a JKA server address or WebTransport gateway URL.';
+          if (serverAddrInput) {
+            serverAddrInput.setAttribute('aria-invalid', 'true');
+            serverAddrInput.focus();
+          }
+          return;
+        }
+        if (errEl) errEl.textContent = 'Probing certificate & connecting via WebTransport...';
+
+        unlockAudio();
+        savePreferences();
+
+        try {
+          await connectToServer({ wtUrl, serverAddr, certHashBase64, playerName, password });
+          if (errEl) errEl.textContent = '';
+          dlg.close('connect');
+          if (state.mobileMode) {
+            tryLockLandscapeFullscreen();
+          } else {
+            requestPointerLockOnCanvas();
+          }
+        } catch (err) {
+          const msg = String(err && err.message ? err.message : err);
+          state.net.lastError = msg;
+          if (errEl) errEl.textContent = `Connection failed: ${msg}`;
+        }
+      });
+
+      // Reset returnValue on close per dialog guide so stale values don't leak
+      dlg.addEventListener('close', () => {
+        dlg.returnValue = '';
+        updateOrientationUI();
+        updateResumeBanner();
+        flushSuppressedToasts();
+      });
+    }
+
+    const consolePanel = document.getElementById('console-panel');
+    if (consolePanel && consoleInput) {
+      consolePanel.addEventListener('toggle', (ev) => {
+        if (ev.newState === 'open') {
+          releaseAllTouchInputs();
+          exitPointerLockSafe();
+          callWasm('JK_ClearKeyStates', null, [], []);
+          if (state.consoleDirty) {
+            flushConsoleDOM();
+          }
+          consoleInput.focus();
+        }
+        updateMobileControlsVisibility();
+      });
+    }
+
+    if (consoleForm && consoleInput) {
+      consoleForm.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const cmd = consoleInput.value.trim();
+        if (!cmd) return;
+        appendConsole(`] ${cmd}`);
+        execCommand(cmd);
+        consoleInput.value = '';
+      });
+    }
+
+    setInterval(updateHud, 250);
+  }
+
+  async function loadInitialConfig() {
+    const params = new URLSearchParams(window.location.search);
+    state.macDeaccel.enabled = detectMacPlatform();
+    try {
+      const saved = JSON.parse(localStorage.getItem('openjk_live_prefs_v1') || 'null');
+      if (saved) {
+        if (saved.wtUrl) state.wtConfig.wtUrl = saved.wtUrl;
+        if (saved.serverAddr) state.wtConfig.serverAddr = saved.serverAddr;
+        if (saved.playerName) state.wtConfig.playerName = saved.playerName;
+        if (typeof saved.touchSens === 'number' && Number.isFinite(saved.touchSens)) {
+          state.touchSens = Math.max(0.4, Math.min(3.0, saved.touchSens));
+        }
+        if (typeof saved.autoDemo === 'boolean') {
+          state.autoDemo = saved.autoDemo;
+        }
+        if (typeof saved.rawMouse === 'boolean') {
+          let migrated = false;
+          try {
+            migrated = localStorage.getItem('openjk_rawmouse_v2_migrated') === '1';
+          } catch (_) {}
+          if (migrated) {
+            state.rawMouse = saved.rawMouse;
+          } else {
+            // One-time migration from the old rawMouse=true default to standard pointer lock
+            state.rawMouse = false;
+            try {
+              localStorage.setItem('openjk_rawmouse_v2_migrated', '1');
+            } catch (_) {}
+          }
+        }
+        if (typeof saved.macDeaccel === 'boolean') {
+          state.macDeaccel.enabled = saved.macDeaccel;
+        }
+        if (typeof saved.macTrackingNotch === 'number' && Number.isFinite(saved.macTrackingNotch)) {
+          state.macDeaccel.trackingNotch = clampMacTrackingNotch(saved.macTrackingNotch);
+        }
+        if (typeof saved.macEffectiveRateHz === 'number' && Number.isFinite(saved.macEffectiveRateHz)) {
+          state.macDeaccel.effectiveRateHz = clampMacRateHz(saved.macEffectiveRateHz);
+        }
+      }
+    } catch (_) {}
+
+    const touchSensInput = document.getElementById('input-touch-sens');
+    const touchSensOutput = document.getElementById('output-touch-sens');
+    const autoDemoInput = document.getElementById('input-auto-demo');
+    const rawMouseInput = document.getElementById('input-raw-mouse');
+    const macDeaccelInput = document.getElementById('input-mac-deaccel');
+    const macDeaccelControls = document.getElementById('mac-deaccel-controls');
+    const macNotchInput = document.getElementById('input-mac-tracking-notch');
+    const macNotchOutput = document.getElementById('output-mac-tracking-notch');
+    const macRateInput = document.getElementById('input-mac-rate-hz');
+    const macRateOutput = document.getElementById('output-mac-rate-hz');
+    const calNotchInput = document.getElementById('input-cal-tracking-notch');
+    const calNotchOutput = document.getElementById('output-cal-tracking-notch');
+    const notch = clampMacTrackingNotch(state.macDeaccel.trackingNotch);
+    const rateHz = Math.round(clampMacRateHz(state.macDeaccel.effectiveRateHz));
+    const notchLabel = formatMacNotchLabel(notch);
+    if (touchSensInput) touchSensInput.value = state.touchSens.toFixed(1);
+    if (touchSensOutput) touchSensOutput.textContent = state.touchSens.toFixed(1);
+    if (autoDemoInput) autoDemoInput.checked = state.autoDemo;
+    if (rawMouseInput) rawMouseInput.checked = state.rawMouse;
+    if (macDeaccelInput) macDeaccelInput.checked = state.macDeaccel.enabled;
+    if (macDeaccelControls) macDeaccelControls.hidden = !state.macDeaccel.enabled || state.rawMouse;
+    if (macNotchInput) {
+      macNotchInput.value = String(notch);
+      macNotchInput.style.setProperty('--progress', `${(((notch - 1) / 9) * 100).toFixed(1)}%`);
+    }
+    if (macNotchOutput) macNotchOutput.textContent = notchLabel;
+    if (calNotchInput) {
+      calNotchInput.value = String(notch);
+      calNotchInput.style.setProperty('--progress', `${(((notch - 1) / 9) * 100).toFixed(1)}%`);
+    }
+    if (calNotchOutput) calNotchOutput.textContent = notchLabel;
+    if (macRateInput) {
+      macRateInput.value = String(rateHz);
+      macRateInput.style.setProperty('--progress', `${(((rateHz - 50) / 1950) * 100).toFixed(1)}%`);
+    }
+    if (macRateOutput) macRateOutput.textContent = `${rateHz} Hz`;
+    for (const btn of document.querySelectorAll('.rate-preset-btn[data-mac-rate]')) {
+      btn.setAttribute('aria-pressed', String(parseInt(btn.dataset.macRate || '0', 10) === rateHz));
+    }
+
+    try {
+      const resp = await fetch('/api/wt-config', { cache: 'no-store' });
+      if (resp.ok) {
+        const cfg = await resp.json();
+        if (cfg.wtUrl) state.defaultWtConfig.wtUrl = cfg.wtUrl;
+        if (cfg.serverAddr) state.defaultWtConfig.serverAddr = cfg.serverAddr;
+        if (cfg.wtUrl && !params.get('wt') && !params.get('host')) state.wtConfig.wtUrl = cfg.wtUrl;
+        if (cfg.serverAddr && !params.get('server') && !params.get('host')) state.wtConfig.serverAddr = cfg.serverAddr;
+        state.wtConfig.probeAvailable = cfg.probeAvailable !== false;
+        if (cfg.certHashBase64) {
+          state.wtConfig.fallbackCertHashBase64 = cfg.certHashBase64;
+          if (!state.wtConfig.probeAvailable) {
+            state.wtConfig.certHashBase64 = cfg.certHashBase64;
+          }
+        }
+      }
+    } catch (_) {}
+
+    // Support direct-IP URL shorthand: ?host=203.0.113.10&wtport=4433&port=29070
+    if (params.get('host')) {
+      const h = params.get('host').trim();
+      const wtPort = (params.get('wtport') || '4433').trim();
+      const gamePort = (params.get('port') || '29070').trim();
+      const hostBracketed = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+      state.wtConfig.wtUrl = `https://${hostBracketed}:${wtPort}/jk/${gamePort}`;
+      state.wtConfig.serverAddr = `${h}:${gamePort}`;
+    }
+    if (params.get('wt')) {
+      state.wtConfig.wtUrl = normalizeWtUrl(params.get('wt'));
+      if (!params.get('server')) {
+        state.wtConfig.serverAddr = deriveServerAddrFromWtUrl(state.wtConfig.wtUrl);
+      }
+    }
+    if (params.get('server')) state.wtConfig.serverAddr = params.get('server');
+    if (params.get('hash')) state.wtConfig.certHashBase64 = params.get('hash');
+    if (params.get('name')) state.wtConfig.playerName = params.get('name');
+    if (params.get('password')) state.wtConfig.password = params.get('password');
+
+    const wtInput = document.getElementById('input-wt-url');
+    const srvInput = document.getElementById('input-server-addr');
+    const hashInput = document.getElementById('input-cert-hash');
+    const nameInput = document.getElementById('input-player-name');
+    const passInput = document.getElementById('input-password');
+    if (wtInput) wtInput.value = state.wtConfig.wtUrl;
+    if (srvInput) srvInput.value = state.wtConfig.serverAddr;
+    if (hashInput) hashInput.value = state.wtConfig.certHashBase64;
+    if (nameInput) nameInput.value = state.wtConfig.playerName;
+    if (passInput) passInput.value = state.wtConfig.password;
+
+    return params.get('autoconnect') === '1';
+  }
+
+  async function boot() {
+    wireUI();
+    const autoConnectParam = new URLSearchParams(window.location.search).get('autoconnect') === '1';
+    const [autoConnect] = await Promise.all([
+      loadInitialConfig(),
+      hydratePk3CacheFromIDB(),
+      recoverPendingDemosOnBoot({ willOpenModal: !autoConnectParam }),
+    ]);
+
+    const canvas = document.getElementById('canvas');
+    const dims = resizeCanvasToViewport();
+
+    const engineArgs = [
+      '+set', 'fs_basepath', '.',
+      '+set', 'fs_homepath', '/persist',
+      '+set', 'cl_wasmLiveMode', '1',
+      '+set', 'com_wasmPersistConfig', '1',
+      '+set', 'com_bootlogo', '0',
+      '+set', 'ui_bypassMainMenuLoad', '1',
+      '+set', 'cl_skipMenu', '1',
+      '+set', 'cl_allowDownload', '0',
+      '+set', 'cg_noAutoDemo', state.autoDemo ? '0' : '1',
+      '+set', 'r_primitives', '2',
+      '+set', 'r_fullscreen', '0',
+      '+set', 'r_mode', '-1',
+      '+set', 'r_customwidth', String(dims.width),
+      '+set', 'r_customheight', String(dims.height),
+      '+set', 'in_InteractiveMode', '0',
+      '+set', 'in_nograb', '0',
+      '+set', 's_khz', '44',
+      '+set', 's_volume', '0.5',
+      '+set', 'rate', '90000',
+      '+set', 'snaps', '40',
+      '+set', 'cl_maxpackets', '125',
+      '+set', 'cl_timenudge', '0',
+      '+set', 'name', state.wtConfig.playerName || 'WebPadawan',
+    ];
+
+    window.Module = {
+      canvas: canvas,
+      noInitialRun: false,
+      arguments: engineArgs,
+      locateFile: function (path) {
+        return '/' + path + '?v=live-mvp-10';
+      },
+      preRun: [
+        function () {
+          const mod = window.Module;
+          if (!mod || !mod.FS) return;
+          try {
+            mod.FS.mkdir('/persist');
+          } catch (_) {}
+          try {
+            if (mod.IDBFS) {
+              mod.FS.mount(mod.IDBFS, {}, '/persist');
+              state.idbfsMounted = true;
+              const hasDep = typeof mod.addRunDependency === 'function' && typeof mod.removeRunDependency === 'function';
+              if (hasDep) mod.addRunDependency('idbfs-hydrate');
+              mod.FS.syncfs(true, (err) => {
+                if (err) console.warn('[OpenJK] IDBFS initial hydrate warning:', err);
+                try {
+                  mod.FS.mkdir('/persist/base');
+                } catch (_) {}
+                if (hasDep) {
+                  mod.removeRunDependency('idbfs-hydrate');
+                } else if (state.engineReady) {
+                  try {
+                    if (mod.FS.analyzePath('/persist/base/openjk.cfg').exists) {
+                      execCommand('exec openjk.cfg');
+                    }
+                  } catch (_) {}
+                }
+              });
+            }
+          } catch (e) {
+            console.warn('[OpenJK] IDBFS mount skipped:', e);
+          }
+        },
+      ],
+      onRuntimeInitialized: function () {
+        state.engineReady = true;
+        appendConsole('[OpenJK] Wasm engine ready.');
+        resizeCanvasToViewport({ force: true });
+
+        const queued = state.pendingCommands.splice(0);
+        for (const cmd of queued) {
+          callWasm('JK_DemoExecCommand', 'number', ['string'], [cmd]);
+        }
+
+        // One-time migration for auto-demo default and low-latency cl_maxpackets 125
+        try {
+          if (localStorage.getItem('openjk_autodemo_v1_migrated') !== '1') {
+            localStorage.setItem('openjk_autodemo_v1_migrated', '1');
+            if (state.autoDemo) {
+              callWasm('JK_DemoExecCommand', 'number', ['string'], ['cg_noAutoDemo 0']);
+            }
+          }
+          if (localStorage.getItem('openjk_maxpackets_v1_migrated') !== '1') {
+            localStorage.setItem('openjk_maxpackets_v1_migrated', '1');
+            callWasm('JK_DemoExecCommand', 'number', ['string'], ['cl_maxpackets 125']);
+          }
+        } catch (_) {}
+
+        // Flush qkey generated at startup into IndexedDB
+        scheduleIdbfsFlush();
+        updateHud();
+
+        if (autoConnect) {
+          connectToServer(state.wtConfig).catch((err) => {
+            state.net.lastError = String(err && err.message ? err.message : err);
+            openConnectDialog();
+          });
+        } else {
+          openConnectDialog();
+        }
+      },
+      print: function (text) {
+        if (text) {
+          console.log('[OpenJK]', text);
+          appendConsole(text);
+        }
+      },
+      printErr: function (text) {
+        if (text) {
+          console.warn('[OpenJK]', text);
+          appendConsole(text);
+        }
+      },
+    };
+
+    interceptingSDL = true;
+    const script = document.createElement('script');
+    script.src = '/openjk.js?v=live-mvp-10';
+    script.async = true;
+    document.body.appendChild(script);
+  }
+
+  // Public automation / debug API
+  window.JKLiveClient = {
+    connect: connectToServer,
+    disconnect: disconnectFromServer,
+    probe: probeWtCertificate,
+    resolveConnectionPlan,
+    exec: execCommand,
+    getStatus: getLiveStatus,
+    getSimStats: () => ({
+      rafPeriodMs: Number(simSched.rafPeriodMs.toFixed(3)),
+      subdivisions: simSched.subdivisions,
+      targetMaxFps: simSched.targetMaxFps,
+      activeLive: simSched.activeLive,
+      ticksRun: simSched.ticksRun,
+      ticksSkipped: simSched.ticksSkipped,
+    }),
+    getInputDebug: () => {
+      const raw = callWasm('JK_GetInputDebugJSON', 'string', [], []);
+      if (raw) {
+        try {
+          return JSON.parse(raw);
+        } catch (_) {}
+      }
+      return null;
+    },
+    getDesktopMouseStats: () => Object.assign({
+      rawMouse: state.rawMouse,
+      pointerLockUnadjusted: state.pointerLockUnadjusted,
+      wheelTriggeredCount: state.wheel.triggeredCount,
+      macDeaccel: {
+        enabled: state.macDeaccel.enabled,
+        trackingNotch: state.macDeaccel.trackingNotch,
+        trackingScale: getAppleAccelModel(state.macDeaccel.trackingNotch).scale,
+        effectiveRateHz: state.macDeaccel.effectiveRateHz,
+        emaV: state.macDeaccel.emaV,
+        frameMs: state.macDeaccel.frameMs,
+      },
+    }, state.desktopMouse),
+    setMacDeaccel: (opts) => {
+      if (opts && typeof opts.enabled === 'boolean') state.macDeaccel.enabled = opts.enabled;
+      if (opts && typeof opts.trackingNotch === 'number') {
+        state.macDeaccel.trackingNotch = clampMacTrackingNotch(opts.trackingNotch);
+      }
+      if (opts && typeof opts.effectiveRateHz === 'number') {
+        state.macDeaccel.effectiveRateHz = clampMacRateHz(opts.effectiveRateHz);
+      }
+      state.macDeaccel.emaV = 0;
+      state.macDeaccel.lastTs = 0;
+    },
+    appleAccelForward,
+    appleAccelInverse,
+    invertMacAccelSpeed,
+    fitMacDeaccelFromSwipes,
+    injectDesktopMouse: (dx, dy, ts) => recordDesktopMouseDelta(dx, dy, false, ts),
+    getNetStats: () => ({
+      ready: state.net.ready,
+      connecting: state.net.connecting,
+      wtUrl: state.net.wtUrl,
+      targetAddr: state.net.targetAddr,
+      packetsSent: state.net.packetsSent,
+      packetsRecv: state.net.packetsRecv,
+      streamsSent: state.net.streamsSent,
+      streamsRecv: state.net.streamsRecv,
+      bytesSent: state.net.bytesSent,
+      bytesRecv: state.net.bytesRecv,
+      lastError: state.net.lastError,
+      lastProbe: state.net.lastProbe,
+      pointerLocked: state.pointerLocked,
+      engineReady: state.engineReady,
+      mobileMode: state.mobileMode,
+      isPortrait: state.isPortrait,
+      uiMenuOpen: state.uiMenuOpen,
+      appliedGamma: state.appliedGamma,
+      autoDemo: state.autoDemo,
+    }),
+    getTouchState: () => ({
+      forward: state.lastTouchMove.forward,
+      right: state.lastTouchMove.right,
+      lookAccum: Object.assign({}, state.touchLookAccum),
+    }),
+    getDemoState: () => ({
+      autoDemo: state.autoDemo,
+      active: state.demo.active
+        ? {
+            recId: state.demo.active.recId,
+            demoName: state.demo.active.demoName,
+            mapname: state.demo.active.mapname,
+            marked: state.demo.active.marked,
+            marks: state.demo.active.marks.slice(),
+            markLabels: state.demo.active.markLabels.slice(),
+            filename: buildDemoDownloadFilename(state.demo.active),
+            lastCheckpointedBytes: state.demo.active.lastCheckpointedBytes,
+            chunkCount: state.demo.active.chunkCount,
+          }
+        : null,
+      recovered: state.demo.recovered.map((r) => ({
+        key: r.key,
+        filename: r.filename,
+        totalBytes: r.bytes ? r.bytes.byteLength : r.totalBytes,
+        marks: r.marks,
+        fromSession: Boolean(r.fromSession),
+      })),
+      lastDownloads: state.demo.lastDownloads.slice(),
+    }),
+    markDemo: markCurrentDemoForDownload,
+    downloadDemoNow: downloadCurrentDemoNow,
+    cancelDemoQueue: cancelQueuedDemo,
+    checkpointDemoSync: () => checkpointActiveDemo({ sync: true }),
+    getConsoleLog: () => state.consoleLines.slice(),
+    lockPointer: requestPointerLockOnCanvas,
+    openConnectDialog,
+    toggleInGameMenu,
+    sendUiEscape,
+    uiPointerMove,
+    uiPointerButton,
+    isMobile: () => state.mobileMode,
+    setMobileMode: (enabled) => {
+      state.mobileOverride = Boolean(enabled);
+      applyMobileMode(enabled);
+    },
+    touchMove: sendTouchMove,
+    touchLook: sendTouchLookDelta,
+    releaseAllTouchInputs,
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();

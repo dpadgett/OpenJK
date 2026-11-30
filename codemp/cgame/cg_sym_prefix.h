@@ -5,3 +5,4 @@
 #define com_cameraMode CG_SYM_com_cameraMode
 #define com_optvehtrace CG_SYM_com_optvehtrace
 #define r_autoMap CG_SYM_r_autoMap
+#define r_wideUI CG_SYM_r_wideUI

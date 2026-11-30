@@ -9857,8 +9857,9 @@ void UI_Init( qboolean inGameLoad ) {
 	// for 640x480 virtualized screen
 	uiInfo.uiDC.yscale = uiInfo.uiDC.glconfig.vidHeight * (1.0/480.0);
 	uiInfo.uiDC.xscale = uiInfo.uiDC.glconfig.vidWidth * (1.0/640.0);
-	if ( uiInfo.uiDC.glconfig.vidWidth * 480 > uiInfo.uiDC.glconfig.vidHeight * 640 ) {
-		// wide screen
+	if ( uiInfo.uiDC.glconfig.vidWidth * 480 > uiInfo.uiDC.glconfig.vidHeight * 640 && trap->Cvar_VariableValue( "r_wideUI" ) ) {
+		// wide screen: renderer keeps 640x480 proportional & centred
+		uiInfo.uiDC.xscale = uiInfo.uiDC.yscale;
 		uiInfo.uiDC.bias = 0.5 * ( uiInfo.uiDC.glconfig.vidWidth - ( uiInfo.uiDC.glconfig.vidHeight * (640.0/480.0) ) );
 	}
 	else {
@@ -9929,18 +9930,30 @@ void UI_Init( qboolean inGameLoad ) {
 
 	Init_Display(&uiInfo.uiDC);
 
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+	if (inGameLoad) {
+		UI_BuildPlayerModel_List(inGameLoad);
+	}
+#else
 	UI_BuildPlayerModel_List(inGameLoad);
 #endif
 
 	String_Init();
 
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+	if (inGameLoad) {
+		uiInfo.uiDC.cursor	= trap->R_RegisterShaderNoMip( "menu/art/3_cursor2" );
+	}
+#else
 	uiInfo.uiDC.cursor	= trap->R_RegisterShaderNoMip( "menu/art/3_cursor2" );
 #endif
 	uiInfo.uiDC.whiteShader = trap->R_RegisterShaderNoMip( "white" );
 
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+	if (inGameLoad) {
+		AssetCache();
+	}
+#else
 	AssetCache();
 #endif
 
@@ -9948,7 +9961,14 @@ void UI_Init( qboolean inGameLoad ) {
 	uiInfo.characterCount = 0;
 	uiInfo.aliasCount = 0;
 
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+	(void)menuSet;
+	if (inGameLoad)
+	{
+		UI_ParseGameInfo("ui/jamp/gameinfo.txt");
+		UI_LoadMenus("ui/jampingame.txt", qtrue);
+	}
+#else
 	UI_ParseGameInfo("ui/jamp/gameinfo.txt");
 
 	menuSet = UI_Cvar_VariableString("ui_menuFilesMP");
@@ -9969,8 +9989,6 @@ void UI_Init( qboolean inGameLoad ) {
 	UI_LoadMenus(menuSet, qtrue);
 	UI_LoadMenus("ui/jampingame.txt", qtrue);
 #endif
-#else
-	(void)menuSet;
 #endif
 
 	{
@@ -9981,7 +9999,13 @@ void UI_Init( qboolean inGameLoad ) {
 
 	Menus_CloseAll();
 
-#ifndef __EMSCRIPTEN__
+#ifdef __EMSCRIPTEN__
+	if (inGameLoad) {
+		UI_BuildQ3Model_List();
+		UI_LoadForceConfig_List();
+		UI_InitForceShaders();
+	}
+#else
 	trap->LAN_LoadCachedServers();
 
 	UI_BuildQ3Model_List();
@@ -10011,6 +10035,28 @@ void UI_Refresh( int realtime )
 {
 	static int index;
 	static int	previousTimes[UI_FPS_FRAMES];
+
+#ifdef __EMSCRIPTEN__
+	{
+		glconfig_t curGl;
+		int wideUI = (int)trap->Cvar_VariableValue( "r_wideUI" );
+		static int s_lastWideUI = -1;
+		trap->GetGlconfig( &curGl );
+		if ( curGl.vidWidth > 0 && curGl.vidHeight > 0 &&
+			(curGl.vidWidth != uiInfo.uiDC.glconfig.vidWidth || curGl.vidHeight != uiInfo.uiDC.glconfig.vidHeight || wideUI != s_lastWideUI) ) {
+			s_lastWideUI = wideUI;
+			uiInfo.uiDC.glconfig = curGl;
+			uiInfo.uiDC.yscale = uiInfo.uiDC.glconfig.vidHeight * (1.0f / 480.0f);
+			uiInfo.uiDC.xscale = uiInfo.uiDC.glconfig.vidWidth * (1.0f / 640.0f);
+			if ( wideUI && uiInfo.uiDC.glconfig.vidWidth * 480 > uiInfo.uiDC.glconfig.vidHeight * 640 ) {
+				uiInfo.uiDC.xscale = uiInfo.uiDC.yscale;
+				uiInfo.uiDC.bias = 0.5f * ( uiInfo.uiDC.glconfig.vidWidth - ( uiInfo.uiDC.glconfig.vidHeight * (640.0f / 480.0f) ) );
+			} else {
+				uiInfo.uiDC.bias = 0;
+			}
+		}
+	}
+#endif
 
 	//if ( !( trap->Key_GetCatcher() & KEYCATCH_UI ) ) {
 	//	return;
@@ -10212,6 +10258,21 @@ void UI_MouseEvent( int dx, int dy )
 		Display_MouseMove(NULL, uiInfo.uiDC.cursorx, uiInfo.uiDC.cursory);
 	}
 }
+
+#ifdef __EMSCRIPTEN__
+void UI_WasmSetCursorPos( int x, int y )
+{
+	if ( x < 0 ) x = 0;
+	else if ( x > SCREEN_WIDTH ) x = SCREEN_WIDTH;
+	if ( y < 0 ) y = 0;
+	else if ( y > SCREEN_HEIGHT ) y = SCREEN_HEIGHT;
+	uiInfo.uiDC.cursorx = x;
+	uiInfo.uiDC.cursory = y;
+	if ( Menu_Count() > 0 ) {
+		Display_MouseMove( NULL, uiInfo.uiDC.cursorx, uiInfo.uiDC.cursory );
+	}
+}
+#endif
 
 static void UI_ReadableSize ( char *buf, int bufsize, int value )
 {

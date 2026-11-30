@@ -65,6 +65,61 @@ static qboolean	s_jkDemoSeekHitEof = qfalse;
 extern "C" int JK_DemoSeekToMs( int targetOffsetMs );
 
 #ifdef __EMSCRIPTEN__
+qboolean g_jkForceSendAck = qfalse;
+cvar_t *cl_wasmInterpMargin = NULL;
+cvar_t *cl_wasmSimHz = NULL;
+int g_jkExtrapolatedCount = 0;
+int g_jkCmdDupCount = 0;
+static int g_jkSimHz = 0;
+static int g_jkRenderFps = 0;
+extern qboolean g_jkInComFrame;
+extern qboolean g_jkSkipRenderThisFrame;
+extern int com_frameTime;
+extern void NET_PumpWebPackets( void );
+extern "C" int g_jkCamSimTicks;
+extern "C" void CG_SimTickThirdPersonCamera( int serverTime );
+
+static void CL_WasmRecordTick( qboolean isRender ) {
+	static int s_winStartMs = 0;
+	static int s_simCount = 0;
+	static int s_renderCount = 0;
+	int now = Sys_Milliseconds();
+	if ( !s_winStartMs ) {
+		s_winStartMs = now;
+	}
+	s_simCount++;
+	if ( isRender ) {
+		s_renderCount++;
+	}
+	int elapsed = now - s_winStartMs;
+	if ( elapsed >= 400 ) {
+		g_jkSimHz = ( s_simCount * 1000 + elapsed / 2 ) / elapsed;
+		g_jkRenderFps = ( s_renderCount * 1000 + elapsed / 2 ) / elapsed;
+		if ( cl_wasmSimHz ) {
+			Cvar_SetValue( "cl_wasmSimHz", (float)g_jkSimHz );
+		}
+		s_winStartMs = now;
+		s_simCount = 0;
+		s_renderCount = 0;
+	}
+}
+
+void CL_WasmOnMainLoopFrame( double frameElapsedMs ) {
+	CL_WasmRecordTick( qtrue );
+	int activeLive = ( com_cl_running && com_cl_running->integer && cls.state == CA_ACTIVE && !clc.demoplaying ) ? 1 : 0;
+	int targetMaxFps = com_maxfps ? com_maxfps->integer : 125;
+	EM_ASM({
+		if (typeof window !== 'undefined' && typeof window.__jkOnRenderFrame === 'function') {
+			window.__jkOnRenderFrame($0, $1, $2);
+		}
+	}, activeLive, targetMaxFps, frameElapsedMs);
+}
+
+static int		g_jkActiveDemoId = 0;
+static char		g_jkActiveDemoName[MAX_QPATH] = "";
+static char		g_jkActiveDemoOsPath[MAX_OSPATH] = "";
+static char		g_jkDemoStopReason[32] = "";
+
 EM_JS(void, JK_NotifyDemoCompletedJS, (const char *demoName, int serverTime, int frameCount, int completedCount), {
 	var nameStr = demoName ? UTF8ToString(demoName) : "";
 	if (typeof window !== "undefined") {
@@ -75,6 +130,43 @@ EM_JS(void, JK_NotifyDemoCompletedJS, (const char *demoName, int serverTime, int
 		}
 	}
 });
+
+EM_JS(void, JK_NotifyDemoRecStartedJS, (int recId, const char *demoName, const char *osPath, const char *mapName), {
+	if (typeof window !== "undefined" && typeof window.__jkOnDemoRecStarted === "function") {
+		window.__jkOnDemoRecStarted(
+			recId,
+			demoName ? UTF8ToString(demoName) : "",
+			osPath ? UTF8ToString(osPath) : "",
+			mapName ? UTF8ToString(mapName) : ""
+		);
+	}
+});
+
+EM_JS(void, JK_NotifyDemoRecStoppedJS, (int recId, const char *demoName, const char *osPath, int byteSize, const char *reason), {
+	if (typeof window !== "undefined" && typeof window.__jkOnDemoRecStopped === "function") {
+		window.__jkOnDemoRecStopped(
+			recId,
+			demoName ? UTF8ToString(demoName) : "",
+			osPath ? UTF8ToString(osPath) : "",
+			byteSize,
+			reason ? UTF8ToString(reason) : ""
+		);
+	}
+});
+
+extern "C" const char *JK_DemoGetMapName( void );
+
+static int JK_GetCurrentMapTimeMs( void ) {
+	if ( cls.state != CA_ACTIVE || !cl.snap.valid ) {
+		return 0;
+	}
+	int levelStartTime = 0;
+	if ( cl.gameState.stringOffsets[ CS_LEVEL_START_TIME ] ) {
+		levelStartTime = atoi( cl.gameState.stringData + cl.gameState.stringOffsets[ CS_LEVEL_START_TIME ] );
+	}
+	int mapTimeMs = cl.serverTime - levelStartTime;
+	return mapTimeMs > 0 ? mapTimeMs : 0;
+}
 #endif
 
 cvar_t	*cl_nodelta;
@@ -271,16 +363,50 @@ void CL_StopRecord_f( void ) {
 		return;
 	}
 
+#ifdef __EMSCRIPTEN__
+	int stoppedId = g_jkActiveDemoId;
+	char stoppedName[MAX_QPATH];
+	char stoppedPath[MAX_OSPATH];
+	int finalSize = 0;
+	Q_strncpyz( stoppedName, g_jkActiveDemoName[0] ? g_jkActiveDemoName : clc.demoName, sizeof( stoppedName ) );
+	Q_strncpyz( stoppedPath, g_jkActiveDemoOsPath, sizeof( stoppedPath ) );
+	g_jkActiveDemoName[0] = '\0';
+	g_jkActiveDemoOsPath[0] = '\0';
+#endif
+
 	// finish up
 	len = -1;
 	FS_Write (&len, 4, clc.demofile);
 	FS_Write (&len, 4, clc.demofile);
+#ifdef __EMSCRIPTEN__
+	finalSize = FS_FTell( clc.demofile );
+#endif
 	FS_FCloseFile (clc.demofile);
 	clc.demofile = 0;
 	clc.demorecording = qfalse;
 	clc.spDemoRecording = qfalse;
 	Com_Printf ("Stopped demo.\n");
+
+#ifdef __EMSCRIPTEN__
+	if ( stoppedPath[0] ) {
+		const char *reason = g_jkDemoStopReason[0] ? g_jkDemoStopReason : "stoprecord";
+		g_jkDemoStopReason[0] = '\0';
+		JK_NotifyDemoRecStoppedJS( stoppedId, stoppedName, stoppedPath, finalSize, reason );
+		remove( stoppedPath );
+	}
+	Cvar_Set( "cg_demoData", "" );
+#endif
 }
+
+#ifdef __EMSCRIPTEN__
+void CL_StopRecordWithReason( const char *reason ) {
+	if ( !clc.demorecording ) {
+		return;
+	}
+	Q_strncpyz( g_jkDemoStopReason, ( reason && reason[0] ) ? reason : "stoprecord", sizeof( g_jkDemoStopReason ) );
+	CL_StopRecord_f();
+}
+#endif
 
 /*
 ==================
@@ -429,6 +555,15 @@ void CL_Record_f( void ) {
 	len = LittleLong (buf.cursize);
 	FS_Write (&len, 4, clc.demofile);
 	FS_Write (buf.data, buf.cursize, clc.demofile);
+
+#ifdef __EMSCRIPTEN__
+	FS_Flush( clc.demofile );
+	g_jkActiveDemoId++;
+	Q_strncpyz( g_jkActiveDemoName, clc.demoName, sizeof( g_jkActiveDemoName ) );
+	Q_strncpyz( g_jkActiveDemoOsPath, FS_BuildOSPath( "/tmp/jkdemos", NULL, name ), sizeof( g_jkActiveDemoOsPath ) );
+	g_jkDemoStopReason[0] = '\0';
+	JK_NotifyDemoRecStartedJS( g_jkActiveDemoId, g_jkActiveDemoName, g_jkActiveDemoOsPath, JK_DemoGetMapName() );
+#endif
 
 	// the rest of the demo file will be copied from net messages
 }
@@ -958,7 +1093,11 @@ void CL_ShutdownAll( qboolean shutdownRef ) {
 		CL_CloseAVI();
 
 	if(clc.demorecording)
+#ifdef __EMSCRIPTEN__
+		CL_StopRecordWithReason( "shutdown" );
+#else
 		CL_StopRecord_f();
+#endif
 
 #if 0 //rwwFIXMEFIXME: Disable this before release!!!!!! I am just trying to find a crash bug.
 	//so it doesn't barf on shutdown saying refentities belong to each other
@@ -1128,7 +1267,11 @@ void CL_Disconnect( qboolean showMainMenu ) {
 	Cvar_Set("r_uiFullScreen", "1");
 
 	if ( clc.demorecording ) {
+#ifdef __EMSCRIPTEN__
+		CL_StopRecordWithReason( "disconnect" );
+#else
 		CL_StopRecord_f ();
+#endif
 	}
 
 	if (clc.download) {
@@ -1170,6 +1313,11 @@ void CL_Disconnect( qboolean showMainMenu ) {
 
 	cls.state = CA_DISCONNECTED;
 	g_jkActiveRenderedFrames = 0;
+#ifdef __EMSCRIPTEN__
+	if ( cls.uiStarted && cl_skipMenu && cl_skipMenu->integer ) {
+		CL_ShutdownUI();
+	}
+#endif
 
 	// allow cheats locally
 	Cvar_Set( "sv_cheats", "1" );
@@ -1363,8 +1511,10 @@ void CL_Connect_f( void ) {
 
 	Cvar_Set("ui_singlePlayerActive", "0");
 
+#ifndef __EMSCRIPTEN__
 	// fire a message off to the motd server
 	CL_RequestMotd();
+#endif
 
 	// clear any previous "server full" type messages
 	clc.serverMessage[0] = 0;
@@ -1498,6 +1648,13 @@ CL_SendPureChecksums
 void CL_SendPureChecksums( void ) {
 	char cMsg[MAX_INFO_VALUE];
 
+#ifdef __EMSCRIPTEN__
+	// Even when main UI menus are bypassed, mark UI pak as referenced for sv_pure 1 verification
+	if ( !cls.uiStarted ) {
+		FS_FindPureDLL( "ui" );
+	}
+#endif
+
 	// if we are pure we need to send back a command with our referenced pk3 checksums
 	Com_sprintf(cMsg, sizeof(cMsg), "cp %s", FS_ReferencedPakPureChecksums());
 
@@ -1531,7 +1688,11 @@ void CL_Vid_Restart_f( void ) {
 	}
 
 	if(clc.demorecording)
+#ifdef __EMSCRIPTEN__
+		CL_StopRecordWithReason( "shutdown" );
+#else
 		CL_StopRecord_f();
+#endif
 
 	//rww - sort of nasty, but when a user selects a mod
 	//from the menu all it does is a vid_restart, so we
@@ -2539,7 +2700,11 @@ void CL_Frame ( int msec ) {
 									//	of course this still doesn't work for menus...
 
 	if ( cls.state == CA_DISCONNECTED && !( Key_GetCatcher( ) & KEYCATCH_UI )
-		&& !com_sv_running->integer && cls.uiStarted ) {
+		&& !com_sv_running->integer && cls.uiStarted
+#ifdef __EMSCRIPTEN__
+		&& (!cl_skipMenu || !cl_skipMenu->integer)
+#endif
+	) {
 		// if disconnected, bring up the menu
 		S_StopAllSounds();
 		UIVM_SetActiveMenu( UIMENU_MAIN );
@@ -2597,6 +2762,15 @@ void CL_Frame ( int msec ) {
 
 	// decide on the serverTime to render
 	CL_SetCGameTime();
+
+#ifdef __EMSCRIPTEN__
+	if ( g_jkSkipRenderThisFrame ) {
+		if ( cls.state == CA_ACTIVE && !clc.demoplaying && cls.cgameStarted ) {
+			CG_SimTickThirdPersonCamera( cl.serverTime );
+		}
+		return;
+	}
+#endif
 
 	// update the screen
 	SCR_UpdateScreen();
@@ -3148,6 +3322,8 @@ void CL_Init( void ) {
 #ifdef __EMSCRIPTEN__
 	cl_skipMenu = Cvar_Get ("cl_skipMenu", "1", CVAR_ARCHIVE_ND, "Skip main menu load and boot directly into demo" );
 	ui_bypassMainMenuLoad = Cvar_Get ("ui_bypassMainMenuLoad", "1", CVAR_INTERNAL, "Bypass main menu UI load" );
+	cl_wasmInterpMargin = Cvar_Get ("cl_wasmInterpMargin", "12", CVAR_ARCHIVE_ND, "Snapshot interpolation cushion in ms for WebTransport jitter (0-40)" );
+	cl_wasmSimHz = Cvar_Get ("cl_wasmSimHz", "0", CVAR_TEMP, "Measured decoupled simulation tick rate in Hz" );
 #else
 	cl_skipMenu = Cvar_Get ("cl_skipMenu", "0", CVAR_ARCHIVE_ND, "Skip main menu load and boot directly into demo" );
 	ui_bypassMainMenuLoad = Cvar_Get ("ui_bypassMainMenuLoad", "0", CVAR_INTERNAL, "Bypass main menu UI load" );
@@ -3171,7 +3347,14 @@ void CL_Init( void ) {
 	cl_packetdup = Cvar_Get ("cl_packetdup", "1", CVAR_ARCHIVE_ND );
 
 	cl_run = Cvar_Get ("cl_run", "1", CVAR_ARCHIVE_ND, "Always run");
+#ifdef __EMSCRIPTEN__
+	// Browser Pointer Lock unadjustedMovement delivers raw counts without OS
+	// pointer scaling/acceleration; start at a more comfortable default while
+	// still preserving any user-saved sensitivity from openjk.cfg.
+	cl_sensitivity = Cvar_Get ("sensitivity", "8", CVAR_ARCHIVE, "Mouse sensitivity value");
+#else
 	cl_sensitivity = Cvar_Get ("sensitivity", "5", CVAR_ARCHIVE, "Mouse sensitivity value");
+#endif
 	cl_mouseAccel = Cvar_Get ("cl_mouseAccel", "0", CVAR_ARCHIVE_ND, "Mouse acceleration value");
 	cl_freelook = Cvar_Get( "cl_freelook", "1", CVAR_ARCHIVE_ND, "Mouse look" );
 
@@ -3216,7 +3399,11 @@ void CL_Init( void ) {
 
 	cl_lanForcePackets = Cvar_Get ("cl_lanForcePackets", "1", CVAR_ARCHIVE_ND);
 
+#ifdef __EMSCRIPTEN__
+	cl_drawRecording = Cvar_Get("cl_drawRecording", "0", CVAR_ARCHIVE);
+#else
 	cl_drawRecording = Cvar_Get("cl_drawRecording", "1", CVAR_ARCHIVE);
+#endif
 
 	// enable the ja_guid player identifier in userinfo by default in OpenJK
 	cl_enableGuid = Cvar_Get("cl_enableGuid", "1", CVAR_ARCHIVE_ND, "Enable GUID userinfo identifier" );
@@ -4718,6 +4905,7 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoGetPk3RangeRequests( void ) {
 
 #ifdef __EMSCRIPTEN__
 extern "C" void R_UpdateVideoSize( int width, int height );
+extern "C" void WIN_Resize( int width, int height );
 #endif
 
 EMSCRIPTEN_KEEPALIVE int JK_DemoResizeViewport( int width, int height ) {
@@ -4734,6 +4922,7 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoResizeViewport( int width, int height ) {
 		cls.glconfig.vidHeight = height;
 
 #ifdef __EMSCRIPTEN__
+		WIN_Resize( width, height );
 		R_UpdateVideoSize( width, height );
 #endif
 
@@ -5049,5 +5238,348 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoGetServerTimeMs( void ) {
 	return JK_DemoGetServerTime();
 }
 
+EMSCRIPTEN_KEEPALIVE int JK_ConnectServer( const char *address ) {
+	if ( !address || !address[0] ) {
+		return 0;
+	}
+	if ( strchr( address, ';' ) || strchr( address, '\n' ) || strchr( address, '\r' ) || strchr( address, '"' ) ) {
+		return 0;
+	}
+	Cbuf_AddText( va( "connect \"%s\"\n", address ) );
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_Disconnect( void ) {
+	Cbuf_AddText( "disconnect\n" );
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_ClearKeyStates( void ) {
+	Key_ClearStates();
+#ifdef __EMSCRIPTEN__
+	CL_TouchReset();
+	CL_WasmMouseReset();
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_MouseDelta( float dx, float dy ) {
+#ifdef __EMSCRIPTEN__
+	CL_WasmMouseDelta( dx, dy );
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE const char *JK_GetInputDebugJSON( void ) {
+	static char s_inDebug[512];
+	usercmd_t lastCmd;
+	Com_Memset( &lastCmd, 0, sizeof( lastCmd ) );
+	if ( cl.cmdNumber > 0 ) {
+		lastCmd = cl.cmds[ cl.cmdNumber & CMD_MASK ];
+	}
+	extern unsigned frame_msec;
+	Com_sprintf(
+		s_inDebug,
+		sizeof( s_inDebug ),
+		"{\"yaw\":%.5f,\"pitch\":%.5f,\"sens\":%.3f,\"mYaw\":%.5f,\"mPitch\":%.5f,"
+		"\"mFilter\":%d,\"cgameSens\":%.4f,\"cmdNum\":%d,\"frameMsec\":%u,"
+		"\"forward\":%d,\"right\":%d,\"up\":%d,\"buttons\":%d,\"cmdYaw\":%d}",
+		cl.viewangles[YAW],
+		cl.viewangles[PITCH],
+		cl_sensitivity ? cl_sensitivity->value : 0.0f,
+		m_yaw ? m_yaw->value : 0.0f,
+		m_pitch ? m_pitch->value : 0.0f,
+		m_filter ? m_filter->integer : 0,
+		cl.cgameSensitivity,
+		cl.cmdNumber,
+		frame_msec,
+		(int)lastCmd.forwardmove,
+		(int)lastCmd.rightmove,
+		(int)lastCmd.upmove,
+		(int)lastCmd.buttons,
+		(int)lastCmd.angles[YAW]
+	);
+	return s_inDebug;
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_TouchMove( float forward, float right ) {
+#ifdef __EMSCRIPTEN__
+	CL_TouchMove( forward, right );
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_TouchLook( float dx, float dy ) {
+#ifdef __EMSCRIPTEN__
+	CL_TouchLook( dx, dy );
+#endif
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_TouchReset( void ) {
+#ifdef __EMSCRIPTEN__
+	CL_TouchReset();
+#endif
+}
+
+void UI_WasmSetCursorPos( int x, int y );
+
+EMSCRIPTEN_KEEPALIVE int JK_ToggleInGameMenu( void ) {
+	if ( cls.state != CA_ACTIVE || clc.demoplaying ) {
+		return 0;
+	}
+	if ( Key_GetCatcher() & KEYCATCH_UI ) {
+		if ( cls.uiStarted ) {
+			UIVM_SetActiveMenu( UIMENU_NONE );
+		}
+		Key_SetCatcher( Key_GetCatcher() & ~KEYCATCH_UI );
+		Cvar_Set( "cl_paused", "0" );
+		Key_ClearStates();
+		return 0;
+	}
+	Key_ClearStates();
+	CL_TouchReset();
+	if ( !cls.uiStarted ) {
+		cls.uiStarted = qtrue;
+		CL_InitUI();
+	}
+	if ( cls.uiStarted ) {
+		UIVM_SetActiveMenu( UIMENU_INGAME );
+	}
+	return ( Key_GetCatcher() & KEYCATCH_UI ) ? 1 : 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_UISendEscape( void ) {
+	if ( !cls.uiStarted || !( Key_GetCatcher() & KEYCATCH_UI ) ) {
+		return 0;
+	}
+	UIVM_KeyEvent( A_ESCAPE, qtrue );
+	UIVM_KeyEvent( A_ESCAPE, qfalse );
+	return ( Key_GetCatcher() & KEYCATCH_UI ) ? 1 : 0;
+}
+
+static void JK_MapNormToUICoords( float normX, float normY, int *outX, int *outY ) {
+	float virtualW = 640.0f;
+	float bias = 0.0f;
+	if ( Cvar_VariableIntegerValue( "r_wideUI" ) && cls.glconfig.vidHeight > 0 &&
+		cls.glconfig.vidWidth * 480 > cls.glconfig.vidHeight * 640 ) {
+		virtualW = 480.0f * (float)cls.glconfig.vidWidth / (float)cls.glconfig.vidHeight;
+		bias = ( virtualW - 640.0f ) * 0.5f;
+	}
+	float fx = normX * virtualW - bias;
+	float fy = normY * 480.0f;
+	if ( fx < 0.0f ) fx = 0.0f;
+	if ( fx > 640.0f ) fx = 640.0f;
+	if ( fy < 0.0f ) fy = 0.0f;
+	if ( fy > 480.0f ) fy = 480.0f;
+	*outX = (int)( fx + 0.5f );
+	*outY = (int)( fy + 0.5f );
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_UIPointerMove( float normX, float normY ) {
+	if ( !cls.uiStarted || !( Key_GetCatcher() & KEYCATCH_UI ) ) {
+		return;
+	}
+	int x, y;
+	JK_MapNormToUICoords( normX, normY, &x, &y );
+	UI_WasmSetCursorPos( x, y );
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_UIPointerButton( float normX, float normY, int down ) {
+	if ( !cls.uiStarted || !( Key_GetCatcher() & KEYCATCH_UI ) ) {
+		return;
+	}
+	int x, y;
+	JK_MapNormToUICoords( normX, normY, &x, &y );
+	UI_WasmSetCursorPos( x, y );
+	UIVM_KeyEvent( A_MOUSE1, down ? qtrue : qfalse );
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_GetClientPing( void ) {
+	if ( cls.state != CA_ACTIVE || !cl.snap.valid ) {
+		return -1;
+	}
+	return cl.snap.ping;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_GetClientNum( void ) {
+	if ( cls.state < CA_LOADING ) {
+		return -1;
+	}
+	return clc.clientNum;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_IsPointerLockWanted( void ) {
+	return ( cls.state == CA_ACTIVE && !clc.demoplaying && Key_GetCatcher() == 0 ) ? 1 : 0;
+}
+
+static void JK_JsonEscape( const char *src, char *dst, size_t dstSize ) {
+	size_t out = 0;
+	if ( !dst || dstSize == 0 ) return;
+	if ( !src ) {
+		dst[0] = '\0';
+		return;
+	}
+	for ( const char *p = src; *p && out + 2 < dstSize; p++ ) {
+		unsigned char c = (unsigned char)*p;
+		if ( c == '"' || c == '\\' ) {
+			dst[out++] = '\\';
+			dst[out++] = (char)c;
+		} else if ( c == '\n' ) {
+			dst[out++] = '\\';
+			dst[out++] = 'n';
+		} else if ( c == '\r' ) {
+			dst[out++] = '\\';
+			dst[out++] = 'r';
+		} else if ( c < 0x20 ) {
+			dst[out++] = ' ';
+		} else {
+			dst[out++] = (char)c;
+		}
+	}
+	dst[out] = '\0';
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_NetPumpNow( void ) {
+	// Legacy no-op: packet arrival no longer runs out-of-band Com_Frame() ticks,
+	// which inverted CL_SendCmd/CL_SetCGameTime order and broke interpolation.
+	return 0;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_RunSimTick( int minMsec ) {
+	if ( g_jkInComFrame || !com_cl_running || !com_cl_running->integer || clc.demoplaying || cls.state != CA_ACTIVE ) {
+		return 0;
+	}
+	int guardMs = minMsec < 2 ? 2 : ( minMsec > 33 ? 33 : minMsec );
+	int now = Sys_Milliseconds();
+	if ( now - com_frameTime < guardMs ) {
+		return 0;
+	}
+	struct SimTickGuard {
+		~SimTickGuard() {
+			g_jkSkipRenderThisFrame = qfalse;
+		}
+	} guard;
+
+	g_jkSkipRenderThisFrame = qtrue;
+	Com_Frame();
+	CL_WasmRecordTick( qfalse );
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoRecFlush( void ) {
+	if ( !clc.demorecording || !clc.demofile ) {
+		return 0;
+	}
+	FS_Flush( clc.demofile );
+	return FS_FTell( clc.demofile );
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoRecStop( const char *reason ) {
+	if ( !clc.demorecording ) {
+		return 0;
+	}
+	CL_StopRecordWithReason( reason ? reason : "manual" );
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_DemoRecMark( void ) {
+	if ( !clc.demorecording || !clc.demofile ) {
+		return -1;
+	}
+	int mapTimeMs = JK_GetCurrentMapTimeMs();
+	int mins = mapTimeMs / 60000;
+	int secs = ( mapTimeMs / 1000 ) % 60;
+	const char *prev = Cvar_VariableString( "cg_demoData" );
+	char updated[MAX_STRING_CHARS];
+	if ( prev && prev[0] ) {
+		Com_sprintf( updated, sizeof( updated ), "%s,%02d%02d", prev, mins, secs );
+	} else {
+		Com_sprintf( updated, sizeof( updated ), "%02d%02d", mins, secs );
+	}
+	Cvar_Set( "cg_demoData", updated );
+	FS_Flush( clc.demofile );
+	return mapTimeMs;
+}
+
+EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
+	static char s_liveJson[2048];
+	char escServer[256];
+	char escMap[128];
+	char escErr[256];
+	char escSrvMsg[256];
+	char escDemoRec[192];
+	const char *mapName = JK_DemoGetMapName();
+	const char *errMsg = Cvar_VariableString( "com_errorMessage" );
+	int mapTimeMs = JK_GetCurrentMapTimeMs();
+	int inIntermission = ( cls.state == CA_ACTIVE && cl.snap.valid && cl.snap.ps.pm_type == PM_INTERMISSION ) ? 1 : 0;
+	int demoRecBytes = ( clc.demorecording && clc.demofile ) ? FS_FTell( clc.demofile ) : 0;
+	int autoDemoEnabled = Cvar_VariableIntegerValue( "cg_noAutoDemo" ) ? 0 : 1;
+
+	JK_JsonEscape( cls.servername, escServer, sizeof( escServer ) );
+	JK_JsonEscape( mapName, escMap, sizeof( escMap ) );
+	JK_JsonEscape( errMsg, escErr, sizeof( escErr ) );
+	JK_JsonEscape( clc.serverMessage, escSrvMsg, sizeof( escSrvMsg ) );
+	JK_JsonEscape( clc.demorecording ? ( g_jkActiveDemoName[0] ? g_jkActiveDemoName : clc.demoName ) : "", escDemoRec, sizeof( escDemoRec ) );
+
+	Com_sprintf(
+		s_liveJson,
+		sizeof( s_liveJson ),
+		"{\"state\":%d,\"demoplaying\":%d,\"servername\":\"%s\",\"mapname\":\"%s\","
+		"\"ping\":%d,\"serverPing\":%d,\"clientNum\":%d,\"serverTime\":%d,\"snapValid\":%d,"
+		"\"snapServerTime\":%d,\"serverTimeDelta\":%d,\"extrapolatedCount\":%d,\"cmdDupCount\":%d,"
+		"\"simHz\":%d,\"renderFps\":%d,\"comMaxfps\":%d,\"interpMargin\":%d,\"camSimTicks\":%d,"
+		"\"pure\":%d,\"keyCatcher\":%d,\"connectPacketCount\":%d,"
+		"\"serverMessage\":\"%s\",\"errorMessage\":\"%s\",\"frameCount\":%d,"
+		"\"gamma\":%.3f,\"wideUI\":%d,\"drawFog\":%d,"
+		"\"mapTimeMs\":%d,\"intermission\":%d,\"demoRecording\":%d,"
+		"\"demoRecId\":%d,\"demoRecName\":\"%s\",\"demoRecBytes\":%d,\"autoDemo\":%d}",
+		(int)cls.state,
+		clc.demoplaying ? 1 : 0,
+		escServer,
+		escMap,
+		( cls.state == CA_ACTIVE && cl.snap.valid ) ? cl.snap.ping : -1,
+		( cls.state == CA_ACTIVE && cl.snap.valid ) ? cl.snap.ps.ping : -1,
+		( cls.state >= CA_LOADING ) ? clc.clientNum : -1,
+		cl.serverTime,
+		cl.snap.valid ? 1 : 0,
+		cl.snap.valid ? cl.snap.serverTime : 0,
+		cl.serverTimeDelta,
+		g_jkExtrapolatedCount,
+		g_jkCmdDupCount,
+		g_jkSimHz,
+		g_jkRenderFps,
+		com_maxfps ? com_maxfps->integer : 125,
+		cl_wasmInterpMargin ? Com_Clampi( 0, 40, cl_wasmInterpMargin->integer ) : 12,
+		g_jkCamSimTicks,
+		cl_connectedToPureServer ? 1 : 0,
+		Key_GetCatcher(),
+		clc.connectPacketCount,
+		escSrvMsg,
+		escErr,
+		(int)cls.framecount,
+		Cvar_VariableValue( "r_gamma" ),
+		Cvar_VariableIntegerValue( "r_wideUI" ),
+		Cvar_VariableIntegerValue( "r_drawfog" ),
+		mapTimeMs,
+		inIntermission,
+		clc.demorecording ? 1 : 0,
+		clc.demorecording ? g_jkActiveDemoId : 0,
+		escDemoRec,
+		demoRecBytes,
+		autoDemoEnabled
+	);
+	return s_liveJson;
+}
+
 } // extern "C"
+
+#ifdef __EMSCRIPTEN__
+void CL_WasmQuitToMenu( void ) {
+	CL_TouchReset();
+	CL_Disconnect( qtrue );
+	Key_ClearStates();
+	Key_SetCatcher( 0 );
+	EM_ASM({
+		if (typeof window.__jkOnQuitRequested === 'function') {
+			window.__jkOnQuitRequested();
+		}
+	});
+}
+#endif
 

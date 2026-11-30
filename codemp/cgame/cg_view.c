@@ -436,6 +436,26 @@ static void CG_ResetThirdPersonViewDamp(void)
 	cameraStiffFactor = 0.0f;
 }
 
+void CG_ClearThirdPersonDamp(void)
+{//workaround for camera jerk when clearing camera damp vectors, should probably be refactored into, if not fixed in the actual ThirdPersonDamp code
+	vec3_t oldLoc, oldTarget;
+	if (!cg.snap)
+		return;
+
+	if (cl_paused.integer)
+		return;
+
+	VectorCopy(cameraIdealLoc, oldLoc);
+	VectorCopy(cameraIdealTarget, oldTarget);
+
+	CG_ResetThirdPersonViewDamp();
+
+	VectorCopy(oldLoc, cameraIdealLoc);
+	VectorCopy(oldTarget, cameraIdealTarget);
+
+	cameraLastFrame = cg.predictedPlayerState.commandTime;
+}
+
 // This is called every frame.
 static void CG_UpdateThirdPersonTargetDamp(void)
 {
@@ -452,7 +472,7 @@ static void CG_UpdateThirdPersonTargetDamp(void)
 	{//hyperspacing, no damp
 		VectorCopy(cameraIdealTarget, cameraCurTarget);
 	}
-	else if (cg_thirdPersonTargetDamp.value>=1.0||cg.thisFrameTeleport||cg.predictedPlayerState.m_iVehicleNum)
+	else if (cg_thirdPersonTargetDamp.value>=1.0f||cg.thisFrameTeleport||cg.predictedPlayerState.m_iVehicleNum||cg_strafeHelper.integer & (1<<0)||cg_strafeHelper.integer & (1<<1)||cg_strafeHelper.integer & (1<<2)||cg_strafeHelper.integer & (1<<3)||cg_strafeHelper.integer & (1<<13))
 	{	// No damping.
 		VectorCopy(cameraIdealTarget, cameraCurTarget);
 	}
@@ -517,13 +537,13 @@ static void CG_UpdateThirdPersonCameraDamp(void)
 		float pitch;
 		float dFactor;
 
-		if (!cg.predictedPlayerState.m_iVehicleNum)
+		if (cg.predictedPlayerState.m_iVehicleNum||cg_strafeHelper.integer & (1<<0)||cg_strafeHelper.integer & (1<<1)||cg_strafeHelper.integer & (1<<2)||cg_strafeHelper.integer & (1<<3)||cg_strafeHelper.integer & (1<<13))
 		{
-			dFactor = cg_thirdPersonCameraDamp.value;
+			dFactor = 1.0f;
 		}
 		else
 		{
-			dFactor = 1.0f;
+			dFactor = cg_thirdPersonCameraDamp.value;
 		}
 
 		// Note that the camera pitch has already been capped off to 89.
@@ -812,8 +832,10 @@ static void CG_OffsetThirdPersonView( void )
 	else*/
 	{
 		vectoangles(diff, cg.refdef.viewangles);
-		cg.refdef.viewangles[PITCH] += sinf((float)cg.time * 0.0045f) * 0.35f;
-		cg.refdef.viewangles[YAW] += cosf((float)cg.time * 0.0033f) * 0.35f;
+		if (cg.demoPlayback) {
+			cg.refdef.viewangles[PITCH] += sinf((float)cg.time * 0.0045f) * 0.35f;
+			cg.refdef.viewangles[YAW] += cosf((float)cg.time * 0.0033f) * 0.35f;
+		}
 	}
 
 	// Temp: just move the camera to the side a bit
@@ -1027,7 +1049,7 @@ static void CG_OffsetFirstPersonView( void ) {
 	if (cg.bobcycle & 1)
 		delta = -delta;
 	angles[ROLL] += delta;
-	if (cg.xyspeed < 5.0f) {
+	if (cg.demoPlayback && cg.xyspeed < 5.0f) {
 		angles[PITCH] += sinf((float)cg.time * 0.0045f) * 0.35f;
 		angles[YAW] += cosf((float)cg.time * 0.0033f) * 0.35f;
 	}
@@ -1169,10 +1191,10 @@ static int CG_CalcFov( void ) {
 	{
 		cgFov = 1;
 	}
-	if (cgFov > 130)
+	/*if (cgFov > 130)
 	{
 		cgFov = 130;
-	}
+	}*/
 
 	if ( cg.predictedPlayerState.pm_type == PM_INTERMISSION ) {
 		// if in intermission, use a fixed value
@@ -1186,9 +1208,9 @@ static int CG_CalcFov( void ) {
 			fov_x = cgFov;
 			if ( fov_x < 1 ) {
 				fov_x = 1;
-			} else if ( fov_x > 160 ) {
+			}/* else if ( fov_x > 160 ) {
 				fov_x = 160;
-			}
+			}*/
 		}
 
 		if (cg.predictedPlayerState.zoomMode == 2)
@@ -1670,6 +1692,94 @@ static int CG_CalcViewValues( void ) {
 	// field of view
 	return CG_CalcFov();
 }
+
+#ifdef __EMSCRIPTEN__
+int g_jkCamSimTicks = 0;
+
+/*
+===============
+CG_SimTickThirdPersonCamera
+
+Advances 3rd-person camera damping and yaw stiffness at the decoupled
+simulation tick rate (e.g., 120-125 Hz) between display rAF render frames,
+without touching cg.oldTime, cg.frametime, cg.clientFrame, or triggering
+duplicate predicted events.
+===============
+*/
+void CG_SimTickThirdPersonCamera( int serverTime ) {
+	int cmdNum;
+	usercmd_t latestCmd;
+	playerState_t simPs;
+	vec3_t simOrg;
+	vec3_t savedOrg, savedAng;
+	matrix3_t savedAxis;
+	int savedTime;
+	float dt;
+
+	if ( !cg.snap || ( cg.snap->snapFlags & SNAPFLAG_NOT_ACTIVE ) ) {
+		return;
+	}
+	if ( cg.infoScreenText[0] != 0 || cg.demoPlayback || cg.clientFrame <= 2 || !cg.renderingThirdPerson ) {
+		return;
+	}
+	if ( serverTime <= cameraLastFrame || ( serverTime - cameraLastFrame ) > 250 ) {
+		return;
+	}
+	if ( cg.snap->ps.stats[STAT_HEALTH] <= 0 ||
+		cg.predictedPlayerState.pm_type == PM_INTERMISSION ||
+		cg.predictedPlayerState.pm_type == PM_SPECTATOR ||
+		cg.snap->ps.persistant[PERS_TEAM] == TEAM_SPECTATOR ) {
+		return;
+	}
+	if ( ( cg.snap->ps.weapon == WP_EMPLACED_GUN && cg.snap->ps.emplacedIndex ) ||
+		cg.predictedPlayerState.m_iVehicleNum ||
+		CG_CheckPassengerTurretView() ||
+		( cg_thirdPersonSpecialCam.integer && BG_SaberInSpecial( cg.snap->ps.saberMove ) ) ) {
+		return;
+	}
+
+	cmdNum = trap->GetCurrentCmdNumber();
+	if ( cmdNum <= 0 || !trap->GetUserCmd( cmdNum, &latestCmd ) ) {
+		return;
+	}
+
+	simPs = cg.predictedPlayerState;
+	PM_UpdateViewAngles( &simPs, &latestCmd );
+
+	VectorCopy( cg.predictedPlayerState.origin, simOrg );
+	dt = (float)( serverTime - cg.predictedPlayerState.commandTime ) * 0.001f;
+	if ( dt > 0.0f ) {
+		if ( dt > 0.05f ) {
+			dt = 0.05f;
+		}
+		VectorMA( simOrg, dt, cg.predictedPlayerState.velocity, simOrg );
+	}
+	if ( cg_errorDecay.value > 0.0f && cg.predictedErrorTime ) {
+		int t = serverTime - cg.predictedErrorTime;
+		float f = ( cg_errorDecay.value - t ) / cg_errorDecay.value;
+		if ( f > 0.0f && f < 1.0f ) {
+			VectorMA( simOrg, f, cg.predictedError, simOrg );
+		}
+	}
+
+	savedTime = cg.time;
+	VectorCopy( cg.refdef.vieworg, savedOrg );
+	VectorCopy( cg.refdef.viewangles, savedAng );
+	memcpy( savedAxis, cg.refdef.viewaxis, sizeof( savedAxis ) );
+
+	cg.time = serverTime;
+	VectorCopy( simOrg, cg.refdef.vieworg );
+	VectorCopy( simPs.viewangles, cg.refdef.viewangles );
+
+	CG_OffsetThirdPersonView();
+	g_jkCamSimTicks++;
+
+	cg.time = savedTime;
+	VectorCopy( savedOrg, cg.refdef.vieworg );
+	VectorCopy( savedAng, cg.refdef.viewangles );
+	memcpy( cg.refdef.viewaxis, savedAxis, sizeof( savedAxis ) );
+}
+#endif
 
 
 /*
@@ -2432,6 +2542,7 @@ extern qboolean cgQueueLoad;
 extern void CG_ActualLoadDeferredPlayers( void );
 
 static int cg_siegeClassIndex = -2;
+vec3_t	deathloc;
 
 void CG_DrawActiveFrame( int serverTime, stereoFrame_t stereoView, qboolean demoPlayback ) {
 	int		inwater;
@@ -2539,6 +2650,17 @@ void CG_DrawActiveFrame( int serverTime, stereoFrame_t stereoView, qboolean demo
 #endif
 		CG_DrawInformation();
 		return;
+	}
+	
+	if( cg_fixDemoScores.integer && cg.scoresRequestTime + 2000 < serverTime )
+	{
+		cg.scoresRequestTime = serverTime;
+		trap->SendClientCommand( "score" );
+	}
+	
+	if( cg.snap->ps.stats[STAT_HEALTH] <= 0 )
+	{
+		VectorCopy( cg.snap->ps.origin, deathloc );
 	}
 
 	// let the client system know what our weapon and zoom settings are
@@ -2762,5 +2884,7 @@ void CG_DrawActiveFrame( int serverTime, stereoFrame_t stereoView, qboolean demo
 	if ( cg_stats.integer ) {
 		trap->Print( "cg.clientFrame:%i\n", cg.clientFrame );
 	}
+	
+	//CG_Printf("%d %d\n", cg_entities[cg.snap->ps.clientNum].currentState.legsAnim, cg_entities[cg.snap->ps.clientNum].currentState.torsoAnim );
 }
 

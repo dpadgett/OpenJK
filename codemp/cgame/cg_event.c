@@ -791,7 +791,11 @@ const char *CG_TeamName(int team)
 	if (team==TEAM_RED)
 		return "RED";
 	else if (team==TEAM_BLUE)
+#ifdef TEAM_GREEN
+		return "GREEN";
+#else
 		return "BLUE";
+#endif
 	else if (team==TEAM_SPECTATOR)
 		return "SPECTATOR";
 	return "FREE";
@@ -1923,6 +1927,10 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 			if ( es->number == cg.snap->ps.clientNum ) {
 				CG_ItemPickup( index );
 			}
+
+			if ( item->giType == IT_POWERUP && cg_entities[es->eventParm].currentState.modelindex2 != 1 ) {
+				cg.powerupRespawnTime[item->giTag] = (cg.snap->serverTime - cgs.levelStartTime) + 120 * 1000;
+			}
 		}
 		break;
 
@@ -2447,19 +2455,22 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 		if ( !cg_weapons[WP_DISRUPTOR].registered ) {
 			CG_RegisterWeapon( WP_DISRUPTOR );
 		}
-		if (cent->currentState.eventParm != cg.snap->ps.clientNum ||
-			cg.renderingThirdPerson)
+		if (cent->currentState.eventParm != cg.snap->ps.clientNum)
 		{ //h4q3ry
 			CG_GetClientWeaponMuzzleBoltPoint(cent->currentState.eventParm, cent->currentState.origin2);
+			FX_DisruptorMainShot( cent->currentState.origin2, cent->lerpOrigin );
 		}
-		else
+		else if (strchr(nm_flags.string, 'u') == NULL || strstr( CG_ConfigString( CS_SERVERFEATURELIST ), "unlg ") == NULL || (cg.snap->ps.pm_flags & PMF_FOLLOW) || cg.demoPlayback)
 		{
-			if (cg.lastFPFlashPoint[0] ||cg.lastFPFlashPoint[1] || cg.lastFPFlashPoint[2])
+			if (cg.renderingThirdPerson) {
+				CG_GetClientWeaponMuzzleBoltPoint(cent->currentState.eventParm, cent->currentState.origin2);
+			}
+			else if (cg.lastFPFlashPoint[0] || cg.lastFPFlashPoint[1] || cg.lastFPFlashPoint[2])
 			{ //get the position of the muzzle flash for the first person weapon model from the last frame
 				VectorCopy(cg.lastFPFlashPoint, cent->currentState.origin2);
 			}
+			FX_DisruptorMainShot( cent->currentState.origin2, cent->lerpOrigin );
 		}
-		FX_DisruptorMainShot( cent->currentState.origin2, cent->lerpOrigin );
 		break;
 
 	case EV_DISRUPTOR_SNIPER_SHOT:
@@ -2467,19 +2478,22 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 		if ( !cg_weapons[WP_DISRUPTOR].registered ) {
 			CG_RegisterWeapon( WP_DISRUPTOR );
 		}
-		if (cent->currentState.eventParm != cg.snap->ps.clientNum ||
-			cg.renderingThirdPerson)
+		if (cent->currentState.eventParm != cg.snap->ps.clientNum)
 		{ //h4q3ry
 			CG_GetClientWeaponMuzzleBoltPoint(cent->currentState.eventParm, cent->currentState.origin2);
+			FX_DisruptorAltShot( cent->currentState.origin2, cent->lerpOrigin, cent->currentState.shouldtarget );
 		}
-		else
+		else if (strchr(nm_flags.string, 'u') == NULL || strstr( CG_ConfigString( CS_SERVERFEATURELIST ), "unlg ") == NULL || (cg.snap->ps.pm_flags & PMF_FOLLOW) || cg.demoPlayback)
 		{
-			if (cg.lastFPFlashPoint[0] ||cg.lastFPFlashPoint[1] || cg.lastFPFlashPoint[2])
+			if (cg.renderingThirdPerson) {
+				CG_GetClientWeaponMuzzleBoltPoint(cent->currentState.eventParm, cent->currentState.origin2);
+			}
+			else if (cg.lastFPFlashPoint[0] || cg.lastFPFlashPoint[1] || cg.lastFPFlashPoint[2])
 			{ //get the position of the muzzle flash for the first person weapon model from the last frame
 				VectorCopy(cg.lastFPFlashPoint, cent->currentState.origin2);
 			}
+			FX_DisruptorAltShot( cent->currentState.origin2, cent->lerpOrigin, cent->currentState.shouldtarget );
 		}
-		FX_DisruptorAltShot( cent->currentState.origin2, cent->lerpOrigin, cent->currentState.shouldtarget );
 		break;
 
 	case EV_DISRUPTOR_SNIPER_MISS:
@@ -2874,6 +2888,7 @@ void CG_EntityEvent( centity_t *cent, vec3_t position ) {
 	//
 	case EV_CONC_ALT_IMPACT:
 		DEBUGNAME("EV_CONC_ALT_IMPACT");
+		if (es->owner != cg.clientNum || strchr(nm_flags.string, 'u') == NULL || strstr( CG_ConfigString( CS_SERVERFEATURELIST ), "unlg ") == NULL || (cg.snap->ps.pm_flags & PMF_FOLLOW) || cg.demoPlayback)
 		{
 			float dist;
 			float shotDist = VectorNormalize(es->angles);

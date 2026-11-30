@@ -20,6 +20,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 */
 
 #include <SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include "qcommon/qcommon.h"
 #include "qcommon/q_shared.h"
 #include "client/client.h"
@@ -819,6 +822,38 @@ IN_ProcessEvents
 ===============
 */
 void SNDDMA_Activate( qboolean activate );
+
+#ifdef __EMSCRIPTEN__
+EM_JS( int, wasm_js_take_desktop_mouse, ( float *outDx, float *outDy ), {
+	if (typeof window !== 'undefined' && typeof window.__jkTakeDesktopMouse === 'function') {
+		var d = window.__jkTakeDesktopMouse();
+		if (d && (d.dx !== 0 || d.dy !== 0)) {
+			HEAPF32[outDx >> 2] = d.dx;
+			HEAPF32[outDy >> 2] = d.dy;
+			return 1;
+		}
+	}
+	return 0;
+});
+
+static int IN_ComputeEventTimeMs( Uint32 sdlTimestamp, qboolean isPress )
+{
+	int nowMs = Sys_Milliseconds();
+	Uint32 sdlNow = SDL_GetTicks();
+	int evTime = nowMs;
+	if ( sdlTimestamp > 0 && sdlNow >= sdlTimestamp ) {
+		Uint32 age = sdlNow - sdlTimestamp;
+		if ( age < 200 ) {
+			evTime = nowMs - (int)age;
+		}
+	}
+	if ( isPress && evTime >= nowMs && nowMs > 1 ) {
+		evTime = nowMs - 1;
+	}
+	return evTime;
+}
+#endif
+
 static void IN_ProcessEvents( void )
 {
 	SDL_Event e;
@@ -828,14 +863,29 @@ static void IN_ProcessEvents( void )
 	if( !SDL_WasInit( SDL_INIT_VIDEO ) )
 			return;
 
+#ifdef __EMSCRIPTEN__
+	{
+		float ddx = 0.0f, ddy = 0.0f;
+		if ( wasm_js_take_desktop_mouse( &ddx, &ddy ) ) {
+			CL_WasmMouseDelta( ddx, ddy );
+		}
+	}
+#endif
+
 	while( SDL_PollEvent( &e ) )
 	{
 		switch( e.type )
 		{
 			case SDL_KEYDOWN:
 				key = IN_TranslateSDLToJKKey( &e.key.keysym, qtrue );
-				if ( key != A_NULL )
+				if ( key != A_NULL ) {
+#ifdef __EMSCRIPTEN__
+					Sys_QueEvent( IN_ComputeEventTimeMs( e.common.timestamp, qtrue ), SE_KEY, key, qtrue, 0, NULL );
+					g_jkHasFreshInput = qtrue;
+#else
 					Sys_QueEvent( 0, SE_KEY, key, qtrue, 0, NULL );
+#endif
+				}
 
 				if ( key == A_BACKSPACE )
 					Sys_QueEvent( 0, SE_CHAR, CTRL('h'), qfalse, 0, NULL);
@@ -847,8 +897,14 @@ static void IN_ProcessEvents( void )
 
 			case SDL_KEYUP:
 				key = IN_TranslateSDLToJKKey( &e.key.keysym, qfalse );
-				if( key != A_NULL )
+				if( key != A_NULL ) {
+#ifdef __EMSCRIPTEN__
+					Sys_QueEvent( IN_ComputeEventTimeMs( e.common.timestamp, qfalse ), SE_KEY, key, qfalse, 0, NULL );
+					g_jkHasFreshInput = qtrue;
+#else
 					Sys_QueEvent( 0, SE_KEY, key, qfalse, 0, NULL );
+#endif
+				}
 
 				lastKeyDown = A_NULL;
 				break;
@@ -901,8 +957,13 @@ static void IN_ProcessEvents( void )
 						case SDL_BUTTON_X2:		b = A_MOUSE5;     break;
 						default: b = A_AUX0 + ( e.button.button - 6 ) % 32; break;
 					}
-					Sys_QueEvent( 0, SE_KEY, b,
-						( e.type == SDL_MOUSEBUTTONDOWN ? qtrue : qfalse ), 0, NULL );
+					qboolean btnDown = ( e.type == SDL_MOUSEBUTTONDOWN ? qtrue : qfalse );
+#ifdef __EMSCRIPTEN__
+					Sys_QueEvent( IN_ComputeEventTimeMs( e.common.timestamp, btnDown ), SE_KEY, b, btnDown, 0, NULL );
+					g_jkHasFreshInput = qtrue;
+#else
+					Sys_QueEvent( 0, SE_KEY, b, btnDown, 0, NULL );
+#endif
 				}
 				break;
 
@@ -1190,6 +1251,12 @@ void IN_Frame (void) {
 
 	IN_ProcessEvents( );
 }
+
+#ifdef __EMSCRIPTEN__
+void IN_ProcessEventsOnly( void ) {
+	IN_ProcessEvents( );
+}
+#endif
 
 /*
 ===============

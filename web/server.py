@@ -1,13 +1,33 @@
 #!/usr/bin/env python3
 import argparse
+import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
+import ssl
 import struct
 import sys
 import threading
 import urllib.parse
+import uuid
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Optional, Tuple
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+try:
+    from wt_probe import ProbeError, WebTransportProber
+except Exception as _wt_probe_exc:
+    ProbeError = Exception  # type: ignore[misc,assignment]
+    WebTransportProber = None  # type: ignore[misc,assignment]
+    _WT_PROBE_IMPORT_ERROR = str(_wt_probe_exc)
+else:
+    _WT_PROBE_IMPORT_ERROR = ""
 
 DEFAULT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 DEFAULT_WEB_DIR = os.path.join(DEFAULT_ROOT, "web")
@@ -66,7 +86,104 @@ class MetricsStore:
             }
 
 
-def inspect_pk3_central_dir(filepath: str) -> dict:
+BASE_INIT_NAMES = {"assets0.pk3", "assets1.pk3", "assets2.pk3", "assets3.pk3"}
+DEFAULT_FASTDL_FALLBACK = "http://pug.jactf.com/mapdl.php/"
+MAX_PK3_DOWNLOAD_BYTES = 150 * 1024 * 1024
+PK3_FETCH_TIMEOUT_SECONDS = 20.0
+PK3_FETCH_MAX_REDIRECTS = 5
+CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+SAFE_PK3_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,120}\.pk3$", re.IGNORECASE)
+
+
+def _md4_lshift(x: int, s: int) -> int:
+    x &= 0xFFFFFFFF
+    return ((x << s) | (x >> (32 - s))) & 0xFFFFFFFF
+
+
+def _mdfour64(M: tuple, A: int, B: int, C: int, D: int) -> tuple:
+    AA, BB, CC, DD = A, B, C, D
+    for a_idx, b_idx, c_idx, d_idx, k, s in (
+        (0, 1, 2, 3, 0, 3), (3, 0, 1, 2, 1, 7), (2, 3, 0, 1, 2, 11), (1, 2, 3, 0, 3, 19),
+        (0, 1, 2, 3, 4, 3), (3, 0, 1, 2, 5, 7), (2, 3, 0, 1, 6, 11), (1, 2, 3, 0, 7, 19),
+        (0, 1, 2, 3, 8, 3), (3, 0, 1, 2, 9, 7), (2, 3, 0, 1, 10, 11), (1, 2, 3, 0, 11, 19),
+        (0, 1, 2, 3, 12, 3), (3, 0, 1, 2, 13, 7), (2, 3, 0, 1, 14, 11), (1, 2, 3, 0, 15, 19),
+    ):
+        st = [A, B, C, D]
+        f_val = ((st[b_idx] & st[c_idx]) | ((~st[b_idx] & 0xFFFFFFFF) & st[d_idx])) & 0xFFFFFFFF
+        st[a_idx] = _md4_lshift((st[a_idx] + f_val + M[k]) & 0xFFFFFFFF, s)
+        A, B, C, D = st
+
+    for a_idx, b_idx, c_idx, d_idx, k, s in (
+        (0, 1, 2, 3, 0, 3), (3, 0, 1, 2, 4, 5), (2, 3, 0, 1, 8, 9), (1, 2, 3, 0, 12, 13),
+        (0, 1, 2, 3, 1, 3), (3, 0, 1, 2, 5, 5), (2, 3, 0, 1, 9, 9), (1, 2, 3, 0, 13, 13),
+        (0, 1, 2, 3, 2, 3), (3, 0, 1, 2, 6, 5), (2, 3, 0, 1, 10, 9), (1, 2, 3, 0, 14, 13),
+        (0, 1, 2, 3, 3, 3), (3, 0, 1, 2, 7, 5), (2, 3, 0, 1, 11, 9), (1, 2, 3, 0, 15, 13),
+    ):
+        st = [A, B, C, D]
+        g_val = ((st[b_idx] & st[c_idx]) | (st[b_idx] & st[d_idx]) | (st[c_idx] & st[d_idx])) & 0xFFFFFFFF
+        st[a_idx] = _md4_lshift((st[a_idx] + g_val + M[k] + 0x5A827999) & 0xFFFFFFFF, s)
+        A, B, C, D = st
+
+    for a_idx, b_idx, c_idx, d_idx, k, s in (
+        (0, 1, 2, 3, 0, 3), (3, 0, 1, 2, 8, 9), (2, 3, 0, 1, 4, 11), (1, 2, 3, 0, 12, 15),
+        (0, 1, 2, 3, 2, 3), (3, 0, 1, 2, 10, 9), (2, 3, 0, 1, 6, 11), (1, 2, 3, 0, 14, 15),
+        (0, 1, 2, 3, 1, 3), (3, 0, 1, 2, 9, 9), (2, 3, 0, 1, 5, 11), (1, 2, 3, 0, 13, 15),
+        (0, 1, 2, 3, 3, 3), (3, 0, 1, 2, 11, 9), (2, 3, 0, 1, 7, 11), (1, 2, 3, 0, 15, 15),
+    ):
+        st = [A, B, C, D]
+        h_val = (st[b_idx] ^ st[c_idx] ^ st[d_idx]) & 0xFFFFFFFF
+        st[a_idx] = _md4_lshift((st[a_idx] + h_val + M[k] + 0x6ED9EBA1) & 0xFFFFFFFF, s)
+        A, B, C, D = st
+
+    return (
+        (A + AA) & 0xFFFFFFFF,
+        (B + BB) & 0xFFFFFFFF,
+        (C + CC) & 0xFFFFFFFF,
+        (D + DD) & 0xFFFFFFFF,
+    )
+
+
+def com_block_checksum(buffer: bytes) -> int:
+    """Exact Python implementation of OpenJK Com_BlockChecksum (signed 32-bit int)."""
+    A, B, C, D = 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476
+    total_n = 0
+    n = len(buffer)
+    offset = 0
+
+    def mdfour_tail(tail_bytes: bytes, tail_len: int) -> None:
+        nonlocal A, B, C, D, total_n
+        total_n = (total_n + tail_len) & 0xFFFFFFFF
+        b = (total_n * 8) & 0xFFFFFFFF
+        buf = bytearray(128)
+        if tail_len:
+            buf[:tail_len] = tail_bytes[:tail_len]
+        buf[tail_len] = 0x80
+        if tail_len <= 55:
+            struct.pack_into("<I", buf, 56, b)
+            A, B, C, D = _mdfour64(struct.unpack_from("<16I", buf, 0), A, B, C, D)
+        else:
+            struct.pack_into("<I", buf, 120, b)
+            A, B, C, D = _mdfour64(struct.unpack_from("<16I", buf, 0), A, B, C, D)
+            A, B, C, D = _mdfour64(struct.unpack_from("<16I", buf, 64), A, B, C, D)
+
+    if n == 0:
+        mdfour_tail(b"", 0)
+    while n >= 64:
+        A, B, C, D = _mdfour64(struct.unpack_from("<16I", buffer, offset), A, B, C, D)
+        offset += 64
+        n -= 64
+        total_n = (total_n + 64) & 0xFFFFFFFF
+    mdfour_tail(buffer[offset : offset + n], n)
+
+    val_u32 = (A ^ B ^ C ^ D) & 0xFFFFFFFF
+    return struct.unpack("<i", struct.pack("<I", val_u32))[0]
+
+
+def extract_canonical_basename(filename: str) -> str:
+    return re.sub(r"\.(?:dis_)?pk_?3?.*$", "", filename, flags=re.IGNORECASE).lower()
+
+
+def inspect_pk3_central_dir(filepath: str, display_name: Optional[str] = None) -> dict:
     real_path = os.path.realpath(filepath)
     size = os.path.getsize(real_path)
     tail_len = min(size, 65558)
@@ -86,22 +203,66 @@ def inspect_pk3_central_dir(filepath: str) -> dict:
         eocd_offset = max(0, size - 22)
         cd_offset = max(0, size - tail_len)
         cd_size = size - cd_offset
+
+    checksum = 0
+    maps = []
+    try:
+        with zipfile.ZipFile(real_path, "r") as zf:
+            infos = zf.infolist()
+            entries = len(infos)
+            crcs = [info.CRC & 0xFFFFFFFF for info in infos if info.file_size > 0]
+            crc_buf = struct.pack(f"<{len(crcs)}I", *crcs) if crcs else b""
+            checksum = com_block_checksum(crc_buf)
+            maps_seen = set()
+            for info in infos:
+                norm_name = info.filename.replace("\\", "/").lower()
+                if norm_name.startswith("maps/") and norm_name.endswith(".bsp") and info.file_size > 0:
+                    rel_map = norm_name[len("maps/") : -len(".bsp")]
+                    if rel_map and rel_map not in maps_seen:
+                        maps_seen.add(rel_map)
+                        maps.append(rel_map)
+                    leaf_map = rel_map.split("/")[-1]
+                    if leaf_map and leaf_map not in maps_seen:
+                        maps_seen.add(leaf_map)
+                        maps.append(leaf_map)
+    except Exception:
+        pass
+
+    name = display_name or os.path.basename(filepath)
     return {
-        "name": os.path.basename(filepath),
-        "size": size,
-        "entries": entries,
-        "cd_offset": cd_offset,
-        "cd_size": cd_size,
-        "tail_size": size - cd_offset,
-        "eocd_offset": eocd_offset,
+        "name": name,
+        "basename": extract_canonical_basename(name),
+        "checksum": int(checksum),
+        "size": int(size),
+        "entries": int(entries),
+        "cd_offset": int(cd_offset),
+        "cd_size": int(cd_size),
+        "tail_size": int(size - cd_offset),
+        "eocd_offset": int(eocd_offset),
+        "base_init": name.lower() in BASE_INIT_NAMES,
+        "maps": maps,
     }
 
 
 def resolve_pk3_path(name: str, pk3_dirs: list) -> str:
+    lower = name.lower()
     for d in pk3_dirs:
+        if not d or not os.path.isdir(d):
+            continue
         candidate = os.path.join(d, name)
         if os.path.isfile(candidate):
             return os.path.realpath(candidate)
+    for d in pk3_dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        try:
+            for fname in os.listdir(d):
+                if fname.lower() == lower:
+                    candidate = os.path.join(d, fname)
+                    if os.path.isfile(candidate):
+                        return os.path.realpath(candidate)
+        except OSError:
+            continue
     return ""
 
 
@@ -124,19 +285,17 @@ def build_manifest(pk3_dirs: list, demo_dirs: list) -> dict:
         resolved = resolve_pk3_path(name, pk3_dirs)
         if resolved and os.path.isfile(resolved):
             seen_pk3s.add(name.lower())
-            info = inspect_pk3_central_dir(resolved)
-            info["name"] = name
+            info = inspect_pk3_central_dir(resolved, display_name=name)
             pk3s.append(info)
     default_norm = {os.path.realpath(p) for p in DEFAULT_PK3_DIRS if os.path.exists(p)}
     for d in pk3_dirs:
-        if os.path.isdir(d) and os.path.realpath(d) not in default_norm:
+        if d and os.path.isdir(d) and os.path.realpath(d) not in default_norm:
             for fname in sorted(os.listdir(d)):
-                if fname.lower().endswith(".pk3") and fname.lower() not in seen_pk3s:
+                if fname.lower().endswith(".pk3") and not fname.startswith(".") and fname.lower() not in seen_pk3s:
                     full = os.path.realpath(os.path.join(d, fname))
                     if os.path.isfile(full):
                         seen_pk3s.add(fname.lower())
-                        info = inspect_pk3_central_dir(full)
-                        info["name"] = fname
+                        info = inspect_pk3_central_dir(full, display_name=fname)
                         pk3s.append(info)
 
     demos_seen = set()
@@ -164,6 +323,197 @@ def is_safe_filename(name: str) -> bool:
     if "/" in name or "\\" in name or ".." in name or "\x00" in name:
         return False
     return True
+
+
+class FetchPk3Error(Exception):
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _is_public_unicast_ip(ip_str: str, allow_private: bool = False) -> Tuple[bool, str]:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False, f"Invalid IP address: {ip_str}"
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        ip_obj = ip_obj.ipv4_mapped
+    if ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        return False, f"Blocked IP {ip_obj} (link-local/multicast/unspecified)"
+    if not allow_private:
+        if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_reserved:
+            return False, f"Blocked non-public IP {ip_obj}"
+        if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in CGNAT_NET:
+            return False, f"Blocked CGNAT IP {ip_obj}"
+    return True, ""
+
+
+def _resolve_and_validate_http_target(url: str, allow_private: bool = False) -> Tuple[str, str, str, int, str]:
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise FetchPk3Error(f"Unsupported URL scheme: {scheme}", status_code=403)
+    if parsed.username or parsed.password:
+        raise FetchPk3Error("URL credentials are not allowed", status_code=403)
+    host = (parsed.hostname or "").strip()
+    if not host:
+        raise FetchPk3Error("Missing hostname in URL", status_code=400)
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        raise FetchPk3Error("Invalid port in URL", status_code=400)
+    if port < 1 or port > 65535:
+        raise FetchPk3Error(f"Invalid port: {port}", status_code=400)
+
+    try:
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    except OSError as exc:
+        raise FetchPk3Error(f"DNS lookup failed for {host}: {exc}", status_code=502)
+    if not infos:
+        raise FetchPk3Error(f"No addresses resolved for {host}", status_code=502)
+
+    chosen_ip = ""
+    for family, _, _, _, sockaddr in infos:
+        ip_str = sockaddr[0]
+        allowed, reason = _is_public_unicast_ip(ip_str, allow_private=allow_private)
+        if not allowed:
+            raise FetchPk3Error(f"Target {host} disallowed: {reason}", status_code=403)
+        if not chosen_ip and family == socket.AF_INET:
+            chosen_ip = ip_str
+    if not chosen_ip:
+        chosen_ip = infos[0][4][0]
+
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
+    return scheme, host, chosen_ip, port, path
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, resolved_ip: str, sni_host: str, port: int, timeout: float, context: ssl.SSLContext):
+        super().__init__(resolved_ip, port=port, timeout=timeout, context=context)
+        self._sni_host = sni_host
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+
+
+def _safe_download_zip_to_temp(
+    url: str,
+    temp_path: str,
+    referer: str = "",
+    allow_private: bool = False,
+) -> Tuple[str, int]:
+    current_url = url
+    ssl_ctx = ssl.create_default_context()
+    for _ in range(PK3_FETCH_MAX_REDIRECTS + 1):
+        scheme, host, resolved_ip, port, req_path = _resolve_and_validate_http_target(
+            current_url, allow_private=allow_private
+        )
+        default_port = 443 if scheme == "https" else 80
+        host_hdr = f"[{host}]" if ":" in host else host
+        if port != default_port:
+            host_hdr = f"{host_hdr}:{port}"
+        headers = {
+            "Host": host_hdr,
+            "User-Agent": "OpenJK/1.0",
+            "Accept": "*/*",
+            "Connection": "close",
+        }
+        if referer:
+            headers["Referer"] = referer
+
+        conn = None
+        try:
+            if scheme == "https":
+                conn = _PinnedHTTPSConnection(resolved_ip, host, port, PK3_FETCH_TIMEOUT_SECONDS, ssl_ctx)
+            else:
+                conn = http.client.HTTPConnection(resolved_ip, port=port, timeout=PK3_FETCH_TIMEOUT_SECONDS)
+            conn.request("GET", req_path, headers=headers)
+            resp = conn.getresponse()
+
+            if resp.status in (301, 302, 303, 307, 308):
+                loc = (resp.getheader("Location") or "").strip()
+                resp.read(1024)
+                if not loc:
+                    raise FetchPk3Error(f"Redirect without Location from {current_url}", status_code=502)
+                current_url = urllib.parse.urljoin(current_url, loc)
+                continue
+
+            warning_hdr = (resp.getheader("Warning") or "").lower()
+            if "199" in warning_hdr and "not found" in warning_hdr:
+                raise FetchPk3Error(f"Remote FastDL reported not found: {current_url}", status_code=404)
+
+            if resp.status != 200:
+                raise FetchPk3Error(f"Upstream returned HTTP {resp.status} for {current_url}", status_code=resp.status if resp.status == 404 else 502)
+
+            cl_hdr = resp.getheader("Content-Length")
+            if cl_hdr:
+                try:
+                    cl_val = int(cl_hdr)
+                    if cl_val <= 0 or cl_val > MAX_PK3_DOWNLOAD_BYTES:
+                        raise FetchPk3Error(f"Invalid upstream Content-Length: {cl_val}", status_code=502)
+                except ValueError:
+                    pass
+
+            total = 0
+            first_chunk = True
+            with open(temp_path, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    if first_chunk:
+                        first_chunk = False
+                        if len(chunk) < 4 or chunk[:4] != b"PK\x03\x04":
+                            raise FetchPk3Error(f"Upstream did not return a valid ZIP/PK3 file for {current_url}", status_code=502)
+                    total += len(chunk)
+                    if total > MAX_PK3_DOWNLOAD_BYTES:
+                        raise FetchPk3Error("Remote PK3 exceeds 150 MB size limit", status_code=413)
+                    out_f.write(chunk)
+
+            if total < 22:
+                raise FetchPk3Error("Downloaded PK3 is empty or truncated", status_code=502)
+            return current_url, total
+        except FetchPk3Error:
+            raise
+        except Exception as exc:
+            raise FetchPk3Error(f"Download error from {current_url}: {exc}", status_code=502)
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    raise FetchPk3Error("Too many redirects while downloading PK3", status_code=502)
+
+
+def _normalize_dl_base(raw_base: str) -> str:
+    b = (raw_base or "").strip()
+    if not b:
+        return ""
+    if "://" not in b:
+        b = "http://" + b
+    parsed = urllib.parse.urlparse(b)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise FetchPk3Error(f"Invalid FastDL base URL: {raw_base}", status_code=400)
+    if not b.endswith("/"):
+        b += "/"
+    return b
+
+
+def _sanitize_referer(raw_ref: str) -> str:
+    r = (raw_ref or "").strip()
+    if not r:
+        return ""
+    r = re.sub(r"[^A-Za-z0-9._:/\[\]-]", "", r)
+    if not r:
+        return ""
+    if not r.lower().startswith("jka://"):
+        r = "jka://" + r
+    return r[:200]
 
 
 class OpenJKRequestHandler(BaseHTTPRequestHandler):
@@ -257,8 +607,98 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, self.server.metrics.snapshot(), head_only=head_only)
             return
 
+        if path == "/api/wt-config":
+            cert_hash = ""
+            hash_file = getattr(self.server, "wt_hash_file", "")
+            if hash_file and os.path.isfile(hash_file):
+                try:
+                    with open(hash_file, "r", encoding="utf-8") as hf:
+                        cert_hash = json.load(hf).get("sha256_base64", "")
+                except Exception:
+                    cert_hash = ""
+            self._send_json(
+                200,
+                {
+                    "wtUrl": getattr(self.server, "wt_url", "https://127.0.0.1:4433/jk/29070"),
+                    "serverAddr": getattr(self.server, "wt_server", "127.0.0.1:29070"),
+                    "certHashBase64": cert_hash,
+                    "probeAvailable": getattr(self.server, "wt_prober", None) is not None,
+                },
+                head_only=head_only,
+            )
+            return
+
+        if path == "/api/wt-probe":
+            prober = getattr(self.server, "wt_prober", None)
+            if prober is None:
+                self._send_json(
+                    501,
+                    {"ok": False, "error": f"WebTransport prober unavailable: {_WT_PROBE_IMPORT_ERROR}"},
+                    head_only=head_only,
+                )
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            target_url = (qs.get("url", [""])[0] or "").strip()
+            target_host = (qs.get("host", [""])[0] or "").strip()
+            port_raw = (qs.get("port", [""])[0] or "").strip()
+            refresh_raw = (qs.get("refresh", ["0"])[0] or "0").strip().lower()
+            force_refresh = refresh_raw in ("1", "true", "yes")
+            target_port = None
+            if port_raw:
+                try:
+                    target_port = int(port_raw)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": f"Invalid port: {port_raw}"}, head_only=head_only)
+                    return
+            try:
+                result = prober.probe(
+                    url=target_url,
+                    host=target_host,
+                    port=target_port,
+                    force_refresh=force_refresh,
+                )
+                self._send_json(200, result, head_only=head_only)
+            except ProbeError as exc:
+                self._send_json(
+                    getattr(exc, "status_code", 502),
+                    {"ok": False, "error": str(exc)},
+                    head_only=head_only,
+                )
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": f"Probe failed: {exc}"}, head_only=head_only)
+            return
+
+        if path == "/api/fetch-pk3":
+            qs = urllib.parse.parse_qs(parsed.query)
+            raw_file = (qs.get("file", [""])[0] or "").strip()
+            raw_base = (qs.get("base", [""])[0] or "").strip()
+            raw_fallback = (qs.get("fallback", [""])[0] or "").strip()
+            raw_referer = (qs.get("referer", [""])[0] or "").strip()
+            try:
+                result = self.server.fetch_remote_pk3(
+                    raw_file=raw_file,
+                    raw_base=raw_base,
+                    raw_fallback=raw_fallback,
+                    raw_referer=raw_referer,
+                )
+                self._send_json(200, result, head_only=head_only)
+            except FetchPk3Error as exc:
+                self._send_json(
+                    getattr(exc, "status_code", 502),
+                    {"ok": False, "error": str(exc)},
+                    head_only=head_only,
+                )
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": f"PK3 fetch failed: {exc}"}, head_only=head_only)
+            return
+
         if path in ("/base/manifest.json", "/api/manifest"):
-            self._send_json(200, self.server.manifest, head_only=head_only)
+            with self.server.manifest_lock:
+                manifest_copy = {
+                    "pk3s": list(self.server.manifest.get("pk3s", [])),
+                    "demos": list(self.server.manifest.get("demos", [])),
+                }
+            self._send_json(200, manifest_copy, head_only=head_only)
             return
 
         if path.startswith("/base/demos/") or path.startswith("/demos/"):
@@ -302,6 +742,10 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
         static_map = {
             "/": ("index.html", "text/html; charset=utf-8"),
             "/index.html": ("index.html", "text/html; charset=utf-8"),
+            "/play": ("play.html", "text/html; charset=utf-8"),
+            "/play.html": ("play.html", "text/html; charset=utf-8"),
+            "/play.js": ("play.js", "application/javascript; charset=utf-8"),
+            "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
             "/player.js": ("player.js", "application/javascript; charset=utf-8"),
             "/openjk.js": ("openjk.js", "application/javascript; charset=utf-8"),
             "/openjk.wasm": ("openjk.wasm", "application/wasm"),
@@ -446,13 +890,198 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
 class OpenJKHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
-    def __init__(self, server_address, RequestHandlerClass, web_dir, pk3_dirs, demo_dirs):
+    def __init__(
+        self,
+        server_address,
+        RequestHandlerClass,
+        web_dir,
+        pk3_dirs,
+        demo_dirs,
+        wt_url="https://127.0.0.1:4433/jk/29070",
+        wt_server="127.0.0.1:29070",
+        wt_hash_file="",
+        wt_prober=None,
+        dl_cache_dir="",
+        allow_private_fetch=False,
+    ):
         super().__init__(server_address, RequestHandlerClass)
         self.web_dir = web_dir
-        self.pk3_dirs = pk3_dirs
+        self.pk3_dirs = list(pk3_dirs)
         self.demo_dirs = demo_dirs
+        self.wt_url = wt_url
+        self.wt_server = wt_server
+        self.wt_hash_file = wt_hash_file
+        self.wt_prober = wt_prober
+        self.dl_cache_dir = dl_cache_dir
+        self.allow_private_fetch = allow_private_fetch
+        if self.dl_cache_dir:
+            try:
+                os.makedirs(self.dl_cache_dir, exist_ok=True)
+            except OSError as exc:
+                print(f"[WARN] Could not create dl_cache_dir {self.dl_cache_dir}: {exc}", flush=True)
+            if self.dl_cache_dir not in self.pk3_dirs:
+                self.pk3_dirs.append(self.dl_cache_dir)
         self.metrics = MetricsStore()
-        self.manifest = build_manifest(pk3_dirs, demo_dirs)
+        self.manifest_lock = threading.Lock()
+        self._dl_locks_guard = threading.Lock()
+        self._dl_locks = {}
+        self.manifest = build_manifest(self.pk3_dirs, demo_dirs)
+
+    def _get_dl_lock(self, key: str) -> threading.Lock:
+        with self._dl_locks_guard:
+            lock = self._dl_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._dl_locks[key] = lock
+            return lock
+
+    def _find_manifest_pk3(self, name_lower: str) -> Optional[dict]:
+        with self.manifest_lock:
+            for item in self.manifest.get("pk3s", []):
+                if (item.get("name") or "").lower() == name_lower:
+                    return dict(item)
+        return None
+
+    def _register_manifest_pk3(self, entry: dict) -> None:
+        name_lower = (entry.get("name") or "").lower()
+        with self.manifest_lock:
+            pk3s = self.manifest.setdefault("pk3s", [])
+            for idx, item in enumerate(pk3s):
+                if (item.get("name") or "").lower() == name_lower:
+                    pk3s[idx] = entry
+                    return
+            pk3s.append(entry)
+
+    def fetch_remote_pk3(
+        self,
+        raw_file: str,
+        raw_base: str = "",
+        raw_fallback: str = "",
+        raw_referer: str = "",
+    ) -> dict:
+        if not raw_file:
+            raise FetchPk3Error("Missing 'file' parameter", status_code=400)
+        fname = raw_file.strip()
+        if not is_safe_filename(fname) or not SAFE_PK3_NAME_RE.match(fname):
+            raise FetchPk3Error(f"Invalid PK3 filename: {raw_file}", status_code=400)
+
+        name_lower = fname.lower()
+        if name_lower in BASE_INIT_NAMES:
+            existing = self._find_manifest_pk3(name_lower)
+            if existing:
+                return {"ok": True, "cached": True, "pk3": existing}
+            raise FetchPk3Error("Core base assets cannot be fetched remotely", status_code=403)
+
+        # Validate caller-provided base/fallback syntax before checking cache or fetching
+        bases = []
+        seen_bases = set()
+        for raw_u in (raw_base, raw_fallback):
+            if raw_u and raw_u.strip():
+                norm_u = _normalize_dl_base(raw_u)
+                if norm_u.lower() not in seen_bases:
+                    seen_bases.add(norm_u.lower())
+                    bases.append(norm_u)
+        if DEFAULT_FASTDL_FALLBACK.lower() not in seen_bases:
+            bases.append(DEFAULT_FASTDL_FALLBACK)
+
+        # Check existing local/cached PK3s (fast path)
+        existing_path = resolve_pk3_path(fname, self.pk3_dirs)
+        if existing_path and os.path.isfile(existing_path):
+            existing_name = os.path.basename(existing_path)
+            entry = self._find_manifest_pk3(existing_name.lower())
+            if entry is None:
+                entry = inspect_pk3_central_dir(existing_path, display_name=existing_name)
+                self._register_manifest_pk3(entry)
+            return {"ok": True, "cached": True, "pk3": entry}
+
+        if not self.dl_cache_dir:
+            raise FetchPk3Error("Remote PK3 cache directory is not configured", status_code=501)
+
+        referer = _sanitize_referer(raw_referer)
+        lock = self._get_dl_lock(name_lower)
+        with lock:
+            # Re-check after acquiring per-file lock
+            existing_path = resolve_pk3_path(fname, self.pk3_dirs)
+            if existing_path and os.path.isfile(existing_path):
+                existing_name = os.path.basename(existing_path)
+                entry = self._find_manifest_pk3(existing_name.lower())
+                if entry is None:
+                    entry = inspect_pk3_central_dir(existing_path, display_name=existing_name)
+                    self._register_manifest_pk3(entry)
+                return {"ok": True, "cached": True, "pk3": entry}
+
+            os.makedirs(self.dl_cache_dir, exist_ok=True)
+            encoded_file = urllib.parse.quote(fname, safe="._-")
+            candidate_urls = []
+            for base_url in bases:
+                base_lower = base_url.lower()
+                if base_lower.endswith("/base/"):
+                    candidate_urls.append(f"{base_url}{encoded_file}")
+                elif ".php/" in base_lower:
+                    candidate_urls.append(f"{base_url}base/{encoded_file}")
+                else:
+                    candidate_urls.append(f"{base_url}base/{encoded_file}")
+                    candidate_urls.append(f"{base_url}{encoded_file}")
+
+            last_err = FetchPk3Error(f"Could not download {fname}", status_code=404)
+            tmp_path = os.path.join(self.dl_cache_dir, f".tmp-{uuid.uuid4().hex}-{fname}")
+            try:
+                for cand_url in candidate_urls:
+                    try:
+                        final_url, byte_count = _safe_download_zip_to_temp(
+                            cand_url,
+                            tmp_path,
+                            referer=referer,
+                            allow_private=self.allow_private_fetch,
+                        )
+                        if not zipfile.is_zipfile(tmp_path):
+                            raise FetchPk3Error(f"Downloaded file from {final_url} is not a valid ZIP archive", status_code=502)
+                        with zipfile.ZipFile(tmp_path, "r") as zf:
+                            if len(zf.infolist()) == 0:
+                                raise FetchPk3Error(f"Downloaded PK3 from {final_url} is empty", status_code=502)
+                        final_path = os.path.join(self.dl_cache_dir, fname)
+                        os.replace(tmp_path, final_path)
+                        entry = inspect_pk3_central_dir(final_path, display_name=fname)
+                        self._register_manifest_pk3(entry)
+                        print(
+                            f"[OpenJK FastDL] Cached {fname} ({byte_count} bytes, maps={entry.get('maps')}, checksum={entry.get('checksum')}) from {final_url}",
+                            flush=True,
+                        )
+                        return {
+                            "ok": True,
+                            "cached": False,
+                            "source": final_url,
+                            "pk3": entry,
+                        }
+                    except FetchPk3Error as exc:
+                        if os.path.exists(tmp_path):
+                            try:
+                                os.unlink(tmp_path)
+                            except OSError:
+                                pass
+                        # Immediately fail on SSRF policy violations (403)
+                        if exc.status_code == 403:
+                            raise
+                        last_err = exc
+                        continue
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.unlink(tmp_path)
+                    except OSError:
+                        pass
+
+            raise last_err
+
+
+def _is_loopback_bind(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
 
 
 def main():
@@ -461,12 +1090,71 @@ def main():
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     parser.add_argument("--root", default=DEFAULT_ROOT, help="Project root directory")
     parser.add_argument("--web-dir", default=DEFAULT_WEB_DIR, help="Web assets directory")
-    parser.add_argument("--assets-dir", default="", help="Additional .pk3 directory")
+    parser.add_argument("--assets-dir", action="append", default=[], help="Additional .pk3 directory (repeatable)")
+    parser.add_argument(
+        "--dl-cache-dir",
+        default="/tmp/openjk-pk3-cache",
+        help="Writable cache directory for auto-downloaded remote .pk3 maps",
+    )
     parser.add_argument("--demos-dir", default="", help="Additional .dm_26 directory")
+    parser.add_argument("--wt-url", default="https://127.0.0.1:4433/jk/29070", help="Default WebTransport URL")
+    parser.add_argument("--wt-server", default="127.0.0.1:29070", help="Default target JKA server address")
+    parser.add_argument(
+        "--wt-hash-file",
+        default=os.path.join(DEFAULT_WEB_DIR, ".wt-dev-cert-hash.json"),
+        help="Optional fallback dev cert SHA-256 JSON file produced by wt_sidecar.py",
+    )
+    parser.add_argument(
+        "--wt-probe-allow",
+        action="append",
+        help="Optional strict IP/CIDR/hostname allowlist for /api/wt-probe (repeatable)",
+    )
+    parser.add_argument(
+        "--wt-probe-also-allow",
+        action="append",
+        help="Additional IP/CIDR/hostname permitted alongside public IPs under --wt-probe-public-only",
+    )
+    parser.add_argument(
+        "--wt-probe-public-only",
+        action="store_true",
+        help="Block loopback/private targets in /api/wt-probe and /api/fetch-pk3 (recommended behind public nginx)",
+    )
+    parser.add_argument(
+        "--wt-probe-allow-private",
+        action="store_true",
+        help="Allow loopback/private targets in /api/wt-probe and /api/fetch-pk3 even on non-loopback bind",
+    )
+    parser.add_argument(
+        "--wt-probe-ttl",
+        type=float,
+        default=60.0,
+        help="Cache TTL in seconds for /api/wt-probe results (default: 60)",
+    )
+    parser.add_argument(
+        "--wt-probe-timeout",
+        type=float,
+        default=3.5,
+        help="QUIC handshake timeout in seconds for /api/wt-probe (default: 3.5)",
+    )
     args = parser.parse_args()
 
-    pk3_dirs = ([args.assets_dir] if args.assets_dir else []) + DEFAULT_PK3_DIRS
+    pk3_dirs = list(args.assets_dir or []) + DEFAULT_PK3_DIRS
     demo_dirs = ([args.demos_dir] if args.demos_dir else []) + DEFAULT_DEMO_DIRS
+
+    allow_private = (
+        False
+        if args.wt_probe_public_only
+        else (True if args.wt_probe_allow_private else _is_loopback_bind(args.host))
+    )
+    wt_prober = None
+    if WebTransportProber is not None:
+        wt_prober = WebTransportProber(
+            allow_private=allow_private,
+            allowlist=args.wt_probe_allow or [],
+            extra_allow=args.wt_probe_also_allow or [],
+            cache_ttl=args.wt_probe_ttl,
+            timeout=args.wt_probe_timeout,
+        )
 
     httpd = OpenJKHTTPServer(
         (args.host, args.port),
@@ -474,13 +1162,21 @@ def main():
         web_dir=args.web_dir,
         pk3_dirs=pk3_dirs,
         demo_dirs=demo_dirs,
+        wt_url=args.wt_url,
+        wt_server=args.wt_server,
+        wt_hash_file=args.wt_hash_file,
+        wt_prober=wt_prober,
+        dl_cache_dir=args.dl_cache_dir,
+        allow_private_fetch=allow_private,
     )
-    print(f"OpenJK Web Server listening on http://{args.host}:{args.port}", flush=True)
+    print(f"OpenJK Web Server listening on http://{args.host}:{args.port} (pk3s={len(httpd.manifest.get('pk3s', []))})", flush=True)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if wt_prober is not None:
+            wt_prober.close()
         httpd.server_close()
 
 

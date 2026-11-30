@@ -420,8 +420,20 @@ void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 	qboolean uiFullscreen = (qboolean)(cls.uiStarted && (Key_GetCatcher() & KEYCATCH_UI) && !clc.demoplaying && UIVM_IsFullscreen());
 
 	if ( !cls.uiStarted && !cls.cgameStarted ) {
+#ifdef __EMSCRIPTEN__
+		// Clear the framebuffer cleanly to black when disconnected with UI
+		// bypassed so the WebGL swapchain never flashes stale frames.
+		if ( cls.whiteShader ) {
+			re->SetColor( colorBlack );
+			re->DrawStretchPic( 0, 0, cls.glconfig.vidWidth, cls.glconfig.vidHeight, 0, 0, 0, 0, cls.whiteShader );
+			re->SetColor( NULL );
+		}
+		Con_DrawConsole();
+		return;
+#else
 		Com_DPrintf("draw screen without UI loaded\n");
 		return;
+#endif
 	}
 
 	// if the menu is going to cover the entire screen, we
@@ -440,6 +452,10 @@ void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 			// force menu up
 			S_StopAllSounds();
 			if ( cls.uiStarted ) {
+#ifdef __EMSCRIPTEN__
+				extern cvar_t *cl_skipMenu;
+				if ( !cl_skipMenu || !cl_skipMenu->integer )
+#endif
 				UIVM_SetActiveMenu( UIMENU_MAIN );
 			}
 			break;

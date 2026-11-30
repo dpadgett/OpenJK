@@ -142,6 +142,15 @@ void GLimp_Minimize(void)
 	SDL_MinimizeWindow( screen );
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void WIN_Resize( int width, int height )
+{
+	if ( screen && width >= 64 && height >= 64 ) {
+		SDL_SetWindowSize( screen, width, height );
+	}
+}
+#endif
+
 void WIN_Present( window_t *window )
 {
 	if ( window->api == GRAPHICS_API_OPENGL )

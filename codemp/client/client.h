@@ -470,6 +470,12 @@ void CL_Snd_Restart_f (void);
 void CL_StartDemoLoop( void );
 void CL_NextDemo( void );
 void CL_ReadDemoMessage( void );
+#ifdef __EMSCRIPTEN__
+void CL_StopRecordWithReason( const char *reason );
+void CL_WasmMouseDelta( float dx, float dy );
+void CL_WasmMouseReset( void );
+extern qboolean g_jkHasFreshInput;
+#endif
 
 void CL_InitDownloads(void);
 void CL_NextDownload(void);
@@ -568,6 +574,12 @@ void	SCR_DrawBigString( int x, int y, const char *s, float alpha, qboolean noCol
 void	SCR_DrawBigStringColor( int x, int y, const char *s, vec4_t color, qboolean noColorEscape );	// ignores embedded color control characters
 void	SCR_DrawSmallStringExt( int x, int y, const char *string, float *setColor, qboolean forceColor, qboolean noColorEscape );
 void	SCR_DrawSmallChar( int x, int y, int ch );
+
+#ifdef __EMSCRIPTEN__
+void	CL_TouchMove( float forward, float right );
+void	CL_TouchLook( float dx, float dy );
+void	CL_TouchReset( void );
+#endif
 
 
 //

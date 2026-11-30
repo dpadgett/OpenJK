@@ -723,8 +723,20 @@ void CL_FirstSnapshot( void ) {
 	cls.state = CA_ACTIVE;
 
 	// set the timedelta so we are exactly on this first frame
+#ifdef __EMSCRIPTEN__
+	{
+		extern cvar_t *cl_wasmInterpMargin;
+		int initMargin = 0;
+		if ( !clc.demoplaying && cl_wasmInterpMargin ) {
+			initMargin = Com_Clampi( 0, 40, cl_wasmInterpMargin->integer );
+		}
+		cl.serverTimeDelta = cl.snap.serverTime - cls.realtime - initMargin;
+		cl.oldServerTime = cl.snap.serverTime - initMargin;
+	}
+#else
 	cl.serverTimeDelta = cl.snap.serverTime - cls.realtime;
 	cl.oldServerTime = cl.snap.serverTime;
+#endif
 
 	clc.timeDemoBaseTime = cl.snap.serverTime;
 
@@ -828,9 +840,26 @@ void CL_SetCGameTime( void ) {
 
 		// note if we are almost past the latest frame (without timeNudge),
 		// so we will try and adjust back a bit when the next snapshot arrives
+#ifdef __EMSCRIPTEN__
+		{
+			extern cvar_t *cl_wasmInterpMargin;
+			extern int g_jkExtrapolatedCount;
+			int interpMargin = 5;
+			if ( !clc.demoplaying && cl_wasmInterpMargin ) {
+				interpMargin = Com_Clampi( 0, 40, cl_wasmInterpMargin->integer );
+			}
+			if ( cls.realtime + cl.serverTimeDelta >= cl.snap.serverTime - interpMargin ) {
+				cl.extrapolatedSnapshot = qtrue;
+			}
+			if ( !clc.demoplaying && cls.realtime + cl.serverTimeDelta >= cl.snap.serverTime ) {
+				g_jkExtrapolatedCount++;
+			}
+		}
+#else
 		if ( cls.realtime + cl.serverTimeDelta >= cl.snap.serverTime - 5 ) {
 			cl.extrapolatedSnapshot = qtrue;
 		}
+#endif
 	}
 
 	// if we have gotten new snapshots, drift serverTimeDelta

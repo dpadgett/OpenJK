@@ -894,7 +894,8 @@ qboolean RE_RegisterImages_LevelLoadEnd(void)
 
 		// don't un-register system shaders (*fog, *dlight, *white, *default), but DO de-register lightmaps ("*<mapname>/lightmap%d")
 #ifdef __EMSCRIPTEN__
-		if (pImage->imgName[0] == '*' && strchr(pImage->imgName,'/'))
+		if ( (ri.Cvar_VariableIntegerValue("cl_wasmLiveMode") && pImage->imgName[0] != '*') ||
+			 (pImage->imgName[0] == '*' && strchr(pImage->imgName,'/')) )
 #else
 		if (pImage->imgName[0] != '*' || strchr(pImage->imgName,'/'))
 #endif
@@ -1491,11 +1492,18 @@ void R_SetColorMappings( void ) {
 	if ( !glConfigExt.doGammaCorrectionWithShaders )
 	{
 		for ( i = 0; i < 256; i++ ) {
+#ifdef __EMSCRIPTEN__
+			// In WebGL, final display gamma is applied directly to the canvas via an sRGB
+			// SVG feComponentTransfer gamma filter (matching desktop hardware gamma ramps),
+			// so keep s_gammatable identity to avoid baking partial gamma into newly loaded textures.
+			inf = i;
+#else
 			if ( g == 1 ) {
 				inf = i;
 			} else {
 				inf = 255 * pow ( i/255.0f, 1.0f / g ) + 0.5f;
 			}
+#endif
 			inf <<= shift;
 			if (inf < 0) {
 				inf = 0;

@@ -1264,6 +1264,10 @@ extern	cvar_t	*r_debugSort;
 extern	cvar_t	*r_marksOnTriangleMeshes;
 
 extern	cvar_t	*r_aspectCorrectFonts;
+extern	cvar_t	*r_wideUI;
+
+float	R_Get2DVirtualWidth( void );
+float	R_Get2DBias( void );
 
 /*
 Ghoul2 Insert Start

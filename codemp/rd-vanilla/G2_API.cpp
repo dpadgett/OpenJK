@@ -568,11 +568,10 @@ public:
 	}
 	bool IsValid(int handle) const
 	{
-		if ( handle <= 0 )
+		if ( handle <= 0 || (handle&G2_INDEX_MASK) < 0 || (handle&G2_INDEX_MASK) >= MAX_G2_MODELS )
 		{
 			return false;
 		}
-		assert((handle&G2_INDEX_MASK)>=0&&(handle&G2_INDEX_MASK)<MAX_G2_MODELS); //junk handle
 		if (mIds[handle&G2_INDEX_MASK]!=handle) // not a valid handle, could be old
 		{
 			return false;
@@ -581,12 +580,10 @@ public:
 	}
 	void Delete(int handle)
 	{
-		if (handle <= 0)
+		if (handle <= 0 || (handle&G2_INDEX_MASK) < 0 || (handle&G2_INDEX_MASK) >= MAX_G2_MODELS)
 		{
 			return;
 		}
-		assert((handle&G2_INDEX_MASK)>=0&&(handle&G2_INDEX_MASK)<MAX_G2_MODELS); //junk handle
-		assert(mIds[handle&G2_INDEX_MASK]==handle); // not a valid handle, could be old or garbage
 		if (mIds[handle&G2_INDEX_MASK]==handle)
 		{
 			DeleteLow(handle&G2_INDEX_MASK);
@@ -594,17 +591,21 @@ public:
 	}
 	std::vector<CGhoul2Info> &Get(int handle)
 	{
-		assert(handle>0); //null handle
-		assert((handle&G2_INDEX_MASK)>=0&&(handle&G2_INDEX_MASK)<MAX_G2_MODELS); //junk handle
-		assert(mIds[handle&G2_INDEX_MASK]==handle); // not a valid handle, could be old or garbage
-		assert(!(handle<=0||(handle&G2_INDEX_MASK)<0||(handle&G2_INDEX_MASK)>=MAX_G2_MODELS||mIds[handle&G2_INDEX_MASK]!=handle));
-
+		static std::vector<CGhoul2Info> null;
+		if (handle<=0||(handle&G2_INDEX_MASK)<0||(handle&G2_INDEX_MASK)>=MAX_G2_MODELS||mIds[handle&G2_INDEX_MASK]!=handle)
+		{
+			null.clear();
+			return null;
+		}
 		return mInfos[handle&G2_INDEX_MASK];
 	}
 	const std::vector<CGhoul2Info> &Get(int handle) const
 	{
-		assert(handle>0);
-		assert(mIds[handle&G2_INDEX_MASK]==handle); // not a valid handle, could be old or garbage
+		static const std::vector<CGhoul2Info> null;
+		if (handle<=0||(handle&G2_INDEX_MASK)<0||(handle&G2_INDEX_MASK)>=MAX_G2_MODELS||mIds[handle&G2_INDEX_MASK]!=handle)
+		{
+			return null;
+		}
 		return mInfos[handle&G2_INDEX_MASK];
 	}
 
