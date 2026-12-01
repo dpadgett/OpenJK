@@ -740,6 +740,10 @@ qboolean NewMod_IsUIActive( void ) {
 	return ( g_ui_rt && !g_ui_rt->exited ) ? qtrue : qfalse;
 }
 
+qboolean NewMod_IsAnyLegacyActive( void ) {
+	return ( NewMod_IsCGameActive() || NewMod_IsUIActive() ) ? qtrue : qfalse;
+}
+
 qboolean NewMod_ShouldUseLegacyCGame( void ) {
 	if ( !vm_newmod ) {
 		vm_newmod = Cvar_Get( "vm_newmod", "2", 0 );

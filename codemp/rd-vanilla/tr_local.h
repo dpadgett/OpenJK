@@ -1259,6 +1259,7 @@ extern "C" {
 	float	R_Get2DBias( void );
 	void	R_Set2DAnchor( int anchor );
 }
+void	R_Set2DRatio( void );
 
 extern	cvar_t	*r_cullDistanceOverride;
 

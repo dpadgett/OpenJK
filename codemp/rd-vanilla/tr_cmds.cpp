@@ -442,6 +442,11 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 		R_SetGammaCorrectionLUT();
 	}
 
+	if ( cl_ratioFix && cl_ratioFix->modified ) {
+		R_Set2DRatio();
+		cl_ratioFix->modified = qfalse;
+	}
+
 #ifdef __EMSCRIPTEN__
 	extern void R_SyncWorldMapOverbright( void );
 	R_SyncWorldMapOverbright();

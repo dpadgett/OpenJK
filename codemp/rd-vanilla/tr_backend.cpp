@@ -1297,6 +1297,15 @@ RB_SetGL2D
 ================
 */
 extern "C" float R_Get2DVirtualWidth( void ) {
+#ifdef __EMSCRIPTEN__
+	// Legacy NewMod DLLs (cgamex86/uix86) draw HUD/UI and clamp menu cursor
+	// natively across full 0..640 virtual width (without R_Set2DAnchor), so
+	// suppress OpenJK web-port r_wideUI 4:3 letterboxing even if saved in openjk.cfg.
+	extern int CL_IsWideUISuppressed( void );
+	if ( CL_IsWideUISuppressed() ) {
+		return (float)SCREEN_WIDTH;
+	}
+#endif
 	if ( r_wideUI && r_wideUI->integer && glConfig.vidHeight > 0 &&
 		glConfig.vidWidth * SCREEN_HEIGHT > glConfig.vidHeight * SCREEN_WIDTH ) {
 		return (float)SCREEN_HEIGHT * (float)glConfig.vidWidth / (float)glConfig.vidHeight;

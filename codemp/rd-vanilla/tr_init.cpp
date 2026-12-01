@@ -1785,7 +1785,7 @@ void R_Register( void )
 	r_marksOnTriangleMeshes				= ri->Cvar_Get( "r_marksOnTriangleMeshes",			"0",						CVAR_ARCHIVE, "" );
 	r_aspectCorrectFonts				= ri->Cvar_Get( "r_aspectCorrectFonts",				"0",						CVAR_ARCHIVE, "" );
 	cl_ratioFix							= ri->Cvar_Get(	"cl_ratioFix",						"0",						CVAR_ARCHIVE, "" );
-	r_wideUI							= ri->Cvar_Get( "r_wideUI",							"1",						CVAR_ARCHIVE, "" );
+	r_wideUI							= ri->Cvar_Get( "r_wideUI",							"0",						CVAR_ARCHIVE, "" );
 	r_maxpolys							= ri->Cvar_Get( "r_maxpolys",						XSTRING( DEFAULT_MAX_POLYS ),		CVAR_NONE, "" );
 	r_maxpolyverts						= ri->Cvar_Get( "r_maxpolyverts",					XSTRING( DEFAULT_MAX_POLYVERTS ),	CVAR_NONE, "" );
 

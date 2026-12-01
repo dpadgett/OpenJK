@@ -68,6 +68,18 @@ extern "C" const char *JK_DemoGetMapName( void );
 extern int com_frameTime;
 
 #ifdef __EMSCRIPTEN__
+#ifdef OPENJK_WASM_NEWMOD
+#include "newmod_wasm_bridge.h"
+#endif
+
+extern "C" int CL_IsWideUISuppressed( void ) {
+#ifdef OPENJK_WASM_NEWMOD
+	return NewMod_IsAnyLegacyActive() ? 1 : 0;
+#else
+	return 0;
+#endif
+}
+
 qboolean g_jkForceSendAck = qfalse;
 cvar_t *cl_wasmInterpMargin = NULL;
 cvar_t *cl_wasmSimHz = NULL;
@@ -5122,7 +5134,13 @@ EMSCRIPTEN_KEEPALIVE int JK_UISendEscape( void ) {
 static void JK_MapNormToUICoords( float normX, float normY, int *outX, int *outY ) {
 	float virtualW = 640.0f;
 	float bias = 0.0f;
-	if ( Cvar_VariableIntegerValue( "r_wideUI" ) && cls.glconfig.vidHeight > 0 &&
+	int wideUIActive = Cvar_VariableIntegerValue( "r_wideUI" );
+#ifdef __EMSCRIPTEN__
+	if ( CL_IsWideUISuppressed() ) {
+		wideUIActive = 0;
+	}
+#endif
+	if ( wideUIActive && cls.glconfig.vidHeight > 0 &&
 		cls.glconfig.vidWidth * 480 > cls.glconfig.vidHeight * 640 ) {
 		virtualW = 480.0f * (float)cls.glconfig.vidWidth / (float)cls.glconfig.vidHeight;
 		bias = ( virtualW - 640.0f ) * 0.5f;
@@ -5387,7 +5405,11 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 		escErr,
 		(int)cls.framecount,
 		Cvar_VariableValue( "r_gamma" ),
+#ifdef __EMSCRIPTEN__
+		( !CL_IsWideUISuppressed() && Cvar_VariableIntegerValue( "r_wideUI" ) ) ? 1 : 0,
+#else
 		Cvar_VariableIntegerValue( "r_wideUI" ),
+#endif
 		Cvar_VariableIntegerValue( "r_drawfog" ),
 		mapTimeMs,
 		inIntermission,

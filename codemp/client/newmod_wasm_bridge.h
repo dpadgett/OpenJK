@@ -19,6 +19,7 @@ void     NewMod_DestroyCGameVM( void *dllHandle );
 
 qboolean NewMod_ShouldUseLegacyUI( void );
 qboolean NewMod_IsUIActive( void );
+qboolean NewMod_IsAnyLegacyActive( void );
 void    *NewMod_CreateUIVM( VMMainProc **entryPoint, intptr_t ( *systemCalls )( intptr_t * ) );
 void     NewMod_DestroyUIVM( void *dllHandle );
 
