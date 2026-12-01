@@ -6,6 +6,10 @@
     console.warn('[OpenJK] Native Popover API not supported in this browser.');
   }
 
+  const DEFAULT_SERVER_PASSWORD = 'ctfpug';
+  const RECENT_SERVERS_STORAGE_KEY = 'openjk_recent_servers_v1';
+  const LAST_IMPORTED_CFG_KEY = 'openjk_last_cfg_import_v1';
+
   const CONN_STATE_NAMES = {
     0: 'Uninitialized',
     1: 'Disconnected',
@@ -92,7 +96,29 @@
       fallbackCertHashBase64: '',
       probeAvailable: true,
       playerName: 'WebPadawan',
-      password: '',
+      password: DEFAULT_SERVER_PASSWORD,
+    },
+    serverBrowser: {
+      servers: [],
+      recent: [],
+      filter: 'ctf',
+      query: '',
+      loading: false,
+      error: '',
+      selectedAddr: '',
+      selectedLabel: '',
+      updatedAt: 0,
+    },
+    cfgImport: {
+      filename: '',
+      parsed: null,
+      applying: false,
+    },
+    autoexec: {
+      savedText: '',
+      loaded: false,
+      dirty: false,
+      saving: false,
     },
     net: {
       transport: null,
@@ -364,7 +390,7 @@
         return true;
       }
     }
-    if (type === 'mousedown' || type === 'mouseup' || type === 'mousemove' || type === 'wheel') {
+    if (type === 'mousedown' || type === 'mouseup' || type === 'mousemove' || type === 'wheel' || type === 'mousewheel') {
       if (!state.pointerLocked) {
         return true;
       }
@@ -1362,7 +1388,7 @@
     const m = s.match(/^([^:\s]+):(\d{2,5})$/);
     if (m) {
       const p = parseInt(m[2], 10);
-      return p >= 27000 && p <= 30000;
+      return p >= 26000 && p <= 30000;
     }
     return !s.includes(':');
   }
@@ -1607,6 +1633,18 @@
 
     // Issue OpenJK connect command
     callWasm('JK_ConnectServer', 'number', ['string'], [parsed.canonical]);
+
+    // Remember server in Recent Servers list
+    const knownSrv = state.serverBrowser.servers.find(
+      (s) => s.address.toLowerCase() === parsed.canonical.toLowerCase()
+    );
+    recordRecentServer({
+      address: parsed.canonical,
+      name: knownSrv ? knownSrv.name : parsed.canonical,
+      cleanName: knownSrv ? knownSrv.cleanName : parsed.canonical,
+      map: knownSrv ? knownSrv.map : '',
+      gametypeLabel: knownSrv ? knownSrv.gametypeLabel : '',
+    });
   }
 
   async function disconnectFromServer() {
@@ -1637,12 +1675,20 @@
       const wtUrl = (document.getElementById('input-wt-url')?.value || state.wtConfig.wtUrl || '').trim();
       const serverAddr = (document.getElementById('input-server-addr')?.value || state.wtConfig.serverAddr || '').trim();
       const playerName = (document.getElementById('input-player-name')?.value || state.wtConfig.playerName || 'WebPadawan').trim();
+      const passEl = document.getElementById('input-password');
+      const password = passEl ? passEl.value.trim() : state.wtConfig.password;
+      state.wtConfig.wtUrl = wtUrl;
+      state.wtConfig.serverAddr = serverAddr;
+      state.wtConfig.playerName = playerName;
+      state.wtConfig.password = password;
+      localStorage.setItem('openjk_default_pw_v1', '1');
       localStorage.setItem(
         'openjk_live_prefs_v1',
         JSON.stringify({
           wtUrl,
           serverAddr,
           playerName,
+          password,
           touchSens: state.touchSens,
           autoDemo: state.autoDemo,
           rawMouse: state.rawMouse,
@@ -3469,16 +3515,39 @@
     syncAutoDemoHud(getLiveStatus());
   };
 
+  let idbfsSyncPromise = Promise.resolve(true);
+
+  function flushIdbfsNow() {
+    if (!state.idbfsMounted || !window.Module || !window.Module.FS) {
+      return Promise.resolve(false);
+    }
+    if (state.syncTimer) {
+      clearTimeout(state.syncTimer);
+      state.syncTimer = null;
+    }
+    const next = idbfsSyncPromise.then(
+      () =>
+        new Promise((resolve) => {
+          try {
+            window.Module.FS.syncfs(false, (err) => {
+              if (err) console.warn('[OpenJK] IDBFS flush failed:', err);
+              resolve(!err);
+            });
+          } catch (_) {
+            resolve(false);
+          }
+        })
+    );
+    idbfsSyncPromise = next.catch(() => false);
+    return next;
+  }
+
   function scheduleIdbfsFlush() {
     if (!state.idbfsMounted || !window.Module || !window.Module.FS) return;
     if (state.syncTimer) clearTimeout(state.syncTimer);
     state.syncTimer = setTimeout(() => {
       state.syncTimer = null;
-      try {
-        window.Module.FS.syncfs(false, (err) => {
-          if (err) console.warn('[OpenJK] IDBFS flush failed:', err);
-        });
-      } catch (_) {}
+      flushIdbfsNow();
     }, 400);
   }
 
@@ -3500,6 +3569,1126 @@
   // =========================================================================
   // 8. UI Wiring & Engine Boot
   // =========================================================================
+  // =========================================================================
+  // 8b. Live Server Browser & Desktop jampconfig.cfg Importer
+  // =========================================================================
+  function loadRecentServers() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(RECENT_SERVERS_STORAGE_KEY) || '[]');
+      if (Array.isArray(raw)) {
+        state.serverBrowser.recent = raw
+          .filter((x) => x && typeof x.address === 'string' && x.address.trim())
+          .slice(0, 12);
+      }
+    } catch (_) {
+      state.serverBrowser.recent = [];
+    }
+  }
+
+  function recordRecentServer(entry) {
+    if (!entry || !entry.address) return;
+    const addrLower = entry.address.trim().toLowerCase();
+    const next = state.serverBrowser.recent.filter(
+      (x) => (x.address || '').toLowerCase() !== addrLower
+    );
+    next.unshift({
+      address: entry.address.trim(),
+      name: entry.name || entry.address.trim(),
+      cleanName: entry.cleanName || entry.address.trim(),
+      map: entry.map || '',
+      gametypeLabel: entry.gametypeLabel || '',
+      lastJoinedAt: Date.now(),
+    });
+    state.serverBrowser.recent = next.slice(0, 12);
+    try {
+      localStorage.setItem(RECENT_SERVERS_STORAGE_KEY, JSON.stringify(state.serverBrowser.recent));
+    } catch (_) {}
+  }
+
+  function appendJkaColoredText(parentEl, rawText) {
+    const str = String(rawText || '');
+    const re = /\^([0-7])/g;
+    let lastIdx = 0;
+    let curColor = null;
+    let match;
+    while ((match = re.exec(str)) !== null) {
+      if (match.index > lastIdx) {
+        const chunk = str.slice(lastIdx, match.index);
+        if (curColor !== null) {
+          const span = document.createElement('span');
+          span.className = `jka-c${curColor}`;
+          span.appendChild(document.createTextNode(chunk));
+          parentEl.appendChild(span);
+        } else {
+          parentEl.appendChild(document.createTextNode(chunk));
+        }
+      }
+      curColor = match[1];
+      lastIdx = match.index + 2;
+    }
+    if (lastIdx < str.length) {
+      const tail = str.slice(lastIdx);
+      if (curColor !== null) {
+        const span = document.createElement('span');
+        span.className = `jka-c${curColor}`;
+        span.appendChild(document.createTextNode(tail));
+        parentEl.appendChild(span);
+      } else {
+        parentEl.appendChild(document.createTextNode(tail));
+      }
+    }
+  }
+
+  function updateSelectedServerSummary() {
+    const summaryEl = document.getElementById('server-selected-summary');
+    const addrInput = document.getElementById('input-server-addr');
+    const addr = (addrInput ? addrInput.value : state.wtConfig.serverAddr || '').trim();
+    state.serverBrowser.selectedAddr = addr;
+    if (!summaryEl) return;
+    if (!addr) {
+      summaryEl.textContent = 'Select a server below';
+      return;
+    }
+    const found = state.serverBrowser.servers.find(
+      (s) => s.address.toLowerCase() === addr.toLowerCase()
+    );
+    if (found) {
+      const mapPart = found.map ? ` · ${found.map}` : '';
+      summaryEl.textContent = `Selected: ${found.cleanName}${mapPart}`;
+    } else {
+      summaryEl.textContent = `Selected: ${addr}`;
+    }
+  }
+
+  function syncSelectedServerRowUI() {
+    const tbody = document.getElementById('server-table-body');
+    if (!tbody) return;
+    const selectedLower = (state.serverBrowser.selectedAddr || '').trim().toLowerCase();
+    for (const tr of tbody.querySelectorAll('tr[data-server-addr]')) {
+      const isSelected = (tr.dataset.serverAddr || '').toLowerCase() === selectedLower;
+      tr.classList.toggle('selected', isSelected);
+      const btn = tr.querySelector('.btn-row-join');
+      if (btn) btn.classList.toggle('primary', isSelected);
+    }
+  }
+
+  function selectServerEntry(srv, { connectNow = false } = {}) {
+    if (!srv || !srv.address) return;
+    const srvInput = document.getElementById('input-server-addr');
+    const wtInput = document.getElementById('input-wt-url');
+    if (srvInput) {
+      srvInput.value = srv.address;
+      srvInput.removeAttribute('aria-invalid');
+    }
+    // Keep gateway URL synced to the default WebTransport gateway when picking from the browser
+    if (wtInput && state.defaultWtConfig.wtUrl) {
+      wtInput.value = state.defaultWtConfig.wtUrl;
+    }
+    state.wtConfig.serverAddr = srv.address;
+    state.serverBrowser.selectedAddr = srv.address;
+    updateSelectedServerSummary();
+    syncSelectedServerRowUI();
+
+    if (connectNow) {
+      const form = document.getElementById('connect-form');
+      const connectBtn = document.getElementById('btn-connect');
+      if (form && typeof form.requestSubmit === 'function') {
+        form.requestSubmit(connectBtn || undefined);
+      } else if (connectBtn) {
+        connectBtn.click();
+      }
+    }
+  }
+
+  function getFilteredServers() {
+    const sb = state.serverBrowser;
+    const q = (sb.query || '').trim().toLowerCase();
+    let list;
+    if (sb.filter === 'recent') {
+      const byAddr = new Map(sb.servers.map((s) => [s.address.toLowerCase(), s]));
+      list = sb.recent.map((r) => {
+        const live = byAddr.get((r.address || '').toLowerCase());
+        if (live) return live;
+        return {
+          address: r.address,
+          name: r.name || r.address,
+          cleanName: r.cleanName || r.address,
+          map: r.map || '—',
+          gametype: -1,
+          gametypeLabel: r.gametypeLabel || 'Recent',
+          humans: 0,
+          bots: 0,
+          players: 0,
+          maxPlayers: 0,
+          needPass: false,
+          ping: -1,
+          isLocal: r.address.toLowerCase() === (state.defaultWtConfig.serverAddr || '').toLowerCase(),
+          isFeatured: false,
+          offline: true,
+        };
+      });
+    } else if (sb.filter === 'ctf') {
+      list = sb.servers.filter((s) => s.gametype === 8 || s.gametype === 9 || s.isLocal);
+    } else if (sb.filter === 'populated') {
+      list = sb.servers.filter((s) => s.humans > 0);
+    } else {
+      list = sb.servers.slice();
+    }
+
+    if (q) {
+      list = list.filter((s) => {
+        const hay = `${s.cleanName || ''} ${s.map || ''} ${s.gametypeLabel || ''} ${s.mod || ''} ${s.address || ''}`.toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    return list;
+  }
+
+  function renderServerTable() {
+    const tbody = document.getElementById('server-table-body');
+    const metaEl = document.getElementById('server-browser-meta');
+    if (!tbody) return;
+
+    const sb = state.serverBrowser;
+    const filtered = getFilteredServers();
+    const selectedLower = (sb.selectedAddr || '').trim().toLowerCase();
+
+    if (metaEl) {
+      if (sb.loading && sb.servers.length === 0) {
+        metaEl.textContent = 'Refreshing live servers…';
+      } else if (sb.error && sb.servers.length === 0) {
+        metaEl.textContent = 'Could not reach server list — use Direct Connect below';
+      } else {
+        const modeLabel =
+          sb.filter === 'ctf'
+            ? 'CTF'
+            : sb.filter === 'populated'
+              ? 'active'
+              : sb.filter === 'recent'
+                ? 'recent'
+                : 'online';
+        metaEl.textContent = `${filtered.length} ${modeLabel} server${filtered.length === 1 ? '' : 's'}${sb.loading ? ' (updating…)' : ''}`;
+      }
+    }
+
+    tbody.textContent = '';
+
+    if (filtered.length === 0) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'server-empty-state';
+      if (sb.loading) {
+        td.textContent = 'Scanning live Jedi Academy servers…';
+      } else if (sb.filter === 'recent') {
+        td.textContent = 'No recent servers yet. Join a server from CTF or All Modes to save it here.';
+      } else if (sb.query) {
+        td.textContent = `No servers match "${sb.query}". Try clearing the search or switching to All Modes.`;
+      } else {
+        td.textContent = 'No servers found for this filter. Try Refresh or Direct Connect below.';
+      }
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const srv of filtered) {
+      const tr = document.createElement('tr');
+      const isSelected = Boolean(selectedLower && srv.address.toLowerCase() === selectedLower);
+      if (isSelected) {
+        tr.classList.add('selected');
+        tr.setAttribute('aria-selected', 'true');
+      }
+      tr.dataset.serverAddr = srv.address;
+
+      // Column 1: Server name (<th scope="row">)
+      const th = document.createElement('th');
+      th.scope = 'row';
+      const nameWrap = document.createElement('div');
+      nameWrap.className = 'srv-name-line';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'srv-name-text';
+      nameSpan.title = `${srv.cleanName} (${srv.address})`;
+      appendJkaColoredText(nameSpan, srv.name || srv.cleanName);
+      nameWrap.appendChild(nameSpan);
+      if (srv.isLocal) {
+        const badge = document.createElement('span');
+        badge.className = 'srv-badge local';
+        badge.textContent = 'Local';
+        nameWrap.appendChild(badge);
+      }
+      if (srv.needPass) {
+        const lock = document.createElement('span');
+        lock.className = 'srv-badge lock';
+        lock.textContent = 'Pass';
+        lock.title = 'Password required';
+        nameWrap.appendChild(lock);
+      }
+      th.appendChild(nameWrap);
+      tr.appendChild(th);
+
+      // Column 2: Map
+      const tdMap = document.createElement('td');
+      tdMap.className = 'srv-map-cell';
+      tdMap.textContent = srv.map || '—';
+      tr.appendChild(tdMap);
+
+      // Column 3: Players (humans + bots)
+      const tdPlayers = document.createElement('td');
+      tdPlayers.className = 'srv-players-cell';
+      if (srv.maxPlayers > 0) {
+        const humSpan = document.createElement('span');
+        if (srv.humans > 0) humSpan.className = 'srv-players-active';
+        humSpan.textContent = `${srv.humans} / ${srv.maxPlayers}`;
+        tdPlayers.appendChild(humSpan);
+        if (srv.bots > 0) {
+          const botSpan = document.createElement('span');
+          botSpan.className = 'srv-bots-tag';
+          botSpan.textContent = `+${srv.bots}b`;
+          botSpan.title = `${srv.bots} bot${srv.bots === 1 ? '' : 's'}`;
+          tdPlayers.appendChild(botSpan);
+        }
+      } else {
+        tdPlayers.textContent = '—';
+      }
+      tr.appendChild(tdPlayers);
+
+      // Column 4: Mode
+      const tdMode = document.createElement('td');
+      tdMode.className = 'srv-mode-cell';
+      tdMode.textContent = srv.gametypeLabel || '—';
+      tr.appendChild(tdMode);
+
+      // Column 5: Ping
+      const tdPing = document.createElement('td');
+      tdPing.className = 'srv-ping-cell';
+      if (typeof srv.ping === 'number' && srv.ping > 0) {
+        tdPing.classList.add(srv.ping < 60 ? 'ping-good' : srv.ping < 120 ? 'ping-mid' : 'ping-high');
+        tdPing.textContent = `${srv.ping} ms`;
+      } else {
+        tdPing.classList.add('ping-high');
+        tdPing.textContent = '—';
+      }
+      tr.appendChild(tdPing);
+
+      // Column 6: One-click Join button
+      const tdAct = document.createElement('td');
+      tdAct.className = 'srv-action-cell';
+      const joinBtn = document.createElement('button');
+      joinBtn.type = 'button';
+      joinBtn.className = isSelected ? 'btn-row-join primary' : 'btn-row-join';
+      joinBtn.textContent = 'Join';
+      joinBtn.setAttribute('aria-label', `Join ${srv.cleanName}`);
+      joinBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        selectServerEntry(srv, { connectNow: true });
+      });
+      tdAct.appendChild(joinBtn);
+      tr.appendChild(tdAct);
+
+      tr.addEventListener('click', () => {
+        selectServerEntry(srv, { connectNow: false });
+      });
+      tr.addEventListener('dblclick', () => {
+        selectServerEntry(srv, { connectNow: true });
+      });
+
+      frag.appendChild(tr);
+    }
+    tbody.appendChild(frag);
+  }
+
+  async function fetchServerBrowser({ force = false } = {}) {
+    const sb = state.serverBrowser;
+    if (sb.loading) return sb.servers;
+    const ageMs = Date.now() - (sb.updatedAt || 0);
+    if (!force && sb.servers.length > 0 && ageMs < 15000) {
+      renderServerTable();
+      return sb.servers;
+    }
+    sb.loading = true;
+    sb.error = '';
+    const refreshBtn = document.getElementById('btn-refresh-servers');
+    if (refreshBtn) refreshBtn.disabled = true;
+    renderServerTable();
+
+    try {
+      const url = force ? '/api/servers?refresh=1' : '/api/servers';
+      const resp = await fetch(url, { cache: 'no-store' });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = await resp.json();
+      if (data && Array.isArray(data.servers)) {
+        sb.servers = data.servers;
+        sb.updatedAt = data.updatedAt || Date.now();
+      }
+    } catch (err) {
+      sb.error = String(err && err.message ? err.message : err);
+    } finally {
+      sb.loading = false;
+      if (refreshBtn) refreshBtn.disabled = false;
+      updateSelectedServerSummary();
+      renderServerTable();
+    }
+    return sb.servers;
+  }
+
+  // --- Desktop jampconfig.cfg / openjk.cfg Safe Parser & Importer ---
+  const CFG_BLOCKED_EXACT = new Set([
+    'r_mode',
+    'r_customwidth',
+    'r_customheight',
+    'r_customaspect',
+    'r_fullscreen',
+    'r_gldriver',
+    'r_colorbits',
+    'r_depthbits',
+    'r_stencilbits',
+    'r_texturebits',
+    'r_smp',
+    'r_swapinterval',
+    'r_gammashaders',
+    'r_primitives',
+    'r_allowextensions',
+    'r_displayrefresh',
+    'r_centerwindow',
+    'r_noborder',
+    'r_stereo',
+    'r_ignorehwgamma',
+    'r_finish',
+    'r_glignorewicked3d',
+    'r_lastvalidrenderer',
+    'r_ignoreglerrors',
+    'r_texturemode',
+    's_khz',
+    's_driver',
+    's_initsound',
+    's_useopenal',
+    's_mixahead',
+    's_mixprestep',
+    's_separation',
+    's_mutewhenunfocused',
+    's_mutewhenminimized',
+    'in_mouse',
+    'in_nograb',
+    'in_joystick',
+    'in_interactivemode',
+    'in_joyballscale',
+    'in_logitechbug',
+    'com_hunkmegs',
+    'com_zonemegs',
+    'com_soundmegs',
+    'com_bootlogo',
+    'com_introplayed',
+    'com_affinity',
+    'cl_allowdownload',
+    'cl_skipmenu',
+    'ui_bypassmainmenuload',
+    'password',
+    'rconpassword',
+  ]);
+
+  const CFG_BLOCKED_PREFIXES = [
+    'r_ext_',
+    'r_dynamicglow',
+    's_sdl',
+    's_al',
+    'joy_',
+    'fs_',
+    'net_',
+    'sv_',
+    'vm_',
+    'vid_',
+    'sys_',
+    'g_',
+    'bot_',
+    'com_wasm',
+    'cl_wasm',
+  ];
+
+  const CFG_CONTROLS_EXACT = new Set([
+    'sensitivity',
+    'm_pitch',
+    'm_yaw',
+    'm_forward',
+    'm_side',
+    'm_filter',
+    'cl_mouseaccel',
+    'cl_mouseaccelstyle',
+    'cl_mouseacceloffset',
+    'cl_mousesenscap',
+    'cl_yawspeed',
+    'cl_pitchspeed',
+    'cl_freelook',
+    'cl_run',
+    'cl_anglespeedkey',
+    'cl_autolookcenter',
+    'in_shiftedkeys',
+  ]);
+
+  const CFG_PLAYER_EXACT = new Set([
+    'name',
+    'model',
+    'saber1',
+    'saber2',
+    'color1',
+    'color2',
+    'char_color_red',
+    'char_color_green',
+    'char_color_blue',
+    'forcepowers',
+    'sex',
+    'team_model',
+    'team_headmodel',
+    'snaps',
+    'rate',
+    'com_maxfps',
+    'cl_maxpackets',
+    'cl_packetdup',
+    'cl_timenudge',
+  ]);
+
+  const CFG_AV_EXACT = new Set([
+    'r_gamma',
+    'r_overbrightbits',
+    'r_mapoverbrightbits',
+    'r_picmip',
+    's_volume',
+    's_musicvolume',
+    's_doppler',
+    's_volumevoice',
+  ]);
+
+  const CFG_UI_RENDER_SAFE = new Set([
+    'r_wideui',
+    'r_drawfog',
+    'r_dynamiclight',
+    'r_noportals',
+    'r_lodbias',
+    'r_subdivisions',
+    'r_detailtextures',
+    'r_fastsky',
+    'r_vertexlight',
+    'r_ambientscale',
+    'r_directedscale',
+    'r_intensity',
+    'r_shadows',
+    'r_simplemipmaps',
+    'r_showsky',
+  ]);
+
+  function tokenizeJkaCfgLine(line) {
+    // Strip // comments outside quotes, then split ; commands outside quotes
+    let stripped = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        stripped += ch;
+      } else if (!inQuotes && ch === '/' && line[i + 1] === '/') {
+        break;
+      } else {
+        stripped += ch;
+      }
+    }
+
+    const statements = [];
+    let cur = '';
+    inQuotes = false;
+    for (let i = 0; i < stripped.length; i++) {
+      const ch = stripped[i];
+      if (ch === '"') {
+        inQuotes = !inQuotes;
+        cur += ch;
+      } else if (!inQuotes && ch === ';') {
+        if (cur.trim()) statements.push(cur.trim());
+        cur = '';
+      } else {
+        cur += ch;
+      }
+    }
+    if (cur.trim()) statements.push(cur.trim());
+
+    const result = [];
+    for (const stmt of statements) {
+      const tokens = [];
+      let tok = '';
+      let q = false;
+      let hasToken = false;
+      for (let i = 0; i < stmt.length; i++) {
+        const ch = stmt[i];
+        if (ch === '"') {
+          q = !q;
+          hasToken = true;
+        } else if (!q && /\s/.test(ch)) {
+          if (hasToken) {
+            tokens.push(tok);
+            tok = '';
+            hasToken = false;
+          }
+        } else {
+          tok += ch;
+          hasToken = true;
+        }
+      }
+      if (hasToken) tokens.push(tok);
+      if (tokens.length > 0) result.push(tokens);
+    }
+    return result;
+  }
+
+  function classifyDesktopCvar(cvarName) {
+    const lower = String(cvarName || '').toLowerCase();
+    if (!lower || !/^[a-z0-9_.-]+$/.test(lower)) return 'skip';
+    if (CFG_BLOCKED_EXACT.has(lower)) return 'skip';
+    for (const prefix of CFG_BLOCKED_PREFIXES) {
+      if (lower.startsWith(prefix)) return 'skip';
+    }
+    if (CFG_CONTROLS_EXACT.has(lower)) return 'controls';
+    if (CFG_PLAYER_EXACT.has(lower)) return 'player';
+    if (CFG_AV_EXACT.has(lower)) return 'av';
+    if (
+      lower.startsWith('cg_') ||
+      lower.startsWith('ui_') ||
+      lower.startsWith('con_') ||
+      lower.startsWith('scr_') ||
+      lower.startsWith('mov_') ||
+      lower.startsWith('cl_draw') ||
+      CFG_UI_RENDER_SAFE.has(lower)
+    ) {
+      return 'ui';
+    }
+    return 'skip';
+  }
+
+  function sanitizeCfgVal(val) {
+    return String(val ?? '')
+      .replace(/[\r\n]/g, ' ')
+      .replace(/"/g, "'")
+      .trim();
+  }
+
+  function parseDesktopJkaConfig(text) {
+    const bindsMap = new Map();
+    const categories = {
+      ui: new Map(),
+      controls: new Map(),
+      player: new Map(),
+      av: new Map(),
+    };
+    const skipped = [];
+    let sawUnbindAll = false;
+
+    const lines = String(text || '').split(/\r?\n/);
+    for (const rawLine of lines) {
+      const stmts = tokenizeJkaCfgLine(rawLine);
+      for (const tokens of stmts) {
+        const cmd = (tokens[0] || '').toLowerCase();
+        if (cmd === 'unbindall') {
+          sawUnbindAll = true;
+          continue;
+        }
+        if (cmd === 'bind' && tokens.length >= 3) {
+          const key = tokens[1].replace(/[\r\n";\s]/g, '');
+          const action = sanitizeCfgVal(tokens.slice(2).join(' '));
+          if (key && action) {
+            bindsMap.set(key.toLowerCase(), { key, action });
+          }
+          continue;
+        }
+        if ((cmd === 'seta' || cmd === 'set' || cmd === 'setu' || cmd === 'sets') && tokens.length >= 3) {
+          const cvar = tokens[1];
+          const val = sanitizeCfgVal(tokens.slice(2).join(' '));
+          const cat = classifyDesktopCvar(cvar);
+          if (cat === 'skip') {
+            skipped.push(cvar);
+          } else {
+            categories[cat].set(cvar.toLowerCase(), { cvar, val });
+          }
+          continue;
+        }
+      }
+    }
+
+    return {
+      sawUnbindAll,
+      binds: Array.from(bindsMap.values()),
+      ui: Array.from(categories.ui.values()),
+      controls: Array.from(categories.controls.values()),
+      player: Array.from(categories.player.values()),
+      av: Array.from(categories.av.values()),
+      skipped: Array.from(new Set(skipped)),
+    };
+  }
+
+  function buildDesktopImportCommands(parsed, opts) {
+    if (!parsed) return [];
+    const o = Object.assign(
+      {
+        binds: true,
+        ui: true,
+        controls: true,
+        player: true,
+        av: true,
+        unbindall: true,
+      },
+      opts || {}
+    );
+    const cmds = [];
+    if (o.binds && parsed.binds.length > 0) {
+      if (o.unbindall) cmds.push('unbindall');
+      for (const b of parsed.binds) {
+        cmds.push(`bind ${b.key} "${b.action}"`);
+      }
+    }
+    for (const cat of ['ui', 'controls', 'player', 'av']) {
+      if (!o[cat]) continue;
+      for (const item of parsed[cat]) {
+        cmds.push(`seta ${item.cvar} "${item.val}"`);
+      }
+    }
+    return cmds;
+  }
+
+  function getImportCheckOptions() {
+    return {
+      binds: Boolean(document.getElementById('cfg-cat-binds')?.checked),
+      ui: Boolean(document.getElementById('cfg-cat-ui')?.checked),
+      controls: Boolean(document.getElementById('cfg-cat-controls')?.checked),
+      player: Boolean(document.getElementById('cfg-cat-player')?.checked),
+      av: Boolean(document.getElementById('cfg-cat-av')?.checked),
+      unbindall: Boolean(document.getElementById('cfg-opt-unbindall')?.checked),
+    };
+  }
+
+  function renderDesktopImportPreview() {
+    const previewEl = document.getElementById('cfg-import-preview');
+    const parsed = state.cfgImport.parsed;
+    if (!previewEl) return;
+    if (!parsed) {
+      previewEl.hidden = true;
+      return;
+    }
+    previewEl.hidden = false;
+
+    const nameEl = document.getElementById('cfg-preview-filename');
+    const skippedEl = document.getElementById('cfg-preview-skipped');
+    const codeEl = document.getElementById('cfg-preview-commands');
+    const applyBtn = document.getElementById('btn-cfg-apply');
+
+    if (nameEl) nameEl.textContent = state.cfgImport.filename || 'jampconfig.cfg';
+    if (skippedEl) {
+      skippedEl.textContent =
+        parsed.skipped.length > 0
+          ? `Safely skipped ${parsed.skipped.length} desktop-only display/driver cvars`
+          : 'All entries browser-safe';
+    }
+
+    const labelMap = [
+      ['cfg-cat-binds-label', `Key Binds (${parsed.binds.length})`],
+      ['cfg-cat-ui-label', `HUD, UI & Camera (${parsed.ui.length})`],
+      ['cfg-cat-controls-label', `Mouse & Controls (${parsed.controls.length})`],
+      ['cfg-cat-player-label', `Player, Model & Saber (${parsed.player.length})`],
+      ['cfg-cat-av-label', `Brightness & Audio (${parsed.av.length})`],
+    ];
+    for (const [id, text] of labelMap) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = text;
+    }
+
+    const cmds = buildDesktopImportCommands(parsed, getImportCheckOptions());
+    if (codeEl) {
+      codeEl.textContent =
+        cmds.length > 0
+          ? cmds.join('\n')
+          : '(No categories selected — check at least one option above.)';
+    }
+    if (applyBtn) {
+      applyBtn.disabled = state.cfgImport.applying || cmds.length === 0;
+    }
+  }
+
+  async function applyDesktopConfigImport(parsedOpt, optsOpt, filenameOpt) {
+    const parsed = parsedOpt || state.cfgImport.parsed;
+    if (!parsed) return { ok: false, applied: 0 };
+    const opts = optsOpt || getImportCheckOptions();
+    const filename = filenameOpt || state.cfgImport.filename || 'jampconfig.cfg';
+    const cmds = buildDesktopImportCommands(parsed, opts);
+    if (cmds.length === 0) return { ok: false, applied: 0 };
+
+    const statusEl = document.getElementById('cfg-import-status');
+    const applyBtn = document.getElementById('btn-cfg-apply');
+    state.cfgImport.applying = true;
+    if (applyBtn) applyBtn.disabled = true;
+    if (statusEl) {
+      statusEl.classList.remove('err');
+      statusEl.textContent = `Applying ${cmds.length} commands…`;
+    }
+
+    try {
+      // Execute in safe 25-command chunks so OpenJK's 16 KB Cbuf never overflows
+      const BATCH_SIZE = 25;
+      for (let i = 0; i < cmds.length; i += BATCH_SIZE) {
+        const chunk = cmds.slice(i, i + BATCH_SIZE);
+        for (const cmd of chunk) {
+          execCommand(cmd);
+        }
+        if (i + BATCH_SIZE < cmds.length) {
+          await new Promise((r) => setTimeout(r, 30));
+        }
+      }
+
+      // Sync Player Name input & gamma preview if imported
+      if (opts.player) {
+        const nameEntry = parsed.player.find((x) => x.cvar.toLowerCase() === 'name');
+        if (nameEntry && nameEntry.val) {
+          state.wtConfig.playerName = nameEntry.val;
+          const nameInput = document.getElementById('input-player-name');
+          if (nameInput) nameInput.value = nameEntry.val;
+          savePreferences();
+        }
+      }
+      if (opts.av) {
+        const gammaEntry = parsed.av.find((x) => x.cvar.toLowerCase() === 'r_gamma');
+        if (gammaEntry) {
+          const gVal = parseFloat(gammaEntry.val);
+          if (Number.isFinite(gVal)) syncCanvasGamma(gVal);
+        }
+      }
+
+      execCommand('writeconfig openjk.cfg');
+      scheduleIdbfsFlush();
+
+      const bindCount = opts.binds ? parsed.binds.length : 0;
+      const settingCount = cmds.length - bindCount - (opts.binds && opts.unbindall && bindCount > 0 ? 1 : 0);
+      const summary = `Imported ${bindCount} bind${bindCount === 1 ? '' : 's'} and ${settingCount} setting${settingCount === 1 ? '' : 's'} from ${filename} (saved to browser storage).`;
+      if (statusEl) {
+        statusEl.classList.remove('err');
+        statusEl.textContent = summary;
+      }
+      const lastMeta = { filename, bindCount, settingCount, at: Date.now() };
+      try {
+        localStorage.setItem(LAST_IMPORTED_CFG_KEY, JSON.stringify(lastMeta));
+      } catch (_) {}
+      updateLastImportedCfgLabel();
+      showToast(`Imported ${filename} (${bindCount} binds, ${settingCount} settings)`);
+      return { ok: true, applied: cmds.length, bindCount, settingCount };
+    } catch (err) {
+      const msg = String(err && err.message ? err.message : err);
+      if (statusEl) {
+        statusEl.classList.add('err');
+        statusEl.textContent = `Import failed: ${msg}`;
+      }
+      return { ok: false, error: msg };
+    } finally {
+      state.cfgImport.applying = false;
+      renderDesktopImportPreview();
+    }
+  }
+
+  function updateLastImportedCfgLabel() {
+    const el = document.getElementById('cfg-last-imported');
+    if (!el) return;
+    try {
+      const meta = JSON.parse(localStorage.getItem(LAST_IMPORTED_CFG_KEY) || 'null');
+      if (meta && meta.filename) {
+        el.textContent = `Last imported: ${meta.filename} (${meta.bindCount} binds, ${meta.settingCount} settings)`;
+        return;
+      }
+    } catch (_) {}
+    el.textContent = '';
+  }
+
+  async function handleDesktopConfigFile(file) {
+    const statusEl = document.getElementById('cfg-import-status');
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      if (statusEl) {
+        statusEl.classList.add('err');
+        statusEl.textContent = 'File is too large (> 2 MB). Please select a JKA .cfg text file.';
+      }
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = parseDesktopJkaConfig(text);
+      const totalUsable =
+        parsed.binds.length + parsed.ui.length + parsed.controls.length + parsed.player.length + parsed.av.length;
+      if (totalUsable === 0) {
+        state.cfgImport.parsed = null;
+        renderDesktopImportPreview();
+        if (statusEl) {
+          statusEl.classList.add('err');
+          statusEl.textContent = `No recognizable JKA binds or settings found in ${file.name}.`;
+        }
+        return;
+      }
+      state.cfgImport.filename = file.name;
+      state.cfgImport.parsed = parsed;
+      const unbindEl = document.getElementById('cfg-opt-unbindall');
+      if (unbindEl) unbindEl.checked = parsed.sawUnbindAll || parsed.binds.length >= 10;
+      if (statusEl) {
+        statusEl.classList.remove('err');
+        statusEl.textContent = `Ready to import from ${file.name} — review categories below and click Apply & Save Config.`;
+      }
+      renderDesktopImportPreview();
+    } catch (err) {
+      if (statusEl) {
+        statusEl.classList.add('err');
+        statusEl.textContent = `Could not read file: ${err && err.message ? err.message : err}`;
+      }
+    }
+  }
+
+  // --- Persistent autoexec.cfg Editor (IDBFS /persist/base/autoexec.cfg) ---
+  const AUTOEXEC_FS_PATH = '/persist/base/autoexec.cfg';
+
+  function normalizeAutoexecText(raw) {
+    return String(raw == null ? '' : raw).replace(/\r\n?/g, '\n');
+  }
+
+  function countNonEmptyLines(text) {
+    if (!text) return 0;
+    return text.split('\n').filter((line) => line.trim().length > 0).length;
+  }
+
+  function readAutoexecFromFS() {
+    const mod = window.Module;
+    if (!mod || !mod.FS) return state.autoexec.savedText || '';
+    try {
+      if (mod.FS.analyzePath(AUTOEXEC_FS_PATH).exists) {
+        return normalizeAutoexecText(mod.FS.readFile(AUTOEXEC_FS_PATH, { encoding: 'utf8' }));
+      }
+    } catch (e) {
+      console.warn('[OpenJK] Failed to read autoexec.cfg:', e);
+    }
+    return '';
+  }
+
+  function updateAutoexecMeta(currentText) {
+    const metaEl = document.getElementById('autoexec-meta');
+    if (!metaEl) return;
+    const text = normalizeAutoexecText(currentText);
+    const lines = countNonEmptyLines(text);
+    const dirty = text !== normalizeAutoexecText(state.autoexec.savedText);
+    state.autoexec.dirty = dirty;
+    if (dirty) {
+      metaEl.textContent = `${lines} line${lines === 1 ? '' : 's'} · Unsaved changes`;
+    } else if (lines > 0) {
+      metaEl.textContent = `${lines} line${lines === 1 ? '' : 's'} · Saved (runs on startup)`;
+    } else {
+      metaEl.textContent = 'Runs automatically on startup';
+    }
+  }
+
+  function loadAutoexecIntoEditor({ force = false } = {}) {
+    const editor = document.getElementById('textarea-autoexec');
+    if (!editor) return;
+    if (!force && state.autoexec.dirty) return;
+    const text = readAutoexecFromFS();
+    state.autoexec.savedText = text;
+    state.autoexec.loaded = true;
+    state.autoexec.dirty = false;
+    editor.value = text;
+    updateAutoexecMeta(text);
+  }
+
+  async function saveAutoexecConfig(rawText, { exec = true } = {}) {
+    if (state.autoexec.saving) return { ok: false, error: 'Already saving' };
+    const editor = document.getElementById('textarea-autoexec');
+    const statusEl = document.getElementById('autoexec-status');
+    const saveBtn = document.getElementById('btn-autoexec-save');
+    const mod = window.Module;
+
+    if (!mod || !mod.FS) {
+      if (statusEl) {
+        statusEl.classList.add('err');
+        statusEl.textContent = 'Engine filesystem is still loading — try again in a moment.';
+      }
+      return { ok: false, error: 'Engine FS not ready' };
+    }
+
+    const normalized = normalizeAutoexecText(rawText != null ? rawText : editor ? editor.value : '');
+    const toWrite = normalized.length > 0 && !normalized.endsWith('\n') ? normalized + '\n' : normalized;
+    const activeLines = countNonEmptyLines(normalized);
+
+    state.autoexec.saving = true;
+    if (saveBtn) {
+      saveBtn.disabled = true;
+      saveBtn.textContent = 'Saving…';
+    }
+    if (statusEl) {
+      statusEl.classList.remove('err');
+      statusEl.textContent = 'Saving autoexec.cfg…';
+    }
+
+    try {
+      try {
+        mod.FS.mkdir('/persist');
+      } catch (_) {}
+      try {
+        mod.FS.mkdir('/persist/base');
+      } catch (_) {}
+
+      mod.FS.writeFile(AUTOEXEC_FS_PATH, toWrite);
+      state.autoexec.savedText = toWrite;
+      state.autoexec.loaded = true;
+      state.autoexec.dirty = false;
+      if (editor && editor.value !== toWrite) {
+        editor.value = toWrite;
+      }
+      updateAutoexecMeta(toWrite);
+
+      let executed = false;
+      if (exec && state.engineReady && activeLines > 0) {
+        execCommand('exec autoexec.cfg');
+        executed = true;
+        // Refresh HUD / gamma / status after commands execute on next frame
+        setTimeout(() => {
+          updateHud();
+        }, 150);
+      }
+
+      await flushIdbfsNow();
+
+      if (statusEl) {
+        statusEl.classList.remove('err');
+        if (activeLines === 0) {
+          statusEl.textContent = 'Cleared autoexec.cfg and saved to browser storage.';
+        } else if (executed) {
+          statusEl.textContent = `Saved & ran autoexec.cfg (${activeLines} line${activeLines === 1 ? '' : 's'}).`;
+        } else {
+          statusEl.textContent = `Saved autoexec.cfg (${activeLines} line${activeLines === 1 ? '' : 's'}) — will run automatically on startup.`;
+        }
+      }
+      appendConsole(`[Autoexec] Saved ${AUTOEXEC_FS_PATH} (${activeLines} line${activeLines === 1 ? '' : 's'}${executed ? ', executed live' : ''}).`);
+      return { ok: true, lines: activeLines, executed };
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      if (statusEl) {
+        statusEl.classList.add('err');
+        statusEl.textContent = `Failed to save autoexec.cfg: ${msg}`;
+      }
+      return { ok: false, error: msg };
+    } finally {
+      state.autoexec.saving = false;
+      if (saveBtn) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = 'Save & Run';
+      }
+    }
+  }
+
+  async function handleAutoexecFileUpload(file) {
+    const editor = document.getElementById('textarea-autoexec');
+    const statusEl = document.getElementById('autoexec-status');
+    if (!file || !editor) return;
+    if (file.size > 1024 * 1024) {
+      if (statusEl) {
+        statusEl.classList.add('err');
+        statusEl.textContent = 'File is too large (max 1 MB). Choose a plain-text .cfg file.';
+      }
+      return;
+    }
+    try {
+      const text = normalizeAutoexecText(await file.text());
+      editor.value = text;
+      updateAutoexecMeta(text);
+      editor.focus();
+      if (statusEl) {
+        statusEl.classList.remove('err');
+        const lines = countNonEmptyLines(text);
+        statusEl.textContent = `Loaded ${file.name} (${lines} line${lines === 1 ? '' : 's'}) into editor — click Save & Run to apply.`;
+      }
+    } catch (err) {
+      if (statusEl) {
+        statusEl.classList.add('err');
+        statusEl.textContent = `Could not read file: ${err && err.message ? err.message : err}`;
+      }
+    }
+  }
+
+  function downloadAutoexecFile() {
+    const editor = document.getElementById('textarea-autoexec');
+    const text = normalizeAutoexecText(editor ? editor.value : readAutoexecFromFS());
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'autoexec.cfg';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function wireDialogTabs() {
+    const tablist = document.querySelector('#connect-dialog .dialog-tablist');
+    if (!tablist) return;
+    const tabs = Array.from(tablist.querySelectorAll('button[role="tab"]'));
+    const panels = tabs.map((t) => document.querySelector(`#connect-dialog [role="tabpanel"][aria-labelledby="${t.id}"]`));
+
+    const selectTab = (selectedTab, { focus = false } = {}) => {
+      tabs.forEach((tab, idx) => {
+        const isSel = tab === selectedTab;
+        tab.setAttribute('aria-selected', String(isSel));
+        tab.toggleAttribute('focusgroupstart', isSel);
+        if (!Object.hasOwn(HTMLElement.prototype, 'focusGroup')) {
+          tab.tabIndex = isSel ? 0 : -1;
+        }
+        const panel = panels[idx];
+        if (panel) {
+          panel.hidden = isSel ? false : 'until-found';
+        }
+      });
+      if (focus) {
+        selectedTab.focus();
+      }
+      if (typeof selectedTab.scrollIntoView === 'function') {
+        try {
+          selectedTab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+        } catch (_) {}
+      }
+    };
+
+    // Sync initial roving tabindex fallback where native focusgroup isn't supported
+    if (!Object.hasOwn(HTMLElement.prototype, 'focusGroup')) {
+      const initial = tabs.find((t) => t.getAttribute('aria-selected') === 'true') || tabs[0];
+      tabs.forEach((t) => {
+        t.tabIndex = t === initial ? 0 : -1;
+      });
+    }
+
+    tabs.forEach((tab, idx) => {
+      tab.addEventListener('click', () => selectTab(tab));
+      // Selection follows focus (matches tabs guide & native focusgroup)
+      tab.addEventListener('focus', () => selectTab(tab));
+
+      if (!Object.hasOwn(HTMLElement.prototype, 'focusGroup')) {
+        tab.addEventListener('keydown', (ev) => {
+          let targetIdx = -1;
+          if (ev.key === 'ArrowRight') targetIdx = (idx + 1) % tabs.length;
+          else if (ev.key === 'ArrowLeft') targetIdx = (idx - 1 + tabs.length) % tabs.length;
+          else if (ev.key === 'Home') targetIdx = 0;
+          else if (ev.key === 'End') targetIdx = tabs.length - 1;
+          if (targetIdx >= 0) {
+            ev.preventDefault();
+            selectTab(tabs[targetIdx], { focus: true });
+          }
+        });
+      }
+
+      const panel = panels[idx];
+      if (panel) {
+        // Sync tab state when browser find-in-page matches text inside hidden="until-found"
+        panel.addEventListener('beforematch', () => selectTab(tab));
+      }
+    });
+  }
+
   function openConnectDialog() {
     const dlg = document.getElementById('connect-dialog');
     if (!dlg || dlg.open) return;
@@ -3513,6 +4702,9 @@
     dlg.showModal();
     updateOrientationUI();
     updateMobileControlsVisibility();
+    updateSelectedServerSummary();
+    loadAutoexecIntoEditor({ force: false });
+    fetchServerBrowser({ force: false });
   }
 
   function wireUI() {
@@ -4110,11 +5302,160 @@
 
     const wtUrlInput = document.getElementById('input-wt-url');
     const serverAddrInput = document.getElementById('input-server-addr');
+    const passInputEl = document.getElementById('input-password');
+    const btnTogglePassword = document.getElementById('btn-toggle-password');
+    const serverSearchInput = document.getElementById('input-server-search');
+    const btnRefreshServers = document.getElementById('btn-refresh-servers');
+    const importCfgInput = document.getElementById('input-import-cfg');
+    const cfgDropzone = document.getElementById('cfg-dropzone');
+    const btnCfgApply = document.getElementById('btn-cfg-apply');
+    const btnCfgCancel = document.getElementById('btn-cfg-cancel');
+
+    wireDialogTabs();
+    loadRecentServers();
+    updateLastImportedCfgLabel();
+
+    if (btnTogglePassword && passInputEl) {
+      btnTogglePassword.addEventListener('click', () => {
+        const showing = passInputEl.type === 'text';
+        passInputEl.type = showing ? 'password' : 'text';
+        btnTogglePassword.setAttribute('aria-pressed', String(!showing));
+        btnTogglePassword.setAttribute('aria-label', showing ? 'Show password' : 'Hide password');
+        btnTogglePassword.textContent = showing ? 'Show' : 'Hide';
+      });
+    }
+
+    for (const btn of document.querySelectorAll('.server-filter-btn[data-server-filter]')) {
+      btn.addEventListener('click', () => {
+        const nextFilter = btn.dataset.serverFilter || 'ctf';
+        state.serverBrowser.filter = nextFilter;
+        for (const other of document.querySelectorAll('.server-filter-btn[data-server-filter]')) {
+          other.setAttribute('aria-pressed', String(other === btn));
+        }
+        renderServerTable();
+        const wrap = document.getElementById('server-table-wrapper');
+        if (wrap) wrap.scrollTop = 0;
+      });
+    }
+
+    if (serverSearchInput) {
+      serverSearchInput.addEventListener('input', () => {
+        state.serverBrowser.query = serverSearchInput.value || '';
+        renderServerTable();
+        const wrap = document.getElementById('server-table-wrapper');
+        if (wrap) wrap.scrollTop = 0;
+      });
+      serverSearchInput.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.isComposing) {
+          ev.preventDefault();
+        }
+      });
+    }
+
+    if (btnRefreshServers) {
+      btnRefreshServers.addEventListener('click', () => {
+        fetchServerBrowser({ force: true });
+      });
+    }
+
+    if (importCfgInput) {
+      importCfgInput.addEventListener('change', () => {
+        const file = importCfgInput.files && importCfgInput.files[0];
+        if (file) handleDesktopConfigFile(file);
+        importCfgInput.value = '';
+      });
+    }
+
+    if (cfgDropzone) {
+      const stop = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+      };
+      cfgDropzone.addEventListener('dragenter', (ev) => {
+        stop(ev);
+        cfgDropzone.classList.add('drag-over');
+      });
+      cfgDropzone.addEventListener('dragover', (ev) => {
+        stop(ev);
+        cfgDropzone.classList.add('drag-over');
+      });
+      cfgDropzone.addEventListener('dragleave', (ev) => {
+        stop(ev);
+        cfgDropzone.classList.remove('drag-over');
+      });
+      cfgDropzone.addEventListener('drop', (ev) => {
+        stop(ev);
+        cfgDropzone.classList.remove('drag-over');
+        const file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+        if (file) handleDesktopConfigFile(file);
+      });
+    }
+
+    for (const id of ['cfg-cat-binds', 'cfg-cat-ui', 'cfg-cat-controls', 'cfg-cat-player', 'cfg-cat-av', 'cfg-opt-unbindall']) {
+      const cb = document.getElementById(id);
+      if (cb) cb.addEventListener('change', renderDesktopImportPreview);
+    }
+
+    if (btnCfgCancel) {
+      btnCfgCancel.addEventListener('click', () => {
+        state.cfgImport.parsed = null;
+        state.cfgImport.filename = '';
+        renderDesktopImportPreview();
+        const statusEl = document.getElementById('cfg-import-status');
+        if (statusEl) statusEl.textContent = '';
+      });
+    }
+
+    if (btnCfgApply) {
+      btnCfgApply.addEventListener('click', () => {
+        applyDesktopConfigImport();
+      });
+    }
+
+    const autoexecEditor = document.getElementById('textarea-autoexec');
+    const autoexecFileInput = document.getElementById('input-autoexec-file');
+    const btnAutoexecSave = document.getElementById('btn-autoexec-save');
+    const btnAutoexecDownload = document.getElementById('btn-autoexec-download');
+
+    if (autoexecEditor) {
+      autoexecEditor.addEventListener('input', () => {
+        updateAutoexecMeta(autoexecEditor.value);
+      });
+      autoexecEditor.addEventListener('keydown', (ev) => {
+        if ((ev.ctrlKey || ev.metaKey) && (ev.key === 's' || ev.key === 'S')) {
+          ev.preventDefault();
+          saveAutoexecConfig(autoexecEditor.value, { exec: true });
+        }
+      });
+    }
+
+    if (autoexecFileInput) {
+      autoexecFileInput.addEventListener('change', () => {
+        const file = autoexecFileInput.files && autoexecFileInput.files[0];
+        if (file) handleAutoexecFileUpload(file);
+        autoexecFileInput.value = '';
+      });
+    }
+
+    if (btnAutoexecSave) {
+      btnAutoexecSave.addEventListener('click', () => {
+        saveAutoexecConfig(autoexecEditor ? autoexecEditor.value : '', { exec: true });
+      });
+    }
+
+    if (btnAutoexecDownload) {
+      btnAutoexecDownload.addEventListener('click', () => {
+        downloadAutoexecFile();
+      });
+    }
+
     let serverAddrTouched = false;
     if (serverAddrInput) {
       serverAddrInput.addEventListener('input', () => {
         serverAddrTouched = serverAddrInput.value.trim().length > 0;
         serverAddrInput.removeAttribute('aria-invalid');
+        updateSelectedServerSummary();
+        syncSelectedServerRowUI();
       });
     }
     if (wtUrlInput && serverAddrInput) {
@@ -4145,14 +5486,18 @@
         const password = (document.getElementById('input-password')?.value || '').trim();
 
         if (!wtUrl && !serverAddr) {
-          if (errEl) errEl.textContent = 'Please enter a JKA server address or WebTransport gateway URL.';
+          if (errEl) errEl.textContent = 'Please select a server above or enter a server address.';
+          const adv = document.getElementById('advanced-connect-details');
+          if (adv) adv.open = true;
           if (serverAddrInput) {
             serverAddrInput.setAttribute('aria-invalid', 'true');
             serverAddrInput.focus();
           }
           return;
         }
-        if (errEl) errEl.textContent = 'Probing certificate & connecting via WebTransport...';
+        if (errEl) errEl.textContent = 'Connecting to server…';
+        const connectBtnEl = document.getElementById('btn-connect');
+        if (connectBtnEl) connectBtnEl.disabled = true;
 
         unlockAudio();
         savePreferences();
@@ -4170,6 +5515,8 @@
           const msg = String(err && err.message ? err.message : err);
           state.net.lastError = msg;
           if (errEl) errEl.textContent = `Connection failed: ${msg}`;
+        } finally {
+          if (connectBtnEl) connectBtnEl.disabled = false;
         }
       });
 
@@ -4221,6 +5568,11 @@
         if (saved.wtUrl) state.wtConfig.wtUrl = saved.wtUrl;
         if (saved.serverAddr) state.wtConfig.serverAddr = saved.serverAddr;
         if (saved.playerName) state.wtConfig.playerName = saved.playerName;
+        if (typeof saved.password === 'string' && localStorage.getItem('openjk_default_pw_v1') === '1') {
+          state.wtConfig.password = saved.password;
+        } else {
+          state.wtConfig.password = DEFAULT_SERVER_PASSWORD;
+        }
         if (typeof saved.touchSens === 'number' && Number.isFinite(saved.touchSens)) {
           state.touchSens = Math.max(0.4, Math.min(3.0, saved.touchSens));
         }
@@ -4342,6 +5694,8 @@
     if (hashInput) hashInput.value = state.wtConfig.certHashBase64;
     if (nameInput) nameInput.value = state.wtConfig.playerName;
     if (passInput) passInput.value = state.wtConfig.password;
+    updateSelectedServerSummary();
+    fetchServerBrowser({ force: false });
 
     return params.get('autoconnect') === '1';
   }
@@ -4376,11 +5730,6 @@
       '+set', 'in_InteractiveMode', '0',
       '+set', 'in_nograb', '0',
       '+set', 's_khz', '44',
-      '+set', 's_volume', '0.5',
-      '+set', 'rate', '90000',
-      '+set', 'snaps', '40',
-      '+set', 'cl_maxpackets', '125',
-      '+set', 'cl_timenudge', '0',
       '+set', 'name', state.wtConfig.playerName || 'WebPadawan',
     ];
 
@@ -4389,7 +5738,7 @@
       noInitialRun: false,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + '?v=live-mvp-10';
+        return '/' + path + '?v=live-mvp-12';
       },
       preRun: [
         function () {
@@ -4409,12 +5758,36 @@
                 try {
                   mod.FS.mkdir('/persist/base');
                 } catch (_) {}
+                // One-time migration: switch previously auto-saved r_wideUI "0" in openjk.cfg
+                // to "1" (proportional 1:1 widescreen HUD anchored to edges + full-width console)
+                // before Com_ExecuteCfg runs openjk.cfg and autoexec.cfg.
+                try {
+                  if (localStorage.getItem('openjk_wideui_v2_migrated') !== '1') {
+                    localStorage.setItem('openjk_wideui_v2_migrated', '1');
+                    const cfgPath = '/persist/base/openjk.cfg';
+                    if (mod.FS.analyzePath(cfgPath).exists) {
+                      const rawCfg = mod.FS.readFile(cfgPath, { encoding: 'utf8' });
+                      const updated = rawCfg.replace(
+                        /^[ \t]*seta?[ \t]+r_wideUI[ \t]+"?0"?[ \t]*$/gim,
+                        'seta r_wideUI "1"'
+                      );
+                      if (updated !== rawCfg) {
+                        mod.FS.writeFile(cfgPath, updated);
+                        scheduleIdbfsFlush();
+                      }
+                    }
+                  }
+                } catch (_) {}
+                loadAutoexecIntoEditor({ force: false });
                 if (hasDep) {
                   mod.removeRunDependency('idbfs-hydrate');
                 } else if (state.engineReady) {
                   try {
                     if (mod.FS.analyzePath('/persist/base/openjk.cfg').exists) {
                       execCommand('exec openjk.cfg');
+                    }
+                    if (mod.FS.analyzePath(AUTOEXEC_FS_PATH).exists) {
+                      execCommand('exec autoexec.cfg');
                     }
                   } catch (_) {}
                 }
@@ -4478,7 +5851,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = '/openjk.js?v=live-mvp-10';
+    script.src = '/openjk.js?v=live-mvp-12';
     script.async = true;
     document.body.appendChild(script);
   }
@@ -4491,6 +5864,15 @@
     resolveConnectionPlan,
     exec: execCommand,
     getStatus: getLiveStatus,
+    refreshServers: (force = true) => fetchServerBrowser({ force }),
+    getServers: () => state.serverBrowser.servers.slice(),
+    parseDesktopJkaConfig,
+    importDesktopConfigText: async (text, opts, filename = 'jampconfig.cfg') => {
+      const parsed = parseDesktopJkaConfig(text);
+      return applyDesktopConfigImport(parsed, opts, filename);
+    },
+    getAutoexec: readAutoexecFromFS,
+    saveAutoexec: saveAutoexecConfig,
     getSimStats: () => ({
       rafPeriodMs: Number(simSched.rafPeriodMs.toFixed(3)),
       subdivisions: simSched.subdivisions,

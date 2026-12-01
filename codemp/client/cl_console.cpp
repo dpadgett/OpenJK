@@ -30,6 +30,20 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "qcommon/game_version.h"
 #include "qcommon/q_version.h"
 
+#ifdef __EMSCRIPTEN__
+extern "C" float R_Get2DVirtualWidth( void );
+extern "C" void R_Set2DAnchor( int anchor );
+#define CON_2D_ANCHOR_CENTER	0
+#define CON_2D_ANCHOR_LEFT		1
+#define CON_2D_ANCHOR_RAW		3
+#else
+static inline float R_Get2DVirtualWidth( void ) { return (float)SCREEN_WIDTH; }
+static inline void R_Set2DAnchor( int anchor ) { (void)anchor; }
+#define CON_2D_ANCHOR_CENTER	0
+#define CON_2D_ANCHOR_LEFT		1
+#define CON_2D_ANCHOR_RAW		3
+#endif
+
 
 int g_console_field_width = 78;
 
@@ -465,7 +479,7 @@ void Con_CheckResize (void)
 	con.charWidth = charWidth;
 	con.charHeight = scale * SMALLCHAR_HEIGHT;
 	con.linewidth = width;
-	con.xadjust = ((float)SCREEN_WIDTH) / cls.glconfig.vidWidth;
+	con.xadjust = R_Get2DVirtualWidth() / cls.glconfig.vidWidth;
 	con.yadjust = ((float)SCREEN_HEIGHT) / cls.glconfig.vidHeight;
 	g_consoleField.widthInChars = width - 1; // Command prompt
 
@@ -750,6 +764,7 @@ void Con_DrawNotify (void)
 		iPixelHeightToAdvance = 2+(1.3/con.yadjust) * re->Font_HeightPixels(iFontIndex, fFontScale);
 	}
 
+	R_Set2DAnchor( CON_2D_ANCHOR_RAW );
 	v = 0;
 	for (i= con.current-NUM_CON_TIMES+1 ; i<=con.current ; i++)
 	{
@@ -825,6 +840,7 @@ void Con_DrawNotify (void)
 	}
 
 	re->SetColor( NULL );
+	R_Set2DAnchor( CON_2D_ANCHOR_CENTER );
 
 	if (Key_GetCatcher( ) & (KEYCATCH_UI | KEYCATCH_CGAME) ) {
 		return;
@@ -833,6 +849,7 @@ void Con_DrawNotify (void)
 	// draw the chat line
 	if ( Key_GetCatcher( ) & KEYCATCH_MESSAGE )
 	{
+		R_Set2DAnchor( CON_2D_ANCHOR_LEFT );
 		if (chat_team)
 		{
 			chattext = SE_GetString("MP_SVGAME", "SAY_TEAM");
@@ -849,6 +866,7 @@ void Con_DrawNotify (void)
 		Field_BigDraw( &chatField, skip * BIGCHAR_WIDTH, v, qtrue, qtrue );
 
 		v += BIGCHAR_HEIGHT;
+		R_Set2DAnchor( CON_2D_ANCHOR_CENTER );
 	}
 
 }
@@ -900,6 +918,8 @@ void Con_DrawSolidConsole( float frac ) {
 
 	re->SetColor( console_color );
 	re->DrawStretchPic( 0, y, SCREEN_WIDTH, 2, 0, 0, 0, 0, cls.whiteShader );
+
+	R_Set2DAnchor( CON_2D_ANCHOR_RAW );
 
 	i = strlen( JK_VERSION );
 
@@ -1002,6 +1022,7 @@ void Con_DrawSolidConsole( float frac ) {
 	}
 
 	re->SetColor( NULL );
+	R_Set2DAnchor( CON_2D_ANCHOR_CENTER );
 }
 
 

@@ -1090,6 +1090,7 @@ typedef struct trGlobals_s {
 
 	float					rangedFog;
 	float					distanceCull;
+	int						anchor2D;
 } trGlobals_t;
 
 struct glconfigExt_t
@@ -1266,8 +1267,16 @@ extern	cvar_t	*r_marksOnTriangleMeshes;
 extern	cvar_t	*r_aspectCorrectFonts;
 extern	cvar_t	*r_wideUI;
 
-float	R_Get2DVirtualWidth( void );
-float	R_Get2DBias( void );
+#define R_2D_ANCHOR_CENTER	0
+#define R_2D_ANCHOR_LEFT	1
+#define R_2D_ANCHOR_RIGHT	2
+#define R_2D_ANCHOR_RAW		3
+
+extern "C" {
+	float	R_Get2DVirtualWidth( void );
+	float	R_Get2DBias( void );
+	void	R_Set2DAnchor( int anchor );
+}
 
 /*
 Ghoul2 Insert Start
@@ -1813,6 +1822,7 @@ typedef struct stretchPicCommand_s {
 	float	w, h;
 	float	s1, t1;
 	float	s2, t2;
+	int		anchor;
 } stretchPicCommand_t;
 
 typedef struct rotatePicCommand_s {
@@ -1823,6 +1833,7 @@ typedef struct rotatePicCommand_s {
 	float	s1, t1;
 	float	s2, t2;
 	float	a;
+	int		anchor;
 } rotatePicCommand_t;
 
 typedef struct drawSurfsCommand_s {

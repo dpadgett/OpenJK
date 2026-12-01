@@ -243,6 +243,7 @@ void RE_StretchPic ( float x, float y, float w, float h,
 	cmd->t1 = t1;
 	cmd->s2 = s2;
 	cmd->t2 = t2;
+	cmd->anchor = tr.anchor2D;
 }
 
 /*
@@ -272,6 +273,7 @@ void RE_RotatePic ( float x, float y, float w, float h,
 	cmd->s2 = s2;
 	cmd->t2 = t2;
 	cmd->a = a;
+	cmd->anchor = tr.anchor2D;
 }
 
 /*
@@ -302,6 +304,7 @@ void RE_RotatePic2 ( float x, float y, float w, float h,
 	cmd->s2 = s2;
 	cmd->t2 = t2;
 	cmd->a = a;
+	cmd->anchor = tr.anchor2D;
 }
 
 void RE_RenderWorldEffects(void)
@@ -415,6 +418,7 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 	extern void R_SyncWorldMapOverbright( void );
 	R_SyncWorldMapOverbright();
 #endif
+	tr.anchor2D = R_2D_ANCHOR_CENTER;
 
 	// check for errors
 #ifndef __EMSCRIPTEN__

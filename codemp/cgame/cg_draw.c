@@ -31,6 +31,19 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "ui/ui_shared.h"
 #include "ui/ui_public.h"
 
+#ifdef __EMSCRIPTEN__
+extern void R_Set2DAnchor( int anchor );
+#define CG_2D_ANCHOR_CENTER	0
+#define CG_2D_ANCHOR_LEFT	1
+#define CG_2D_ANCHOR_RIGHT	2
+#define CG_Set2DAnchor(a)	R_Set2DAnchor(a)
+#else
+#define CG_2D_ANCHOR_CENTER	0
+#define CG_2D_ANCHOR_LEFT	1
+#define CG_2D_ANCHOR_RIGHT	2
+#define CG_Set2DAnchor(a)	((void)0)
+#endif
+
 extern float CG_RadiusForCent( centity_t *cent );
 qboolean CG_WorldCoordToScreenCoordFloat(vec3_t worldCoord, float *x, float *y);
 qboolean CG_CalcMuzzlePoint( int entityNum, vec3_t muzzle );
@@ -1399,7 +1412,8 @@ void CG_DrawHUD(centity_t	*cent)
 		char ammoString[64];
 		int weapX = x;
 		float smScale = 0.6f;
-		
+
+		CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 		CG_Text_Paint(x+5, y+40+CG_Text_Height(0,1.0,FONT_HUD)+5, smScale, colorTable[CT_WHITE], 
 			va( "Health" ), 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
 
@@ -1444,13 +1458,15 @@ void CG_DrawHUD(centity_t	*cent)
 		{
 			Com_sprintf(ammoString, sizeof(ammoString), "%i", cg.snap->ps.ammo[weaponData[cent->currentState.weapon].ammoIndex]);
 		}
-		
+
+		CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 		CG_Text_Paint(SCREEN_WIDTH-(weapX+16+32), y+40, 1.0, colorTable[CT_HUD_ORANGE], 
 			ammoString, 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
 
 		CG_Text_Paint(SCREEN_WIDTH-(x+18+14+32), y+40+14, 1.0, colorTable[CT_ICON_BLUE], 
 			va( "%i", cg.snap->ps.fd.forcePower), 0, 0, 0/*ITEM_TEXTSTYLE_SHADOWED*/, FONT_HUD);
 
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 		return;
 	}
 	else
@@ -1461,10 +1477,12 @@ void CG_DrawHUD(centity_t	*cent)
 
 		if (cg.predictedPlayerState.pm_type != PM_SPECTATOR)
 		{
+			CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 			CG_DrawProportionalString( x+16, y+40, va( "%i", cg.snap->ps.stats[STAT_HEALTH] ), UI_SMALLFONT|UI_DROPSHADOW, colorTable[CT_HUD_RED] );
 
 			CG_DrawProportionalString( x+18+14, y+40+14, va( "%i", cg.snap->ps.stats[STAT_ARMOR] ), UI_SMALLFONT|UI_DROPSHADOW, colorTable[CT_HUD_GREEN] );
 
+			CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 			CG_DrawSimpleForcePower( cent );
 
 			if ( cent->currentState.weapon == WP_SABER )
@@ -1472,6 +1490,7 @@ void CG_DrawHUD(centity_t	*cent)
 			else
 				CG_DrawSimpleAmmo( cent );
 
+			CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 			//TODO Add score line
 		}
 
@@ -1481,6 +1500,7 @@ void CG_DrawHUD(centity_t	*cent)
 	if (cg.predictedPlayerState.pm_type != PM_SPECTATOR)
 	{
 		// Draw the left HUD
+		CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 		menuHUD = Menus_FindByName("lefthud");
 		Menu_Paint( menuHUD, qtrue );
 
@@ -1563,6 +1583,7 @@ void CG_DrawHUD(centity_t	*cent)
 			scoreStr = va("%s: %i", CG_GetStringEdString("MP_INGAME", "SCORE"), cg.snap->ps.persistant[PERS_SCORE]);
 		}
 
+		CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 		menuHUD = Menus_FindByName("righthud");
 		Menu_Paint( menuHUD, qtrue );
 
@@ -1626,6 +1647,7 @@ void CG_DrawHUD(centity_t	*cent)
 		{
 			//trap->Error( ERR_DROP, "CG_ChatBox_ArrayInsert: unable to locate HUD menu file ");
 		}
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 	}
 }
 
@@ -4355,6 +4377,7 @@ CG_DrawUpperRight
 static void CG_DrawUpperRight( void ) {
 	float	y = 0;
 
+	CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 	trap->R_SetColor( colorTable[CT_WHITE] );
 
 	if ( cgs.gametype >= GT_TEAM && cg_drawTeamOverlay.integer == 1 ) {
@@ -4390,6 +4413,7 @@ static void CG_DrawUpperRight( void ) {
 	y = CG_DrawMiniScoreboard ( y );
 
 	CG_DrawPowerupIcons(y);
+	CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 }
 
 /*
@@ -4599,6 +4623,7 @@ static void CG_DrawLagometer( void ) {
 	//
 	// draw the graph
 	//
+	CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 	x = 640 - 48;
 	y = 480 - 144;
 
@@ -4682,6 +4707,7 @@ static void CG_DrawLagometer( void ) {
 		CG_DrawBigString( ax, ay, "snc", 1.0 );
 	}
 
+	CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 	CG_DrawDisconnect();
 }
 
@@ -6854,10 +6880,12 @@ static void CG_DrawSpectator(void)
 		trap->R_SetColor( colorTable[CT_WHITE] );
 		if ( cgs.clientinfo[cgs.duelist1].modelIcon )
 		{
+			CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 			CG_DrawPic( 10, SCREEN_HEIGHT-(size*1.5), size, size, cgs.clientinfo[cgs.duelist1].modelIcon );
 		}
 		if ( cgs.clientinfo[cgs.duelist2].modelIcon )
 		{
+			CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 			CG_DrawPic( SCREEN_WIDTH-size-10, SCREEN_HEIGHT-(size*1.5), size, size, cgs.clientinfo[cgs.duelist2].modelIcon );
 		}
 
@@ -6866,16 +6894,20 @@ static void CG_DrawSpectator(void)
 		{
 			if ( cgs.showDuelHealths >= 1)
 			{	// draw the healths on the two guys - how does this interact with power duel, though?
+				CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 				CG_DrawDuelistHealth ( 10, SCREEN_HEIGHT-(size*1.5) - 12, 64, 8, 1 );
+				CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 				CG_DrawDuelistHealth ( SCREEN_WIDTH-size-10, SCREEN_HEIGHT-(size*1.5) - 12, 64, 8, 2 );
 			}
 		}
 
 		if (cgs.gametype != GT_POWERDUEL)
 		{
+			CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 			Com_sprintf(text, sizeof(text), "%i/%i", cgs.clientinfo[cgs.duelist1].score, cgs.fraglimit );
 			CG_Text_Paint( 42 - CG_Text_Width( text, 1.0f, 2 ) / 2, SCREEN_HEIGHT-(size*1.5) + 64, 1.0f, colorWhite, text, 0, 0, 0, 2 );
 
+			CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 			Com_sprintf(text, sizeof(text), "%i/%i", cgs.clientinfo[cgs.duelist2].score, cgs.fraglimit );
 			CG_Text_Paint( SCREEN_WIDTH-size+22 - CG_Text_Width( text, 1.0f, 2 ) / 2, SCREEN_HEIGHT-(size*1.5) + 64, 1.0f, colorWhite, text, 0, 0, 0, 2 );
 		}
@@ -6884,9 +6916,11 @@ static void CG_DrawSpectator(void)
 		{
 			if ( cgs.clientinfo[cgs.duelist3].modelIcon )
 			{
+				CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 				CG_DrawPic( SCREEN_WIDTH-size-10, SCREEN_HEIGHT-(size*2.8), size, size, cgs.clientinfo[cgs.duelist3].modelIcon );
 			}
 		}
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 	}
 	else
 	{
@@ -8477,7 +8511,9 @@ static void CG_Draw2D( void ) {
 
 	if ( cg.snap->ps.pm_type == PM_INTERMISSION ) {
 		CG_DrawIntermission();
+		CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 		CG_ChatBox_DrawStrings();
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 		return;
 	}
 
@@ -8490,20 +8526,28 @@ static void CG_Draw2D( void ) {
 
 	if (cg.snap->ps.holocronBits)
 	{
+		CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 		CG_DrawHolocronIcons();
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 	}
 	if (cg.snap->ps.fd.forcePowersActive || cg.snap->ps.fd.forceRageRecoveryTime > cg.time)
 	{
+		CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 		CG_DrawActivePowers();
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 	}
 
 	if (cg.snap->ps.jetpackFuel < 100)
 	{ //draw it as long as it isn't full
+		CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
         CG_DrawJetpackFuel();
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 	}
 	if (cg.snap->ps.cloakFuel < 100)
 	{ //draw it as long as it isn't full
+		CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 		CG_DrawCloakFuel();
+		CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 	}
 	if (cg.predictedPlayerState.emplacedIndex > 0)
 	{
@@ -8511,7 +8555,9 @@ static void CG_Draw2D( void ) {
 
 		if (eweb->currentState.weapon == WP_NONE)
 		{ //using an e-web, draw its health
+			CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 			CG_DrawEWebHealth();
+			CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 		}
 	}
 
@@ -8585,7 +8631,9 @@ static void CG_Draw2D( void ) {
 				//Powerups now done with upperright stuff
 				//CG_DrawPowerupIcons();
 
+				CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 				CG_DrawFlagStatus();
+				CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 			}
 
 			CG_SaberClashFlare();
@@ -8595,7 +8643,9 @@ static void CG_Draw2D( void ) {
 				CG_DrawStats();
 			}
 
+			CG_Set2DAnchor( CG_2D_ANCHOR_RIGHT );
 			CG_DrawPickupItem();
+			CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 			//Do we want to use this system again at some point?
 			//CG_DrawReward();
 		}
@@ -8641,8 +8691,10 @@ static void CG_Draw2D( void ) {
 		}
 	}
 
+	CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 	CG_DrawVote();
 	CG_DrawTeamVote();
+	CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 
 	CG_DrawLagometer();
 
@@ -8832,7 +8884,9 @@ static void CG_Draw2D( void ) {
 	}
 
 	// always draw chat
+	CG_Set2DAnchor( CG_2D_ANCHOR_LEFT );
 	CG_ChatBox_DrawStrings();
+	CG_Set2DAnchor( CG_2D_ANCHOR_CENTER );
 }
 
 qboolean CG_CullPointAndRadius( const vec3_t pt, float radius);

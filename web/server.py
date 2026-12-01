@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import concurrent.futures
 import http.client
 import ipaddress
 import json
@@ -10,11 +11,12 @@ import ssl
 import struct
 import sys
 import threading
+import time
 import urllib.parse
 import uuid
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
@@ -628,6 +630,21 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/api/servers":
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh_raw = (qs.get("refresh", ["0"])[0] or "0").strip().lower()
+            force_refresh = refresh_raw in ("1", "true", "yes")
+            browser = getattr(self.server, "server_browser", None)
+            if browser is None:
+                self._send_json(200, {"ok": True, "servers": [], "updatedAt": 0}, head_only=head_only)
+                return
+            try:
+                payload = browser.get_servers(force_refresh=force_refresh)
+                self._send_json(200, payload, head_only=head_only)
+            except Exception as exc:
+                self._send_json(502, {"ok": False, "error": str(exc), "servers": []}, head_only=head_only)
+            return
+
         if path == "/api/wt-probe":
             prober = getattr(self.server, "wt_prober", None)
             if prober is None:
@@ -887,6 +904,316 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
 
 
+_JKA_GAMETYPE_LABELS = {
+    0: "FFA",
+    1: "Holocron",
+    2: "Jedi Master",
+    3: "Duel",
+    4: "Power Duel",
+    6: "Team FFA",
+    7: "Siege",
+    8: "CTF",
+    9: "CTY",
+}
+
+_JKA_MASTER_SERVERS = [
+    ("master.jkhub.org", 29060),
+]
+
+_CTRL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_COLOR_CODES_RE = re.compile(r"\^[0-9a-zA-Z]")
+
+
+def _sanitize_jka_text(raw: str) -> str:
+    return _CTRL_CHARS_RE.sub("", raw or "").strip()
+
+
+def _strip_jka_colors(raw: str) -> str:
+    return _COLOR_CODES_RE.sub("", _sanitize_jka_text(raw)).strip()
+
+
+def _parse_host_port(addr: str, default_port: int = 29070) -> Optional[Tuple[str, int]]:
+    s = (addr or "").strip()
+    if not s:
+        return None
+    if ":" in s:
+        host, port_str = s.rsplit(":", 1)
+        try:
+            port = int(port_str)
+        except ValueError:
+            port = default_port
+    else:
+        host, port = s, default_port
+    host = host.strip()
+    if not host or port <= 0 or port > 65535:
+        return None
+    return host, port
+
+
+def _query_jka_getstatus(
+    host: str,
+    port: int,
+    *,
+    display_addr: Optional[str] = None,
+    timeout: float = 0.6,
+    is_local: bool = False,
+) -> Optional[dict]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        t0 = time.monotonic()
+        sock.sendto(b"\xff\xff\xff\xffgetstatus\n", (host, port))
+        data, _ = sock.recvfrom(4096)
+        ping_ms = max(1, int(round((time.monotonic() - t0) * 1000)))
+    except OSError:
+        return None
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+    if not data.startswith(b"\xff\xff\xff\xffstatusResponse"):
+        return None
+    lines = data.decode("latin1", "replace").split("\n")
+    if len(lines) < 2:
+        return None
+    kv_parts = lines[1].split("\\")
+    if kv_parts and kv_parts[0] == "":
+        kv_parts = kv_parts[1:]
+    info: Dict[str, str] = {}
+    for i in range(0, len(kv_parts) - 1, 2):
+        info[kv_parts[i].lower()] = kv_parts[i + 1]
+
+    raw_name = _sanitize_jka_text(info.get("sv_hostname", "")) or (display_addr or f"{host}:{port}")
+    clean_name = _strip_jka_colors(raw_name) or (display_addr or f"{host}:{port}")
+    map_raw = _sanitize_jka_text(info.get("mapname", ""))
+    map_short = map_raw[3:] if map_raw.lower().startswith("mp/") else map_raw
+
+    try:
+        gt_num = int(info.get("g_gametype", "0"))
+    except ValueError:
+        gt_num = 0
+    gt_label = _JKA_GAMETYPE_LABELS.get(gt_num, f"Mode {gt_num}")
+
+    try:
+        max_players = int(info.get("sv_maxclients", "0"))
+    except ValueError:
+        max_players = 0
+
+    players: List[dict] = []
+    humans = 0
+    bots = 0
+    for pl in lines[2:]:
+        pl = pl.strip()
+        if not pl:
+            continue
+        parts = pl.split(" ", 2)
+        if len(parts) < 3:
+            continue
+        try:
+            score = int(parts[0])
+        except ValueError:
+            score = 0
+        try:
+            p_ping = int(parts[1])
+        except ValueError:
+            p_ping = 0
+        p_raw = _sanitize_jka_text(parts[2].strip('"'))
+        is_bot = p_ping == 0
+        if is_bot:
+            bots += 1
+        else:
+            humans += 1
+        if len(players) < 32:
+            players.append(
+                {
+                    "name": p_raw,
+                    "cleanName": _strip_jka_colors(p_raw),
+                    "score": score,
+                    "ping": p_ping,
+                    "isBot": is_bot,
+                }
+            )
+
+    need_pass = info.get("g_needpass", "0").strip() == "1"
+    mod_name = _sanitize_jka_text(info.get("gamename", ""))
+    lower_name = clean_name.lower()
+    is_featured = bool(is_local or "jactf" in lower_name or "pug" in lower_name)
+    addr_str = display_addr or f"{host}:{port}"
+
+    return {
+        "address": addr_str,
+        "name": raw_name,
+        "cleanName": clean_name,
+        "map": map_short,
+        "mapRaw": map_raw,
+        "gametype": gt_num,
+        "gametypeLabel": gt_label,
+        "humans": humans,
+        "bots": bots,
+        "players": humans + bots,
+        "maxPlayers": max_players,
+        "playerList": players,
+        "needPass": need_pass,
+        "mod": mod_name,
+        "ping": ping_ms,
+        "isLocal": bool(is_local),
+        "isFeatured": is_featured,
+    }
+
+
+def _fetch_master_server_list(timeout: float = 0.85) -> List[Tuple[str, int]]:
+    addrs: List[Tuple[str, int]] = []
+    seen = set()
+    for m_host, m_port in _JKA_MASTER_SERVERS:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.settimeout(timeout)
+        try:
+            sock.sendto(b"\xff\xff\xff\xffgetservers 26 full empty\n", (m_host, m_port))
+            deadline = time.monotonic() + timeout * 1.8
+            while time.monotonic() < deadline:
+                try:
+                    data, _ = sock.recvfrom(4096)
+                except socket.timeout:
+                    break
+                idx = data.find(b"\\")
+                hit_eot = False
+                while idx != -1 and idx + 4 <= len(data):
+                    if data[idx + 1 : idx + 4] == b"EOT":
+                        hit_eot = True
+                        break
+                    if idx + 7 > len(data):
+                        break
+                    ip = ".".join(str(b) for b in data[idx + 1 : idx + 5])
+                    port = struct.unpack(">H", data[idx + 5 : idx + 7])[0]
+                    if port > 0 and (ip, port) not in seen:
+                        seen.add((ip, port))
+                        addrs.append((ip, port))
+                    idx += 7
+                if hit_eot:
+                    break
+        except OSError:
+            pass
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if addrs:
+            break
+    return addrs
+
+
+class ServerBrowserCache:
+    """Thread-safe cached JKA master + UDP getstatus server browser."""
+
+    def __init__(self, default_server: str = "", cache_ttl: float = 20.0, min_refresh_interval: float = 4.0):
+        self.default_server = (default_server or "").strip()
+        self.cache_ttl = max(5.0, float(cache_ttl))
+        self.min_refresh_interval = max(2.0, float(min_refresh_interval))
+        self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._cached_servers: List[dict] = []
+        self._updated_at: float = 0.0
+        self._last_scan_ms: int = 0
+
+    def warm_async(self) -> None:
+        t = threading.Thread(target=self._safe_warm, name="jka-server-browser-warm", daemon=True)
+        t.start()
+
+    def _safe_warm(self) -> None:
+        try:
+            self.get_servers(force_refresh=True)
+        except Exception:
+            pass
+
+    def get_servers(self, force_refresh: bool = False) -> dict:
+        now = time.time()
+        with self._lock:
+            age = now - self._updated_at
+            has_cache = self._updated_at > 0
+            if has_cache and not force_refresh and age < self.cache_ttl:
+                return self._build_response(cached=True)
+            if has_cache and force_refresh and age < self.min_refresh_interval:
+                return self._build_response(cached=True)
+
+        with self._refresh_lock:
+            now = time.time()
+            with self._lock:
+                age = now - self._updated_at
+                has_cache = self._updated_at > 0
+                if has_cache and not force_refresh and age < self.cache_ttl:
+                    return self._build_response(cached=True)
+                if has_cache and force_refresh and age < self.min_refresh_interval:
+                    return self._build_response(cached=True)
+
+            t0 = time.monotonic()
+            servers = self._scan_all()
+            scan_ms = int(round((time.monotonic() - t0) * 1000))
+            with self._lock:
+                self._cached_servers = servers
+                self._updated_at = time.time()
+                self._last_scan_ms = scan_ms
+                return self._build_response(cached=False)
+
+    def _build_response(self, cached: bool) -> dict:
+        return {
+            "ok": True,
+            "cached": cached,
+            "updatedAt": int(self._updated_at * 1000),
+            "scanMs": self._last_scan_ms,
+            "defaultServer": self.default_server,
+            "servers": list(self._cached_servers),
+        }
+
+    def _scan_all(self) -> List[dict]:
+        default_hp = _parse_host_port(self.default_server)
+        master_addrs = _fetch_master_server_list()
+        targets: List[Tuple[str, int, str, bool]] = []
+        seen_display = set()
+
+        if default_hp is not None:
+            d_host, d_port = default_hp
+            disp = f"{d_host}:{d_port}"
+            seen_display.add(disp)
+            targets.append((d_host, d_port, disp, True))
+
+        for ip, port in master_addrs:
+            disp = f"{ip}:{port}"
+            if disp in seen_display:
+                continue
+            seen_display.add(disp)
+            targets.append((ip, port, disp, False))
+
+        def _query_target(item: Tuple[str, int, str, bool]) -> Optional[dict]:
+            host, port, disp, is_local = item
+            res = _query_jka_getstatus(host, port, display_addr=disp, timeout=0.55, is_local=is_local)
+            if res is None and is_local and host != "127.0.0.1":
+                res = _query_jka_getstatus("127.0.0.1", port, display_addr=disp, timeout=0.55, is_local=True)
+            return res
+
+        results: List[dict] = []
+        if targets:
+            workers = min(64, max(4, len(targets)))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                for res in ex.map(_query_target, targets):
+                    if res is not None:
+                        results.append(res)
+
+        results.sort(
+            key=lambda s: (
+                0 if s.get("isLocal") else 1,
+                0 if s.get("isFeatured") else 1,
+                -int(s.get("humans", 0)),
+                -int(s.get("players", 0)),
+                int(s.get("ping", 9999)),
+                (s.get("cleanName") or "").lower(),
+            )
+        )
+        return results
+
+
 class OpenJKHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
@@ -926,6 +1253,8 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         self._dl_locks_guard = threading.Lock()
         self._dl_locks = {}
         self.manifest = build_manifest(self.pk3_dirs, demo_dirs)
+        self.server_browser = ServerBrowserCache(default_server=self.wt_server)
+        self.server_browser.warm_async()
 
     def _get_dl_lock(self, key: str) -> threading.Lock:
         with self._dl_locks_guard:

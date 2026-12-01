@@ -790,7 +790,7 @@
     }
 
     /* =====================================================================
-       Native Modal Dialog (Connect / Pause Menu)
+       Native Modal Dialog (Server Browser / Controls & Config / Pause Menu)
        ===================================================================== */
     dialog#connect-dialog {
       color-scheme: dark;
@@ -800,7 +800,7 @@
       border: 1px solid var(--border-subtle);
       border-radius: 12px;
       padding: 16px 18px;
-      inline-size: min(540px, calc(100dvw - 24px - var(--safe-left) - var(--safe-right)));
+      inline-size: min(760px, calc(100dvw - 24px - var(--safe-left) - var(--safe-right)));
       max-block-size: calc(100dvh - 20px - var(--safe-top) - var(--safe-bottom));
       overflow-y: auto;
       box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
@@ -809,7 +809,688 @@
     dialog#connect-dialog[open] {
       display: flex;
       flex-direction: column;
+      gap: 10px;
+    }
+
+    .dialog-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 12px;
+    }
+
+    /* Tabs following modern-web-guidance: single row, non-color underline,
+       no box styling on [role="tabpanel"] itself (hidden="until-found" safe). */
+    .dialog-tabs {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .dialog-tablist {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      gap: 4px;
+      border-block-end: 1px solid var(--border-subtle);
+      scrollbar-width: none;
+    }
+
+    .dialog-tablist::-webkit-scrollbar {
+      display: none;
+    }
+
+    .dialog-tablist button[role="tab"] {
+      position: relative;
+      flex: none;
+      border: none;
+      border-radius: 6px 6px 0 0;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 8px 14px;
+      min-block-size: 38px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .dialog-tablist button[role="tab"]:hover {
+      color: var(--text-primary);
+      background: rgba(255, 255, 255, 0.04);
+    }
+
+    .dialog-tablist button[role="tab"][aria-selected="true"] {
+      color: var(--text-primary);
+    }
+
+    .dialog-tablist button[role="tab"][aria-selected="true"]::after {
+      content: "";
+      position: absolute;
+      inset: auto 0 0;
+      border-block-end: 3px solid var(--accent);
+    }
+
+    /* Non-overlapping block stack (zero gap) so hidden="until-found" panels
+       collapse to 0px height and can never overlay or intercept pointer/wheel events. */
+    .tab-panels-stack {
+      display: block;
+    }
+
+    .tab-panels-stack > [role="tabpanel"] {
+      min-inline-size: 0;
+    }
+
+    .tab-panels-stack > [role="tabpanel"][hidden] {
+      pointer-events: none;
+    }
+
+    .tab-panel-body {
+      display: flex;
+      flex-direction: column;
       gap: 12px;
+      min-inline-size: 0;
+    }
+
+    /* Password field with accessible show/hide toggle */
+    .input-with-action {
+      display: flex;
+      align-items: stretch;
+      gap: 6px;
+    }
+
+    .input-with-action input {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+    }
+
+    .btn-icon-toggle {
+      flex: none;
+      padding: 0 10px;
+      min-inline-size: 54px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .btn-icon-toggle[aria-pressed="true"] {
+      color: var(--text-primary);
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.18);
+    }
+
+    /* Server browser search bar & filter pills */
+    .server-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .server-filter-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .server-filter-btn {
+      padding: 5px 10px;
+      min-block-size: 32px;
+      font-size: 12px;
+      border-radius: 999px;
+      background: var(--bg-surface);
+      color: var(--text-muted);
+    }
+
+    .server-filter-btn[aria-pressed="true"] {
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.22);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .server-search-wrap {
+      flex: 1 1 160px;
+      min-inline-size: 140px;
+    }
+
+    .server-search-wrap input[type="search"] {
+      inline-size: 100%;
+      padding: 6px 10px;
+      min-block-size: 32px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-primary);
+      font-size: 13px;
+    }
+
+    .server-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    #server-selected-summary {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text-primary);
+      font-weight: 500;
+    }
+
+    /* Responsive Server Browser Table (modern-web-guidance responsive-table) */
+    .table-wrapper {
+      overflow: auto;
+      max-inline-size: 100%;
+      max-block-size: min(290px, 38dvh);
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      background: var(--bg-surface);
+      container-type: inline-size;
+    }
+
+    .table-wrapper:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    table.server-table {
+      inline-size: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 13px;
+      --label-2: "Map";
+      --label-3: "Players";
+      --label-4: "Mode";
+      --label-5: "Ping";
+    }
+
+    table.server-table thead {
+      position: sticky;
+      inset-block-start: 0;
+      z-index: 2;
+      background: #161f2c;
+    }
+
+    table.server-table th,
+    table.server-table td {
+      padding: 8px 10px;
+      text-align: start;
+      border-block-end: 1px solid rgba(43, 54, 70, 0.7);
+      vertical-align: middle;
+    }
+
+    table.server-table thead th {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    table.server-table tbody tr {
+      cursor: pointer;
+      transition: background-color 0.1s ease;
+    }
+
+    table.server-table tbody tr:hover {
+      background: rgba(59, 130, 246, 0.1);
+    }
+
+    table.server-table tbody tr.selected {
+      background: rgba(59, 130, 246, 0.2);
+    }
+
+    table.server-table tbody tr.selected th:first-child {
+      box-shadow: inset 3px 0 0 var(--accent);
+    }
+
+    table.server-table tbody th {
+      font-weight: 500;
+      color: var(--text-primary);
+      max-inline-size: 290px;
+    }
+
+    .srv-name-line {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      min-inline-size: 0;
+    }
+
+    .srv-name-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .srv-badge {
+      flex: none;
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border-subtle);
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.05);
+    }
+
+    .srv-badge.local {
+      border-color: rgba(34, 197, 94, 0.5);
+      background: rgba(34, 197, 94, 0.16);
+      color: #86efac;
+    }
+
+    .srv-badge.lock {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.14);
+      color: #fcd34d;
+    }
+
+    .srv-map-cell {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #cbd5e1;
+      white-space: nowrap;
+    }
+
+    .srv-players-cell {
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .srv-players-active {
+      color: #86efac;
+      font-weight: 600;
+    }
+
+    .srv-bots-tag {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-inline-start: 4px;
+    }
+
+    .srv-mode-cell {
+      white-space: nowrap;
+      color: var(--text-muted);
+      font-size: 12px;
+    }
+
+    .srv-ping-cell {
+      white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .ping-good { color: #86efac; }
+    .ping-mid { color: #fcd34d; }
+    .ping-high { color: var(--text-muted); }
+
+    .srv-action-cell {
+      text-align: end;
+      white-space: nowrap;
+    }
+
+    .btn-row-join {
+      padding: 4px 10px;
+      min-block-size: 28px;
+      font-size: 12px;
+    }
+
+    .server-empty-state {
+      padding: 20px 14px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 13px;
+    }
+
+    /* Authentic JKA ^0..^7 text colors legible on dark surface */
+    .jka-c0 { color: #94a3b8; }
+    .jka-c1 { color: #f87171; }
+    .jka-c2 { color: #4ade80; }
+    .jka-c3 { color: #facc15; }
+    .jka-c4 { color: #60a5fa; }
+    .jka-c5 { color: #22d3ee; }
+    .jka-c6 { color: #e879f9; }
+    .jka-c7 { color: #f1f5f9; }
+
+    /* Responsive stacked card layout inside narrow containers */
+    @container (width < 540px) {
+      table.server-table,
+      table.server-table tbody,
+      table.server-table tr,
+      table.server-table th,
+      table.server-table td {
+        display: block;
+      }
+
+      table.server-table thead {
+        display: none;
+      }
+
+      table.server-table tbody tr {
+        padding: 8px 10px;
+        border-block-end: 1px solid var(--border-subtle);
+      }
+
+      table.server-table tbody tr.selected {
+        box-shadow: inset 3px 0 0 var(--accent);
+      }
+
+      table.server-table tbody tr.selected th:first-child {
+        box-shadow: none;
+      }
+
+      table.server-table tbody th,
+      table.server-table tbody td {
+        padding: 2px 0;
+        border: none;
+        max-inline-size: none;
+      }
+
+      table.server-table tbody th {
+        margin-block-end: 4px;
+      }
+
+      table.server-table td:nth-child(2)::before { content: var(--label-2) ": "; color: var(--text-muted); font-family: inherit; }
+      table.server-table td:nth-child(3)::before { content: var(--label-3) ": "; color: var(--text-muted); }
+      table.server-table td:nth-child(4)::before { content: var(--label-4) ": "; color: var(--text-muted); }
+      table.server-table td:nth-child(5)::before { content: var(--label-5) ": "; color: var(--text-muted); font-family: inherit; }
+
+      table.server-table td.srv-action-cell {
+        text-align: start;
+        margin-block-start: 6px;
+      }
+    }
+
+    /* Native <details> disclosure (modern-web-guidance accordion) */
+    details.disclosure-card {
+      border: 1px solid var(--border-subtle);
+      border-radius: 8px;
+      background: rgba(15, 22, 33, 0.55);
+    }
+
+    details.disclosure-card > summary {
+      list-style: none;
+      display: flex;
+      align-items: center;
+      gap: 0.55ch;
+      padding: 9px 12px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    details.disclosure-card > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.disclosure-card > summary::before {
+      content: "";
+      inline-size: 0.85em;
+      block-size: 0.85em;
+      flex-shrink: 0;
+      background-color: currentColor;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 5.5 8 10l4.5-4.5' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+
+    details.disclosure-card[open] > summary {
+      color: var(--text-primary);
+    }
+
+    details.disclosure-card[open] > summary::before {
+      rotate: 0deg;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      details.disclosure-card > summary::before {
+        transition: rotate 0.2s;
+      }
+      details.disclosure-card::details-content {
+        transition: block-size 0.25s ease-in-out, content-visibility 0.25s allow-discrete;
+      }
+    }
+
+    details.disclosure-card::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+
+    details.disclosure-card:not([open])::details-content {
+      block-size: 0;
+    }
+
+    .disclosure-body {
+      padding: 2px 12px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Desktop jampconfig.cfg Importer Card */
+    .settings-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px 14px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 10px;
+      background: rgba(15, 22, 33, 0.55);
+    }
+
+    .settings-card-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 4px 10px;
+    }
+
+    .settings-card h2 {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .cfg-dropzone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 14px 12px;
+      border: 1.5px dashed var(--border-subtle);
+      border-radius: 8px;
+      background: rgba(11, 15, 20, 0.7);
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .cfg-dropzone:hover,
+    .cfg-dropzone.drag-over {
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.12);
+    }
+
+    input#input-import-cfg:focus-visible + label.cfg-dropzone {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .cfg-dropzone strong {
+      font-size: 13px;
+      color: var(--text-primary);
+    }
+
+    .cfg-dropzone span {
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    #cfg-import-preview {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 10px 12px;
+      border: 1px solid rgba(59, 130, 246, 0.4);
+      border-radius: 8px;
+      background: rgba(11, 15, 20, 0.85);
+    }
+
+    #cfg-import-preview[hidden] {
+      display: none;
+    }
+
+    .cfg-fieldset {
+      margin: 0;
+      padding: 8px 10px;
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .cfg-fieldset legend {
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      padding: 0 4px;
+    }
+
+    .cfg-cat-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 6px 12px;
+    }
+
+    .cfg-preview-code {
+      margin: 0;
+      padding: 8px;
+      max-block-size: 140px;
+      overflow: auto;
+      background: #06090d;
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      line-height: 1.4;
+      color: #cbd5e1;
+      white-space: pre-wrap;
+    }
+
+    .cfg-import-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    #cfg-import-status {
+      margin: 0;
+      font-size: 12px;
+      color: #86efac;
+      min-block-size: 16px;
+    }
+
+    #cfg-import-status.err,
+    #autoexec-status.err {
+      color: #fca5a5;
+    }
+
+    #autoexec-status {
+      margin: 0;
+      font-size: 12px;
+      color: #86efac;
+      min-block-size: 16px;
+    }
+
+    .autoexec-editor {
+      inline-size: 100%;
+      min-block-size: 140px;
+      max-block-size: 360px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: #06090d;
+      color: var(--text-primary);
+      font: inherit;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.45;
+      tab-size: 2;
+      resize: vertical;
+      white-space: pre;
+      overflow: auto;
+    }
+
+    @media (pointer: coarse) {
+      .autoexec-editor {
+        font-size: max(1rem, 1em);
+      }
+    }
+
+    .autoexec-editor:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 1px;
+      border-color: var(--accent);
+    }
+
+    .autoexec-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .autoexec-actions-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn-file-secondary {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-block-size: var(--target-size);
+      padding: 6px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-control);
+      color: var(--text-primary);
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .btn-file-secondary:hover {
+      border-color: var(--accent);
+      background: rgba(59, 130, 246, 0.14);
+    }
+
+    input#input-autoexec-file:focus-visible + label.btn-file-secondary {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
     }
 
     /* Prevent scroll chaining to underlying page when modal is open */
@@ -1348,10 +2029,12 @@
 
   <!-- Native Modal Dialog: no role="dialog" or aria-modal needed -->
   <dialog id="connect-dialog" aria-labelledby="connect-dialog-title">
-    <h1 id="connect-dialog-title">OpenJK Live Web Client</h1>
-    <p class="subtitle">Connect directly to an OpenJK server via co-located WebTransport (QUIC/HTTP3).</p>
+    <div class="dialog-header">
+      <h1 id="connect-dialog-title">OpenJK Live</h1>
+      <p class="subtitle">Pick a server to jump in, or import your desktop JKA config.</p>
+    </div>
 
-    <form id="connect-form" class="form-grid" method="dialog">
+    <form id="connect-form" class="form-grid" method="dialog" aria-labelledby="connect-dialog-title">
       <div id="demo-recovery-panel" hidden aria-label="Saved demos ready to download">
         <div class="demo-panel-header">
           <strong>Saved Demos Ready</strong>
@@ -1381,107 +2064,279 @@
         </div>
       </div>
 
-      <div class="field">
-        <label for="input-server-addr">JKA Server Address (IP:Port or Hostname)</label>
-        <input id="input-server-addr" name="serverAddr" type="text" autocomplete="off" autocorrect="off"
-               autocapitalize="none" spellcheck="false" enterkeyhint="next" autofocus
-               aria-describedby="hint-server-addr"
-               placeholder="135.180.106.215:29070 or 192.248.161.177:29070" />
-        <span id="hint-server-addr" class="field-hint">Any public JKA server IP:port — routed automatically through the WebTransport gateway below</span>
-      </div>
+      <div class="dialog-tabs">
+        <div class="dialog-tablist" role="tablist" focusgroup="tablist nomemory" aria-label="Launcher sections">
+          <button type="button" role="tab" id="tab-servers" aria-selected="true" focusgroupstart>Servers</button>
+          <button type="button" role="tab" id="tab-config" aria-selected="false">Controls &amp; Config</button>
+        </div>
 
-      <div class="field-row">
-        <div class="field">
-          <label for="input-player-name">Player Name</label>
-          <input id="input-player-name" name="playerName" type="text" autocomplete="off" autocorrect="off"
-                 autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="35"
-                 placeholder="WebPadawan" />
-        </div>
-        <div class="field">
-          <label for="input-password">Server Password (optional)</label>
-          <input id="input-password" name="password" type="password" autocomplete="off" enterkeyhint="go"
-                 placeholder="Leave blank if public / spec" />
-        </div>
-      </div>
+        <div class="tab-panels-stack">
+          <!-- TAB 1: Non-technical Server Browser -->
+          <div role="tabpanel" id="panel-servers" aria-labelledby="tab-servers">
+            <div class="tab-panel-body">
+              <div class="field-row">
+                <div class="field">
+                  <label for="input-player-name">Player Name</label>
+                  <input id="input-player-name" name="playerName" type="text" autocomplete="off" autocorrect="off"
+                         autocapitalize="none" spellcheck="false" enterkeyhint="next" maxlength="35"
+                         placeholder="WebPadawan" />
+                </div>
+                <div class="field">
+                  <label for="input-password">Server Password</label>
+                  <div class="input-with-action">
+                    <input id="input-password" name="password" type="password" value="ctfpug" autocomplete="off"
+                           enterkeyhint="go" placeholder="Leave blank if none" />
+                    <button id="btn-toggle-password" type="button" class="btn-icon-toggle"
+                            aria-pressed="false" aria-label="Show password">Show</button>
+                  </div>
+                </div>
+              </div>
 
-      <div class="field-row">
-        <div class="field">
-          <label for="input-wt-url">WebTransport Gateway / Sidecar URL</label>
-          <input id="input-wt-url" name="wtUrl" type="text" autocomplete="off" autocorrect="off"
-                 autocapitalize="none" spellcheck="false" enterkeyhint="go"
-                 aria-describedby="hint-wt-url"
-                 placeholder="https://135.180.106.215:4433/jk/29070" />
-          <span id="hint-wt-url" class="field-hint">Default gateway proxies remote JKA servers for LAN clients, or enter a server's own sidecar URL</span>
-        </div>
-        <div class="field">
-          <label for="input-cert-hash">Cert Hash Override (optional)</label>
-          <input id="input-cert-hash" name="certHash" type="text" autocomplete="off" autocorrect="off"
-                 autocapitalize="none" spellcheck="false"
-                 placeholder="Auto-probed via /api/wt-probe" />
-        </div>
-      </div>
+              <search class="server-toolbar" aria-label="Filter servers">
+                <div class="server-filter-group" role="group" aria-label="Server filter">
+                  <button type="button" class="server-filter-btn" data-server-filter="ctf" aria-pressed="true">CTF</button>
+                  <button type="button" class="server-filter-btn" data-server-filter="all" aria-pressed="false">All Modes</button>
+                  <button type="button" class="server-filter-btn" data-server-filter="populated" aria-pressed="false">Active</button>
+                  <button type="button" class="server-filter-btn" data-server-filter="recent" aria-pressed="false">Recent</button>
+                </div>
+                <div class="server-search-wrap">
+                  <label for="input-server-search" class="visually-hidden">Search servers by name or map</label>
+                  <input id="input-server-search" name="serverSearch" type="search" autocomplete="off"
+                         autocorrect="off" autocapitalize="none" spellcheck="false" enterkeyhint="search"
+                         placeholder="Search server or map…" />
+                </div>
+                <button id="btn-refresh-servers" type="button">Refresh</button>
+              </search>
 
-      <div class="field mobile-only-setting">
-        <label for="input-touch-sens">Touch Look Sensitivity</label>
-        <div class="range-row">
-          <input id="input-touch-sens" name="touchSens" type="range" min="0.4" max="3.0" step="0.1" value="1.3" />
-          <output id="output-touch-sens" for="input-touch-sens">1.3</output>
-        </div>
-      </div>
+              <div class="server-meta-row">
+                <span id="server-selected-summary">Selected: Default Server</span>
+                <span id="server-browser-meta" role="status">Loading servers…</span>
+              </div>
 
-      <div class="checkbox-field desktop-only-setting">
-        <div class="checkbox-row">
-          <input id="input-raw-mouse" name="rawMouse" type="checkbox" aria-describedby="hint-raw-mouse" />
-          <label for="input-raw-mouse">Raw mouse input (unadjustedMovement)</label>
-        </div>
-        <span id="hint-raw-mouse" class="field-hint">Bypasses OS pointer scaling &amp; acceleration (recommended on Windows/Linux; macOS Chrome raw mode is low-res).</span>
-      </div>
+              <div id="server-table-wrapper" tabindex="0" role="region" aria-labelledby="server-table-caption" class="table-wrapper">
+                <table class="server-table">
+                  <caption id="server-table-caption" class="visually-hidden">Live Jedi Academy Multiplayer Servers</caption>
+                  <thead>
+                    <tr>
+                      <th scope="col">Server</th>
+                      <th scope="col">Map</th>
+                      <th scope="col">Players</th>
+                      <th scope="col">Mode</th>
+                      <th scope="col">Ping</th>
+                      <th scope="col"><span class="visually-hidden">Action</span></th>
+                    </tr>
+                  </thead>
+                  <tbody id="server-table-body">
+                    <tr>
+                      <td colspan="6" class="server-empty-state">Loading live servers…</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
 
-      <div class="checkbox-field desktop-only-setting">
-        <div class="checkbox-row">
-          <input id="input-mac-deaccel" name="macDeaccel" type="checkbox" aria-describedby="hint-mac-deaccel" />
-          <label for="input-mac-deaccel">Invert macOS mouse acceleration</label>
-        </div>
-        <span id="hint-mac-deaccel" class="field-hint">Applies the exact inverse of Apple's IOHID acceleration curve so slow and fast drags turn the same distance (bypassed if Raw mouse is checked).</span>
-      </div>
-
-      <div id="mac-deaccel-controls" class="deaccel-controls desktop-only-setting" hidden>
-        <div class="deaccel-header-row">
-          <span class="field-hint">Match macOS System Settings → Mouse:</span>
-          <button id="btn-auto-calibrate" type="button">Auto-Calibrate (5s)…</button>
-        </div>
-        <div class="field">
-          <label for="input-mac-tracking-notch">macOS Tracking Speed (1–10 notch)</label>
-          <div class="range-row">
-            <input id="input-mac-tracking-notch" name="macTrackingNotch" type="range" min="1" max="10" step="1" value="6" list="mac-tracking-ticks" aria-describedby="hint-mac-tracking" />
-            <output id="output-mac-tracking-notch" for="input-mac-tracking-notch" style="min-inline-size: 11ch;">6/10 (1.0)</output>
+              <details id="advanced-connect-details" class="disclosure-card">
+                <summary>Direct Connect &amp; Advanced Connection</summary>
+                <div class="disclosure-body">
+                  <div class="field">
+                    <label for="input-server-addr">Server Address (IP:Port or Hostname)</label>
+                    <input id="input-server-addr" name="serverAddr" type="text" autocomplete="off" autocorrect="off"
+                           autocapitalize="none" spellcheck="false" enterkeyhint="go"
+                           aria-describedby="hint-server-addr"
+                           placeholder="135.180.106.215:29070 or duotech.jactf.com:29070" />
+                    <span id="hint-server-addr" class="field-hint">Type any JKA server IP:port directly to connect even if it isn't listed above.</span>
+                  </div>
+                  <div class="field-row">
+                    <div class="field">
+                      <label for="input-wt-url">WebTransport Gateway URL</label>
+                      <input id="input-wt-url" name="wtUrl" type="text" autocomplete="off" autocorrect="off"
+                             autocapitalize="none" spellcheck="false" enterkeyhint="go"
+                             aria-describedby="hint-wt-url"
+                             placeholder="https://135.180.106.215:4433/jk/29070" />
+                      <span id="hint-wt-url" class="field-hint">Leave as default unless connecting to a server with its own WebTransport sidecar.</span>
+                    </div>
+                    <div class="field">
+                      <label for="input-cert-hash">Cert Hash Override (optional)</label>
+                      <input id="input-cert-hash" name="certHash" type="text" autocomplete="off" autocorrect="off"
+                             autocapitalize="none" spellcheck="false"
+                             placeholder="Auto-detected" />
+                    </div>
+                  </div>
+                </div>
+              </details>
+            </div>
           </div>
-          <datalist id="mac-tracking-ticks">
-            <option value="1"></option><option value="2"></option><option value="3"></option><option value="4"></option><option value="5"></option>
-            <option value="6"></option><option value="7"></option><option value="8"></option><option value="9"></option><option value="10"></option>
-          </datalist>
-          <span id="hint-mac-tracking" class="field-hint">Count ticks from Slow (1) to Fast (10) in macOS Mouse settings (default is 6 = 1.0).</span>
-        </div>
-        <div class="field">
-          <label for="input-mac-rate-hz">Effective Mouse Report Rate (Hz)</label>
-          <div class="range-row">
-            <input id="input-mac-rate-hz" name="macEffectiveRateHz" type="range" min="50" max="2000" step="5" value="125" aria-describedby="hint-deaccel-tune" />
-            <output id="output-mac-rate-hz" for="input-mac-rate-hz" style="min-inline-size: 7ch;">125 Hz</output>
+
+          <!-- TAB 2: Desktop Config Importer & Mouse/Touch/Demo Settings -->
+          <div role="tabpanel" id="panel-config" aria-labelledby="tab-config" hidden="until-found">
+            <div class="tab-panel-body">
+              <section class="settings-card" aria-labelledby="cfg-import-heading">
+                <div class="settings-card-header">
+                  <h2 id="cfg-import-heading">Import Desktop Config</h2>
+                  <span id="cfg-last-imported" class="field-hint"></span>
+                </div>
+                <p class="subtitle">
+                  Bring your desktop key binds, HUD/UI layout, camera, sensitivity, and player setup straight into the browser client. Display &amp; driver settings are automatically skipped so WebGL stays safe.
+                </p>
+
+                <div>
+                  <input id="input-import-cfg" name="importCfg" type="file" accept=".cfg,.txt,text/plain" class="visually-hidden" />
+                  <label id="cfg-dropzone" for="input-import-cfg" class="cfg-dropzone">
+                    <strong>Drop jampconfig.cfg or openjk.cfg here, or click to browse</strong>
+                    <span>Windows: Documents\My Games\OpenJK\base\ or GameData\base\ &middot; macOS: ~/Library/Application Support/OpenJK/base/</span>
+                  </label>
+                </div>
+
+                <div id="cfg-import-preview" hidden>
+                  <div class="settings-card-header">
+                    <strong id="cfg-preview-filename">jampconfig.cfg</strong>
+                    <span id="cfg-preview-skipped" class="field-hint"></span>
+                  </div>
+
+                  <fieldset class="cfg-fieldset">
+                    <legend>Choose what to import</legend>
+                    <div class="cfg-cat-grid">
+                      <label class="checkbox-row">
+                        <input id="cfg-cat-binds" type="checkbox" checked />
+                        <span id="cfg-cat-binds-label">Key Binds (0)</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="cfg-cat-ui" type="checkbox" checked />
+                        <span id="cfg-cat-ui-label">HUD, UI &amp; Camera (0)</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="cfg-cat-controls" type="checkbox" checked />
+                        <span id="cfg-cat-controls-label">Mouse &amp; Controls (0)</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="cfg-cat-player" type="checkbox" checked />
+                        <span id="cfg-cat-player-label">Player, Model &amp; Saber (0)</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="cfg-cat-av" type="checkbox" checked />
+                        <span id="cfg-cat-av-label">Brightness &amp; Audio (0)</span>
+                      </label>
+                      <label class="checkbox-row">
+                        <input id="cfg-opt-unbindall" type="checkbox" checked />
+                        <span>Clear existing binds first (unbindall)</span>
+                      </label>
+                    </div>
+                  </fieldset>
+
+                  <details class="disclosure-card">
+                    <summary>Preview commands to apply</summary>
+                    <div class="disclosure-body">
+                      <pre id="cfg-preview-commands" class="cfg-preview-code"></pre>
+                    </div>
+                  </details>
+
+                  <div class="cfg-import-actions">
+                    <button id="btn-cfg-cancel" type="button">Clear Selection</button>
+                    <button id="btn-cfg-apply" type="button" class="primary">Apply &amp; Save Config</button>
+                  </div>
+                </div>
+
+                <p id="cfg-import-status" role="status" aria-live="polite"></p>
+              </section>
+
+              <section class="settings-card" aria-labelledby="autoexec-heading">
+                <div class="settings-card-header">
+                  <h2 id="autoexec-heading">autoexec.cfg</h2>
+                  <span id="autoexec-meta" class="field-hint">Runs automatically on startup</span>
+                </div>
+                <p class="subtitle">
+                  Define custom variables, <code>vstr</code> toggle/cycle scripts, and extra binds. Saved in your browser and executed automatically after <code>openjk.cfg</code> on every launch.
+                </p>
+
+                <div class="field">
+                  <label for="textarea-autoexec">autoexec.cfg commands</label>
+                  <textarea id="textarea-autoexec" name="autoexecCfg" class="autoexec-editor" rows="7"
+                            spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="none"
+                            aria-describedby="hint-autoexec"
+                            placeholder="// Example: toggle 3rd person with vstr&#10;set tp_toggle &quot;vstr tp_on&quot;&#10;set tp_on &quot;set cg_thirdPerson 1; set tp_toggle vstr tp_off&quot;&#10;set tp_off &quot;set cg_thirdPerson 0; set tp_toggle vstr tp_on&quot;&#10;bind p &quot;vstr tp_toggle&quot;"></textarea>
+                  <span id="hint-autoexec" class="field-hint">Tip: Press Ctrl+S / Cmd+S inside the editor to save and run immediately without reconnecting.</span>
+                </div>
+
+                <div class="autoexec-actions">
+                  <div class="autoexec-actions-left">
+                    <input id="input-autoexec-file" name="autoexecFile" type="file" accept=".cfg,.txt,text/plain" class="visually-hidden" />
+                    <label for="input-autoexec-file" class="btn-file-secondary">Load File…</label>
+                    <button id="btn-autoexec-download" type="button">Download</button>
+                  </div>
+                  <button id="btn-autoexec-save" type="button" class="primary">Save &amp; Run</button>
+                </div>
+
+                <p id="autoexec-status" role="status" aria-live="polite"></p>
+              </section>
+
+              <section class="settings-card" aria-labelledby="controls-settings-heading">
+                <h2 id="controls-settings-heading">Controls &amp; Recording</h2>
+
+                <div class="field mobile-only-setting">
+                  <label for="input-touch-sens">Touch Look Sensitivity</label>
+                  <div class="range-row">
+                    <input id="input-touch-sens" name="touchSens" type="range" min="0.4" max="3.0" step="0.1" value="1.3" />
+                    <output id="output-touch-sens" for="input-touch-sens">1.3</output>
+                  </div>
+                </div>
+
+                <div class="checkbox-field desktop-only-setting">
+                  <div class="checkbox-row">
+                    <input id="input-raw-mouse" name="rawMouse" type="checkbox" aria-describedby="hint-raw-mouse" />
+                    <label for="input-raw-mouse">Raw mouse input (unadjustedMovement)</label>
+                  </div>
+                  <span id="hint-raw-mouse" class="field-hint">Bypasses OS pointer scaling &amp; acceleration (recommended on Windows/Linux; macOS Chrome raw mode is low-res).</span>
+                </div>
+
+                <div class="checkbox-field desktop-only-setting">
+                  <div class="checkbox-row">
+                    <input id="input-mac-deaccel" name="macDeaccel" type="checkbox" aria-describedby="hint-mac-deaccel" />
+                    <label for="input-mac-deaccel">Invert macOS mouse acceleration</label>
+                  </div>
+                  <span id="hint-mac-deaccel" class="field-hint">Applies the exact inverse of Apple's IOHID acceleration curve so slow and fast drags turn the same distance (bypassed if Raw mouse is checked).</span>
+                </div>
+
+                <div id="mac-deaccel-controls" class="deaccel-controls desktop-only-setting" hidden>
+                  <div class="deaccel-header-row">
+                    <span class="field-hint">Match macOS System Settings &rarr; Mouse:</span>
+                    <button id="btn-auto-calibrate" type="button">Auto-Calibrate (5s)…</button>
+                  </div>
+                  <div class="field">
+                    <label for="input-mac-tracking-notch">macOS Tracking Speed (1–10 notch)</label>
+                    <div class="range-row">
+                      <input id="input-mac-tracking-notch" name="macTrackingNotch" type="range" min="1" max="10" step="1" value="6" list="mac-tracking-ticks" aria-describedby="hint-mac-tracking" />
+                      <output id="output-mac-tracking-notch" for="input-mac-tracking-notch" style="min-inline-size: 11ch;">6/10 (1.0)</output>
+                    </div>
+                    <datalist id="mac-tracking-ticks">
+                      <option value="1"></option><option value="2"></option><option value="3"></option><option value="4"></option><option value="5"></option>
+                      <option value="6"></option><option value="7"></option><option value="8"></option><option value="9"></option><option value="10"></option>
+                    </datalist>
+                    <span id="hint-mac-tracking" class="field-hint">Count ticks from Slow (1) to Fast (10) in macOS Mouse settings (default is 6 = 1.0).</span>
+                  </div>
+                  <div class="field">
+                    <label for="input-mac-rate-hz">Effective Mouse Report Rate (Hz)</label>
+                    <div class="range-row">
+                      <input id="input-mac-rate-hz" name="macEffectiveRateHz" type="range" min="50" max="2000" step="5" value="125" aria-describedby="hint-deaccel-tune" />
+                      <output id="output-mac-rate-hz" for="input-mac-rate-hz" style="min-inline-size: 7ch;">125 Hz</output>
+                    </div>
+                    <div class="rate-presets" role="group" aria-label="Common mouse polling rates">
+                      <button type="button" class="rate-preset-btn" data-mac-rate="125" aria-pressed="true">125 Hz</button>
+                      <button type="button" class="rate-preset-btn" data-mac-rate="250" aria-pressed="false">250 Hz</button>
+                      <button type="button" class="rate-preset-btn" data-mac-rate="500" aria-pressed="false">500 Hz</button>
+                      <button type="button" class="rate-preset-btn" data-mac-rate="1000" aria-pressed="false">1000 Hz</button>
+                    </div>
+                    <span id="hint-deaccel-tune" class="field-hint">DPI cancels out in Apple's curve—pick your mouse's polling rate (125 Hz standard/Bluetooth, 500–1000 Hz gaming) or click Auto-Calibrate to measure.</span>
+                  </div>
+                </div>
+
+                <label class="checkbox-row">
+                  <input id="input-auto-demo" name="autoDemo" type="checkbox" checked />
+                  <span>Auto-record demos (click Save Demo to download at match end or reload)</span>
+                </label>
+              </section>
+            </div>
           </div>
-          <div class="rate-presets" role="group" aria-label="Common mouse polling rates">
-            <button type="button" class="rate-preset-btn" data-mac-rate="125" aria-pressed="true">125 Hz</button>
-            <button type="button" class="rate-preset-btn" data-mac-rate="250" aria-pressed="false">250 Hz</button>
-            <button type="button" class="rate-preset-btn" data-mac-rate="500" aria-pressed="false">500 Hz</button>
-            <button type="button" class="rate-preset-btn" data-mac-rate="1000" aria-pressed="false">1000 Hz</button>
-          </div>
-          <span id="hint-deaccel-tune" class="field-hint">DPI cancels out in Apple's curve—pick your mouse's polling rate (125 Hz standard/Bluetooth, 500–1000 Hz gaming) or click Auto-Calibrate to measure.</span>
         </div>
       </div>
-
-      <label class="checkbox-row">
-        <input id="input-auto-demo" name="autoDemo" type="checkbox" checked />
-        <span>Auto-record demos (click Save Demo to download at match end or reload)</span>
-      </label>
 
       <p id="connect-error" aria-live="polite"></p>
 
@@ -1560,6 +2415,6 @@
     </defs>
   </svg>
 
-  <script src="/play.js?v=live-mvp-16"></script>
+  <script src="/play.js?v=live-mvp-20"></script>
 </body>
 </html>

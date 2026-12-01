@@ -1200,7 +1200,7 @@ RB_SetGL2D
 
 ================
 */
-float R_Get2DVirtualWidth( void ) {
+extern "C" float R_Get2DVirtualWidth( void ) {
 	if ( r_wideUI && r_wideUI->integer && glConfig.vidHeight > 0 &&
 		glConfig.vidWidth * SCREEN_HEIGHT > glConfig.vidHeight * SCREEN_WIDTH ) {
 		return (float)SCREEN_HEIGHT * (float)glConfig.vidWidth / (float)glConfig.vidHeight;
@@ -1208,8 +1208,33 @@ float R_Get2DVirtualWidth( void ) {
 	return (float)SCREEN_WIDTH;
 }
 
-float R_Get2DBias( void ) {
+extern "C" float R_Get2DBias( void ) {
 	return ( R_Get2DVirtualWidth() - (float)SCREEN_WIDTH ) * 0.5f;
+}
+
+extern "C" void R_Set2DAnchor( int anchor ) {
+	tr.anchor2D = anchor;
+}
+
+static float RB_Get2DAnchorBias( int anchor ) {
+	const float bias = R_Get2DBias();
+	if ( bias <= 0.0f ) {
+		return 0.0f;
+	}
+	if ( anchor == R_2D_ANCHOR_RAW ) {
+		return 0.0f;
+	}
+	// r_wideUI 1: proportional 2D anchored to widescreen left/center/right edges.
+	// r_wideUI 2+: proportional 2D locked to the centered 4:3 region (console still RAW full width).
+	if ( r_wideUI && r_wideUI->integer == 1 ) {
+		if ( anchor == R_2D_ANCHOR_LEFT ) {
+			return 0.0f;
+		}
+		if ( anchor == R_2D_ANCHOR_RIGHT ) {
+			return 2.0f * bias;
+		}
+	}
+	return bias;
 }
 
 void	RB_SetGL2D (void) {
@@ -1419,21 +1444,26 @@ const void *RB_StretchPic ( const void *data ) {
 	baDest = (byteAlias_t *)&tess.vertexColors[numVerts + 2]; baDest->ui = baSource->ui;
 	baDest = (byteAlias_t *)&tess.vertexColors[numVerts + 3]; baDest->ui = baSource->ui;
 
-	// On widescreen displays keep the 640x480 2D area proportional and centred,
-	// while quads spanning the full 640 width (backgrounds, fades, top menu bar)
-	// expand edge-to-edge across the wide viewport.
+	// On widescreen displays keep 2D graphics proportional (1:1 aspect) while
+	// anchoring LEFT/RIGHT HUD groups to the widescreen edges and RAW console
+	// coordinates across [0 .. R_Get2DVirtualWidth()]. Full-width centered quads
+	// (backgrounds, screen tints, fades) expand edge-to-edge automatically.
 	float x = cmd->x;
 	float w = cmd->w;
 	const float bias = R_Get2DBias();
 	if ( bias > 0.0f )
 	{
-		if ( x <= 0.0f && x + w >= SCREEN_WIDTH )
+		if ( cmd->anchor == R_2D_ANCHOR_RAW )
+		{
+			// Direct virtual-widescreen coordinates [0 .. R_Get2DVirtualWidth()]
+		}
+		else if ( cmd->anchor == R_2D_ANCHOR_CENTER && x <= 0.0f && x + w >= SCREEN_WIDTH )
 		{
 			w += 2.0f * bias;
 		}
 		else
 		{
-			x += bias;
+			x += RB_Get2DAnchorBias( cmd->anchor );
 		}
 	}
 
@@ -1510,7 +1540,7 @@ const void *RB_RotatePic ( const void *data )
 		matrix3_t m = {
 			{ c, s, 0.0f },
 			{ -s, c, 0.0f },
-			{ cmd->x + cmd->w + R_Get2DBias(), cmd->y, 1.0f }
+			{ cmd->x + cmd->w + RB_Get2DAnchorBias( cmd->anchor ), cmd->y, 1.0f }
 		};
 
 		tess.numVertexes += 4;
@@ -1609,7 +1639,7 @@ const void *RB_RotatePic2 ( const void *data )
 			matrix3_t m = {
 				{ c, s, 0.0f },
 				{ -s, c, 0.0f },
-				{ cmd->x + R_Get2DBias(), cmd->y, 1.0f }
+				{ cmd->x + RB_Get2DAnchorBias( cmd->anchor ), cmd->y, 1.0f }
 			};
 
 			tess.numVertexes += 4;

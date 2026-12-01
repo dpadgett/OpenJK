@@ -50,6 +50,7 @@ static int		g_jkDemoCompletedCount = 0;
 static char		g_jkLastDemoName[MAX_OSPATH] = "";
 static char		g_jkLastMapName[MAX_QPATH] = "";
 static float	g_jkSavedVolume = 0.8f;
+static qboolean	g_jkVolumeExplicit = qfalse;
 static qboolean	g_jkIsMuted = qfalse;
 int				g_jkActiveRenderedFrames = 0;
 int				s_jkDemoStartTimeMs = 0;
@@ -2926,8 +2927,10 @@ void CL_StartHunkUsers( void ) {
 			Cvar_SetValue( "s_volume", 0.0f );
 			Cvar_SetValue( "s_musicVolume", 0.0f );
 			Cvar_SetValue( "s_volumeVoice", 0.0f );
-		} else {
+		} else if ( g_jkVolumeExplicit ) {
 			Cvar_SetValue( "s_volume", g_jkSavedVolume );
+		} else {
+			g_jkSavedVolume = Cvar_VariableValue( "s_volume" );
 		}
 	}
 
@@ -3343,7 +3346,11 @@ void CL_Init( void ) {
 	cl_pitchspeed = Cvar_Get ("cl_pitchspeed", "140", CVAR_ARCHIVE_ND );
 	cl_anglespeedkey = Cvar_Get ("cl_anglespeedkey", "1.5", CVAR_ARCHIVE_ND );
 
+#ifdef __EMSCRIPTEN__
+	cl_maxpackets = Cvar_Get ("cl_maxpackets", "125", CVAR_ARCHIVE );
+#else
 	cl_maxpackets = Cvar_Get ("cl_maxpackets", "63", CVAR_ARCHIVE );
+#endif
 	cl_packetdup = Cvar_Get ("cl_packetdup", "1", CVAR_ARCHIVE_ND );
 
 	cl_run = Cvar_Get ("cl_run", "1", CVAR_ARCHIVE_ND, "Always run");
@@ -3424,7 +3431,11 @@ void CL_Init( void ) {
 
 	// userinfo
 	Cvar_Get ("name", "Padawan", CVAR_USERINFO | CVAR_ARCHIVE_ND, "Player name" );
+#ifdef __EMSCRIPTEN__
+	Cvar_Get ("rate", "90000", CVAR_USERINFO | CVAR_ARCHIVE, "Data rate" );
+#else
 	Cvar_Get ("rate", "25000", CVAR_USERINFO | CVAR_ARCHIVE, "Data rate" );
+#endif
 	Cvar_Get ("snaps", "40", CVAR_USERINFO | CVAR_ARCHIVE, "Client snapshots per second" );
 	Cvar_Get ("model", DEFAULT_MODEL"/default", CVAR_USERINFO | CVAR_ARCHIVE, "Player model" );
 	Cvar_Get ("forcepowers", "7-1-032330000000001333", CVAR_USERINFO | CVAR_ARCHIVE, "Player forcepowers" );
@@ -4773,6 +4784,7 @@ EMSCRIPTEN_KEEPALIVE float JK_DemoSetVolume( float level ) {
 	if ( level < 0.0f ) level = 0.0f;
 	if ( level > 1.0f ) level = 1.0f;
 	g_jkSavedVolume = level;
+	g_jkVolumeExplicit = qtrue;
 	if ( !g_jkIsMuted ) {
 		Cvar_SetValue( "s_volume", g_jkSavedVolume );
 		Cvar_SetValue( "s_musicVolume", g_jkSavedVolume * 0.5f );
