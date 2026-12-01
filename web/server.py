@@ -36,6 +36,8 @@ DEFAULT_WEB_DIR = os.path.join(DEFAULT_ROOT, "web")
 DEFAULT_PK3_DIRS = ["/home/jkashared", "/home/dan/refresh/base", "/home/dan/.local/share/openjk/base"]
 DEFAULT_DEMO_DIRS = ["/home/dan/DemoTools/DemoChanger", "/home/dan/.local/share/openjk/base/demos"]
 CORE_PK3_NAMES = ["assets0.pk3", "assets1.pk3", "assets2.pk3", "assets3.pk3", "ctf_kejim.pk3"]
+OPTIONAL_MOD_PK3_NAMES = ["newmod.pk3", "assetsNewmod.pk3"]
+NEWMOD_INIT_NAMES = {"newmod.pk3", "assetsnewmod.pk3"}
 
 
 class MetricsStore:
@@ -283,7 +285,7 @@ def resolve_demo_path(name: str, demo_dirs: list) -> str:
 def build_manifest(pk3_dirs: list, demo_dirs: list) -> dict:
     pk3s = []
     seen_pk3s = set()
-    for name in CORE_PK3_NAMES:
+    for name in CORE_PK3_NAMES + OPTIONAL_MOD_PK3_NAMES:
         resolved = resolve_pk3_path(name, pk3_dirs)
         if resolved and os.path.isfile(resolved):
             seen_pk3s.add(name.lower())
@@ -710,9 +712,19 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path in ("/base/manifest.json", "/api/manifest"):
+            qs = urllib.parse.parse_qs(parsed.query)
+            mod_q = (qs.get("mod", [""])[0] or "").strip().lower()
+            newmod_q = (qs.get("newmod", [""])[0] or "").strip().lower()
+            enable_newmod = (mod_q == "newmod") or (newmod_q in ("1", "true", "yes"))
             with self.server.manifest_lock:
+                pk3_list = []
+                for entry in self.server.manifest.get("pk3s", []):
+                    item = dict(entry)
+                    if enable_newmod and item.get("name", "").lower() in NEWMOD_INIT_NAMES:
+                        item["base_init"] = True
+                    pk3_list.append(item)
                 manifest_copy = {
-                    "pk3s": list(self.server.manifest.get("pk3s", [])),
+                    "pk3s": pk3_list,
                     "demos": list(self.server.manifest.get("demos", [])),
                 }
             self._send_json(200, manifest_copy, head_only=head_only)
@@ -766,6 +778,8 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             "/player.js": ("player.js", "application/javascript; charset=utf-8"),
             "/openjk.js": ("openjk.js", "application/javascript; charset=utf-8"),
             "/openjk.wasm": ("openjk.wasm", "application/wasm"),
+            "/openjk-newmod.js": ("openjk-newmod.js", "application/javascript; charset=utf-8"),
+            "/openjk-newmod.wasm": ("openjk-newmod.wasm", "application/wasm"),
             "/autoexec.cfg": ("autoexec.cfg", "text/plain; charset=utf-8"),
             "/jkplayer/autoexec.cfg": ("autoexec.cfg", "text/plain; charset=utf-8"),
         }

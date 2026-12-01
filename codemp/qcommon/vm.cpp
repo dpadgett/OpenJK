@@ -27,6 +27,10 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "qcommon/qcommon.h"
 
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+#include "client/newmod_wasm_bridge.h"
+#endif
+
 vm_t *currentVM = NULL;
 
 static const char *vmNames[MAX_VM] = {
@@ -59,6 +63,9 @@ cvar_t *vm_legacy;
 void VM_Init( void ) {
 #ifdef _DEBUG
 	vm_legacy = Cvar_Get( "vm_legacy", "0", 0 );
+#endif
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+	NewMod_InitCvars();
 #endif
 
 	memset( vmTable, 0, sizeof(vmTable) );
@@ -135,6 +142,18 @@ vm_t *VM_CreateLegacy( vmSlots_t vmSlot, intptr_t( *systemCalls )(intptr_t *) ) 
 
 	// find the legacy syscall api
 	FS_FindPureDLL( vm->name );
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+	if ( vmSlot == VM_CGAME ) {
+		vm->dllHandle = NewMod_CreateCGameVM( &vm->legacy.main, systemCalls );
+		if ( vm->dllHandle ) {
+			Com_Printf( "VM_CreateLegacy: NewMod cgamex86.dll (recompiled wasm32) succeeded\n" );
+			return vm;
+		}
+		VM_Free( vm );
+		Com_Printf( "VM_CreateLegacy: NewMod cgamex86.dll failed!\n" );
+		return NULL;
+	}
+#endif
 	vm->dllHandle = Sys_LoadLegacyGameDll( vm->name, &vm->legacy.main, VM_DllSyscall );
 
 	Com_Printf( "VM_CreateLegacy: %s" ARCH_STRING DLL_EXT, vm->name );
@@ -179,6 +198,12 @@ vm_t *VM_Create( vmSlots_t vmSlot ) {
 
 #ifdef __EMSCRIPTEN__
 	if ( vmSlot == VM_CGAME ) {
+#ifdef OPENJK_WASM_NEWMOD
+		if ( NewMod_ShouldUseLegacyCGame() ) {
+			VM_Free( vm );
+			return NULL;
+		}
+#endif
 		FS_FindPureDLL( vm->name );
 		vm->GetModuleAPI = (GetModuleAPIProc *)GetCGameAPI_Static;
 		vm->dllHandle = (void *)1;
@@ -215,6 +240,12 @@ void VM_Free( vm_t *vm ) {
 
 	// mark the slot as free
 	vmTable[vm->slot] = NULL;
+
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+	if ( vm->isLegacy && vm->slot == VM_CGAME && vm->dllHandle ) {
+		NewMod_DestroyCGameVM( vm->dllHandle );
+	}
+#endif
 
 #ifndef __EMSCRIPTEN__
 	if ( vm->dllHandle )

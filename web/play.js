@@ -3552,6 +3552,7 @@
   }
 
   window.__jkOnConfigWritten = scheduleIdbfsFlush;
+  window.__jkScheduleIdbfsFlush = scheduleIdbfsFlush;
   window.__jkOnQuitRequested = function () {
     // Immediately unlock pointer, clear touch state, and show the connect screen,
     // while giving CL_Disconnect's 3 reliable disconnect packets 60ms to flush over QUIC.
@@ -5700,13 +5701,37 @@
     return params.get('autoconnect') === '1';
   }
 
+  async function preloadNewModManifest() {
+    try {
+      const resp = await fetch('/base/manifest.json?mod=newmod', { cache: 'no-store' });
+      if (!resp.ok) return;
+      const manifest = await resp.json();
+      if (manifest && Array.isArray(manifest.pk3s)) {
+        const newmodPk3s = new Set(['newmod.pk3', 'assetsnewmod.pk3']);
+        for (const p of manifest.pk3s) {
+          if (p && typeof p.name === 'string' && newmodPk3s.has(p.name.toLowerCase())) {
+            p.base_init = true;
+          }
+        }
+        window.__jkPk3Manifest = manifest;
+      }
+    } catch (e) {
+      console.warn('[OpenJK] NewMod manifest preload warning:', e);
+    }
+  }
+
   async function boot() {
     wireUI();
-    const autoConnectParam = new URLSearchParams(window.location.search).get('autoconnect') === '1';
+    const urlParams = new URLSearchParams(window.location.search);
+    const autoConnectParam = urlParams.get('autoconnect') === '1';
+    const modParam = (urlParams.get('mod') || '').trim().toLowerCase();
+    const useNewmod = modParam === 'newmod' || urlParams.get('newmod') === '1';
+    const vmNewmodParam = urlParams.get('vm_newmod');
     const [autoConnect] = await Promise.all([
       loadInitialConfig(),
       hydratePk3CacheFromIDB(),
       recoverPendingDemosOnBoot({ willOpenModal: !autoConnectParam }),
+      useNewmod ? preloadNewModManifest() : Promise.resolve(),
     ]);
 
     const canvas = document.getElementById('canvas');
@@ -5732,6 +5757,11 @@
       '+set', 's_khz', '44',
       '+set', 'name', state.wtConfig.playerName || 'WebPadawan',
     ];
+    if (useNewmod) {
+      const vmMode = vmNewmodParam === '0' || vmNewmodParam === '1' || vmNewmodParam === '2' ? vmNewmodParam : '2';
+      engineArgs.push('+set', 'vm_newmod', vmMode);
+      appendConsole(`[OpenJK] Loading NewMod Wasm runtime (vm_newmod=${vmMode}).`);
+    }
 
     window.Module = {
       canvas: canvas,
@@ -5851,7 +5881,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = '/openjk.js?v=live-mvp-12';
+    script.src = (useNewmod ? '/openjk-newmod.js' : '/openjk.js') + '?v=live-mvp-12';
     script.async = true;
     document.body.appendChild(script);
   }

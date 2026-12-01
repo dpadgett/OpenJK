@@ -206,4 +206,6 @@ TEST_INFRA.md
 TEST_READY.md
 web/.pydeps/
 web/.wt-dev-*
+web/openjk-newmod.js
+web/openjk-newmod.wasm
 

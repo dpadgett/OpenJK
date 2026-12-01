@@ -1957,7 +1957,18 @@ void RE_Shutdown( qboolean destroyWindow, qboolean restarting ) {
 
 	// shut down platform specific OpenGL stuff
 	if ( destroyWindow ) {
+#ifdef __EMSCRIPTEN__
+		// Under Emscripten, rd-vanilla is statically linked and WebGL/GLEmulation
+		// state is bound to the single canvas context. Keep the SDL/WebGL context
+		// alive across vid_restart (restarting=qtrue) while still releasing textures
+		// and restarting UI/CGame cleanly.
+		if ( !restarting ) {
+			ri.WIN_Shutdown();
+			memset( &glConfig, 0, sizeof( glConfig ) );
+		}
+#else
 		ri.WIN_Shutdown();
+#endif
 	}
 
 	tr.registered = qfalse;
