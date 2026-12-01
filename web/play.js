@@ -5786,7 +5786,7 @@
       noInitialRun: false,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-2' : '?v=live-mvp-12');
+        return '/' + path + (useNewmod ? '?v=live-newmod-3' : '?v=live-mvp-12');
       },
       preRun: [
         function () {
@@ -5899,7 +5899,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-2' : '/openjk.js?v=live-mvp-12';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-3' : '/openjk.js?v=live-mvp-12';
     script.async = true;
     document.body.appendChild(script);
   }
