@@ -107,8 +107,19 @@ qboolean UIVM_IsFullscreen( void ) {
 	return uie->IsFullscreen();
 }
 
+#ifdef __EMSCRIPTEN__
+extern "C" void CL_ResetWasmUICursor( void );
+#endif
+
+qboolean UIVM_IsLegacy( void ) {
+	return ( uivm && uivm->isLegacy ) ? qtrue : qfalse;
+}
+
 void UIVM_SetActiveMenu( uiMenuCommand_t menu ) {
 	if ( !uivm ) return;
+#ifdef __EMSCRIPTEN__
+	CL_ResetWasmUICursor();
+#endif
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_SET_ACTIVE_MENU, menu );
 		return;

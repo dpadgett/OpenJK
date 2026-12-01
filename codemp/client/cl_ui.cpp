@@ -24,6 +24,10 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "client.h"
 #include "cl_uiapi.h"
 
+#ifdef __EMSCRIPTEN__
+extern "C" void CL_ResetWasmUICursor( void );
+#endif
+
 /*
 ====================
 CL_ShutdownUI
@@ -31,6 +35,9 @@ CL_ShutdownUI
 */
 void CL_ShutdownUI( void ) {
 	Key_SetCatcher( Key_GetCatcher( ) & ~KEYCATCH_UI );
+#ifdef __EMSCRIPTEN__
+	CL_ResetWasmUICursor();
+#endif
 
 	if ( !cls.uiStarted )
 		return;

@@ -5331,6 +5331,39 @@ EMSCRIPTEN_KEEPALIVE void JK_TouchReset( void ) {
 
 void UI_WasmSetCursorPos( int x, int y );
 
+static qboolean s_wasmLegacyUiCursorSynced = qfalse;
+static int      s_wasmLegacyUiCursorX = 0;
+static int      s_wasmLegacyUiCursorY = 0;
+
+void CL_ResetWasmUICursor( void ) {
+	s_wasmLegacyUiCursorSynced = qfalse;
+	s_wasmLegacyUiCursorX = 0;
+	s_wasmLegacyUiCursorY = 0;
+}
+
+static void JK_SyncWasmUICursor( int x, int y ) {
+	if ( UIVM_IsLegacy() ) {
+		if ( !s_wasmLegacyUiCursorSynced ) {
+			/* Legacy uix86.dll only accepts relative mouse deltas and clamps cursorx/y
+			 * to [0, 640] x [0, 480]. Snap to (0, 0) once per menu session so browser
+			 * pointer coordinates align 1:1 with uix86.dll's cursor. */
+			UIVM_MouseEvent( -10000, -10000 );
+			s_wasmLegacyUiCursorX = 0;
+			s_wasmLegacyUiCursorY = 0;
+			s_wasmLegacyUiCursorSynced = qtrue;
+		}
+		int dx = x - s_wasmLegacyUiCursorX;
+		int dy = y - s_wasmLegacyUiCursorY;
+		if ( dx != 0 || dy != 0 ) {
+			UIVM_MouseEvent( dx, dy );
+			s_wasmLegacyUiCursorX = x;
+			s_wasmLegacyUiCursorY = y;
+		}
+		return;
+	}
+	UI_WasmSetCursorPos( x, y );
+}
+
 EMSCRIPTEN_KEEPALIVE int JK_ToggleInGameMenu( void ) {
 	if ( cls.state != CA_ACTIVE || clc.demoplaying ) {
 		return 0;
@@ -5389,7 +5422,7 @@ EMSCRIPTEN_KEEPALIVE void JK_UIPointerMove( float normX, float normY ) {
 	}
 	int x, y;
 	JK_MapNormToUICoords( normX, normY, &x, &y );
-	UI_WasmSetCursorPos( x, y );
+	JK_SyncWasmUICursor( x, y );
 }
 
 EMSCRIPTEN_KEEPALIVE void JK_UIPointerButton( float normX, float normY, int down ) {
@@ -5398,8 +5431,21 @@ EMSCRIPTEN_KEEPALIVE void JK_UIPointerButton( float normX, float normY, int down
 	}
 	int x, y;
 	JK_MapNormToUICoords( normX, normY, &x, &y );
-	UI_WasmSetCursorPos( x, y );
+	JK_SyncWasmUICursor( x, y );
 	UIVM_KeyEvent( A_MOUSE1, down ? qtrue : qfalse );
+}
+
+EMSCRIPTEN_KEEPALIVE void JK_UIPointerButtonEx( float normX, float normY, int button, int down ) {
+	if ( !cls.uiStarted || !( Key_GetCatcher() & KEYCATCH_UI ) ) {
+		return;
+	}
+	int x, y;
+	JK_MapNormToUICoords( normX, normY, &x, &y );
+	JK_SyncWasmUICursor( x, y );
+	int key = A_MOUSE1;
+	if ( button == 2 ) key = A_MOUSE2;
+	else if ( button == 1 ) key = A_MOUSE3;
+	UIVM_KeyEvent( key, down ? qtrue : qfalse );
 }
 
 EMSCRIPTEN_KEEPALIVE int JK_GetClientPing( void ) {

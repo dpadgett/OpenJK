@@ -349,7 +349,9 @@ void RE_AddDynamicLightToScene( const vec3_t org, float intensity, float r, floa
 	if ( r_numdlights >= MAX_DLIGHTS ) {
 		return;
 	}
-	if ( intensity <= 0 ) {
+	if ( !( intensity > 0.0f ) || Q_isnan( intensity ) ||
+		Q_isnan( org[0] ) || Q_isnan( org[1] ) || Q_isnan( org[2] ) ||
+		Q_isnan( r ) || Q_isnan( g ) || Q_isnan( b ) ) {
 		return;
 	}
 	dl = &backEndData->dlights[r_numdlights++];

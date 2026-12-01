@@ -24,6 +24,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 // cl_cgame.c  -- client system interaction with client game
 #include "client.h"
 #include "cl_cgameapi.h"
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+#include "newmod_wasm_bridge.h"
+#endif
 #include "botlib/botlib.h"
 #include "FXExport.h"
 #include "FxUtil.h"
@@ -553,6 +556,15 @@ void CL_InitCGame( void ) {
 	CL_BindCGame();
 
 	cls.state = CA_LOADING;
+
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+	// NewMod cgamex86.dll runs CG_OPENUIMENU(1337) -> uiexport handshake during CG_INIT;
+	// ensure uix86.dll is active first even when cl_skipMenu=1 bypassed initial main menu load.
+	if ( !cls.uiStarted && NewMod_IsCGameActive() && NewMod_ShouldUseLegacyUI() ) {
+		cls.uiStarted = qtrue;
+		CL_InitUI();
+	}
+#endif
 
 	// init for this gamestate
 	// use the lastExecutedServerCommand instead of the serverCommandSequence

@@ -390,7 +390,11 @@
         return true;
       }
     }
-    if (type === 'mousedown' || type === 'mouseup' || type === 'mousemove' || type === 'wheel' || type === 'mousewheel') {
+    if (type === 'wheel' || type === 'mousewheel') {
+      if (!state.pointerLocked && !state.uiMenuOpen) {
+        return true;
+      }
+    } else if (type === 'mousedown' || type === 'mouseup' || type === 'mousemove') {
       if (!state.pointerLocked) {
         return true;
       }
@@ -2375,9 +2379,13 @@
     callWasm('JK_UIPointerMove', null, ['number', 'number'], [nx, ny]);
   }
 
-  function uiPointerButton(normX, normY, down) {
+  function uiPointerButton(normX, normY, down, button = 0) {
     const nx = Math.max(0, Math.min(1, normX));
     const ny = Math.max(0, Math.min(1, normY));
+    if (button !== 0 && window.Module && typeof window.Module._JK_UIPointerButtonEx === 'function') {
+      callWasm('JK_UIPointerButtonEx', null, ['number', 'number', 'number', 'number'], [nx, ny, button | 0, down ? 1 : 0]);
+      return;
+    }
     callWasm('JK_UIPointerButton', null, ['number', 'number', 'number'], [nx, ny, down ? 1 : 0]);
   }
 
@@ -2426,6 +2434,7 @@
     const dlg = document.getElementById('connect-dialog');
 
     let uiPointerId = null;
+    let uiPointerBtn = 0;
 
     function getCanvasNormCoords(ev) {
       const rect = canvas.getBoundingClientRect();
@@ -2437,6 +2446,12 @@
     }
 
     if (canvas) {
+      canvas.addEventListener('contextmenu', (ev) => {
+        if (state.uiMenuOpen && !isModalOrConsoleOpen()) {
+          ev.preventDefault();
+        }
+      });
+
       canvas.addEventListener('pointermove', (ev) => {
         if (!state.uiMenuOpen || isModalOrConsoleOpen()) return;
         if (uiPointerId !== null && ev.pointerId !== uiPointerId) return;
@@ -2446,24 +2461,27 @@
 
       canvas.addEventListener('pointerdown', (ev) => {
         if (!state.uiMenuOpen || isModalOrConsoleOpen()) return;
-        if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+        if (ev.pointerType === 'mouse' && ev.button !== 0 && ev.button !== 2) return;
         ev.preventDefault();
         unlockAudio();
         uiPointerId = ev.pointerId;
+        uiPointerBtn = ev.pointerType === 'mouse' ? ev.button : 0;
         try {
           canvas.setPointerCapture(ev.pointerId);
         } catch (_) {}
         const { nx, ny } = getCanvasNormCoords(ev);
-        uiPointerButton(nx, ny, 1);
+        uiPointerButton(nx, ny, 1, uiPointerBtn);
         setTimeout(() => updateHud(), 40);
       });
 
       const endUiPointer = (ev) => {
         if (ev.pointerId !== uiPointerId) return;
+        const btn = uiPointerBtn;
         uiPointerId = null;
+        uiPointerBtn = 0;
         if (!state.uiMenuOpen) return;
         const { nx, ny } = getCanvasNormCoords(ev);
-        uiPointerButton(nx, ny, 0);
+        uiPointerButton(nx, ny, 0, btn);
         setTimeout(() => updateHud(), 40);
       };
       canvas.addEventListener('pointerup', endUiPointer);
@@ -5768,7 +5786,7 @@
       noInitialRun: false,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-1' : '?v=live-mvp-12');
+        return '/' + path + (useNewmod ? '?v=live-newmod-2' : '?v=live-mvp-12');
       },
       preRun: [
         function () {
@@ -5881,7 +5899,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-1' : '/openjk.js?v=live-mvp-12';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-2' : '/openjk.js?v=live-mvp-12';
     script.async = true;
     document.body.appendChild(script);
   }

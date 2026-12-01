@@ -153,6 +153,16 @@ vm_t *VM_CreateLegacy( vmSlots_t vmSlot, intptr_t( *systemCalls )(intptr_t *) ) 
 		Com_Printf( "VM_CreateLegacy: NewMod cgamex86.dll failed!\n" );
 		return NULL;
 	}
+	if ( vmSlot == VM_UI ) {
+		vm->dllHandle = NewMod_CreateUIVM( &vm->legacy.main, systemCalls );
+		if ( vm->dllHandle ) {
+			Com_Printf( "VM_CreateLegacy: NewMod uix86.dll (recompiled wasm32) succeeded\n" );
+			return vm;
+		}
+		VM_Free( vm );
+		Com_Printf( "VM_CreateLegacy: NewMod uix86.dll failed!\n" );
+		return NULL;
+	}
 #endif
 	vm->dllHandle = Sys_LoadLegacyGameDll( vm->name, &vm->legacy.main, VM_DllSyscall );
 
@@ -209,6 +219,12 @@ vm_t *VM_Create( vmSlots_t vmSlot ) {
 		vm->dllHandle = (void *)1;
 		return vm;
 	} else if ( vmSlot == VM_UI ) {
+#ifdef OPENJK_WASM_NEWMOD
+		if ( NewMod_ShouldUseLegacyUI() ) {
+			VM_Free( vm );
+			return NULL;
+		}
+#endif
 		FS_FindPureDLL( vm->name );
 		vm->GetModuleAPI = (GetModuleAPIProc *)GetUIAPI_Static;
 		vm->dllHandle = (void *)1;
@@ -244,6 +260,8 @@ void VM_Free( vm_t *vm ) {
 #if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
 	if ( vm->isLegacy && vm->slot == VM_CGAME && vm->dllHandle ) {
 		NewMod_DestroyCGameVM( vm->dllHandle );
+	} else if ( vm->isLegacy && vm->slot == VM_UI && vm->dllHandle ) {
+		NewMod_DestroyUIVM( vm->dllHandle );
 	}
 #endif
 
@@ -252,11 +270,15 @@ void VM_Free( vm_t *vm ) {
 		Sys_UnloadDll( vm->dllHandle );
 #endif
 
+	const qboolean wasCurrent = ( currentVM == vm ) ? qtrue : qfalse;
+
 	memset( vm, 0, sizeof(*vm) );
 
 	Z_Free( vm );
 
-	currentVM = NULL;
+	if ( wasCurrent ) {
+		currentVM = NULL;
+	}
 }
 
 void VM_Clear( void ) {
