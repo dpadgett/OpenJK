@@ -68,6 +68,8 @@ static const uint32_t NEWMOD_CGAME_CLIENTTYPE_RVA = 0x018c0bc0u;
 /* =========================================================================
  * Self-contained RFC 6234 SHA-256 (for verifying DLLs in newmod.pk3)
  * ========================================================================= */
+extern void CL_WasmGetCGameStats( int *cgameHz, int *renderHz, int *simHz, uint64_t *skipTicks, uint64_t *renderTicks, double *avgSkipUs );
+
 namespace {
 
 struct Sha256Ctx {
@@ -294,7 +296,7 @@ struct NewModCallGuard {
 			if ( g_saved_asyncify_hint_valid ) {
 				SDL_SetHint( SDL_HINT_EMSCRIPTEN_ASYNCIFY, g_saved_asyncify_hint );
 			} else {
-				SDL_SetHint( SDL_HINT_EMSCRIPTEN_ASYNCIFY, "1" );
+				SDL_SetHint( SDL_HINT_EMSCRIPTEN_ASYNCIFY, "0" );
 			}
 		}
 	}
@@ -706,6 +708,16 @@ static void NewMod_Stats_f( void ) {
 		            (unsigned long long)g_cross_dll_cg_to_ui,
 		            (unsigned long long)g_cross_dll_ui_to_cg );
 	}
+
+	int cgameHz = 0, renderHz = 0, simHz = 0;
+	uint64_t skipTicks = 0, renderTicks = 0;
+	double avgSkipUs = 0.0;
+	CL_WasmGetCGameStats( &cgameHz, &renderHz, &simHz, &skipTicks, &renderTicks, &avgSkipUs );
+	Com_Printf( "NewMod perf: cgameHz=%d renderHz=%d simHz=%d cgameSkipTicks=%llu cgameRenderTicks=%llu avgSkipCgameUs=%.1f\n",
+	            cgameHz, renderHz, simHz,
+	            (unsigned long long)skipTicks,
+	            (unsigned long long)renderTicks,
+	            avgSkipUs );
 }
 
 } // anonymous namespace

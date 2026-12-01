@@ -176,6 +176,7 @@ typedef struct refexport_s {
 	qboolean			(*CaptureFrame)							( byte *buffer, int bufSize, int pixelFormat, qboolean clearAfter, int tag );	// qfalse: refused
 	qboolean			(*CapturePoll)							( int *width, int *height, int *pixelFormat, int *tag, qboolean wait );	// oldest grab; *width 0 = failed
 	void				(*SetPresent)							( qboolean present );
+	void				(*SetSkipRender)						( qboolean skip );
 
 	// G2 stuff
 	void				(*InitSkins)							( void );

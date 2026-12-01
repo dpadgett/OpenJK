@@ -1059,7 +1059,10 @@ typedef struct trGlobals_s {
 
 	float					widthRatioCoef;
 	int						anchor2D;
+	qboolean				skipRender;
 } trGlobals_t;
+
+void RE_SetSkipRender( qboolean skip );
 
 struct glconfigExt_t
 {

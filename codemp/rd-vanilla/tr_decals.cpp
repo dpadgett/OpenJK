@@ -171,6 +171,9 @@ void RE_AddDecalToScene( qhandle_t decalShader, const vec3_t origin, const vec3_
 
 	assert(decalShader);
 
+	if ( tr.skipRender && temporary )
+		return;
+
 	if ( r_markcount->integer <= 0 && !temporary )
 		return;
 

@@ -24,6 +24,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 // cl_cgame.c  -- client system interaction with client game
 #include "client.h"
 #include "cl_cgameapi.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
 #include "newmod_wasm_bridge.h"
 #endif
@@ -705,9 +708,19 @@ void CL_CGameRendering( stereoFrame_t stereo ) {
 	//rww - RAGDOLL_END
 
 	extern int g_jkActiveRenderedFrames;
+#ifdef __EMSCRIPTEN__
+	extern qboolean g_jkSkipRenderThisFrame;
+	extern void CL_WasmRecordCGameTick( qboolean isSkipRender, double elapsedUs );
+	double tBeforeDrawMs = emscripten_get_now();
+	CGVM_DrawActiveFrame( cl.serverTime, stereo, clc.demoplaying );
+	double tDrawElapsedMs = emscripten_get_now() - tBeforeDrawMs;
+	CL_WasmRecordCGameTick( g_jkSkipRenderThisFrame, tDrawElapsedMs * 1000.0 );
+	int tDrawElapsed = (int)tDrawElapsedMs;
+#else
 	int tBeforeDraw = Sys_Milliseconds();
 	CGVM_DrawActiveFrame( cl.serverTime, stereo, clc.demoplaying );
 	int tDrawElapsed = Sys_Milliseconds() - tBeforeDraw;
+#endif
 	if ( clc.demoplaying && g_jkActiveRenderedFrames <= 2 && tDrawElapsed > 500 ) {
 		extern int com_frameTime;
 		com_frameTime = Com_Milliseconds();

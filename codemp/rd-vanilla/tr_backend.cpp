@@ -1371,7 +1371,7 @@ void RE_StretchRaw (int x, int y, int w, int h, int cols, int rows, const byte *
 {
 	int			start, end;
 
-	if ( !tr.registered ) {
+	if ( !tr.registered || tr.skipRender ) {
 		return;
 	}
 	R_IssuePendingRenderCommands();

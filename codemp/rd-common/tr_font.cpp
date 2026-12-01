@@ -1471,6 +1471,12 @@ int RE_Font_HeightPixels(const int iFontHandle, const float fScale)
 //
 void RE_Font_DrawString(int ox, int oy, const char *psText, const float *rgba, const int iFontHandle, int iMaxPixelWidth, const float fScale)
 {
+#ifdef __EMSCRIPTEN__
+	extern qboolean g_jkSkipRenderThisFrame;
+	if ( g_jkSkipRenderThisFrame ) {
+		return;
+	}
+#endif
 	static qboolean gbInShadow = qfalse;	// MUST default to this
 	float				fox, foy, fx, fy;
 	int					colour, offset;
@@ -1691,6 +1697,12 @@ void RE_Font_DrawString(int ox, int oy, const char *psText, const float *rgba, c
 
 void RE_Font_DrawString_Float(float ox, float oy, const char *psText, const float *rgba, const int iFontHandle, int iMaxPixelWidth, const float fScale)
 {
+#ifdef __EMSCRIPTEN__
+	extern qboolean g_jkSkipRenderThisFrame;
+	if ( g_jkSkipRenderThisFrame ) {
+		return;
+	}
+#endif
 	static qboolean gbInShadow = qfalse;	// MUST default to this
 	float				fox, foy, fx, fy;
 	int					colour, offset;

@@ -81,6 +81,9 @@ RE_ClearScene
 ====================
 */
 void RE_ClearScene( void ) {
+	if ( tr.skipRender ) {
+		return;
+	}
 	r_firstSceneDlight = r_numdlights;
 	r_firstSceneEntity = r_numentities;
 	r_firstScenePoly = r_numpolys;
@@ -130,7 +133,7 @@ void RE_AddPolyToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts
 	fog_t		*fog;
 	vec3_t		bounds[2];
 
-	if ( !tr.registered ) {
+	if ( !tr.registered || tr.skipRender ) {
 		return;
 	}
 
@@ -211,7 +214,7 @@ void RE_SetNextEntityNum( int entityNum ) {
 }
 
 void RE_AddRefEntityToScene( const refEntity_t *ent ) {
-	if ( !tr.registered ) {
+	if ( !tr.registered || tr.skipRender ) {
 		return;
 	}
 
@@ -296,7 +299,7 @@ void RE_AddMiniRefEntityToScene( const miniRefEntity_t *ent )
 	refEntity_t		*parent;
 #endif
 
-	if ( !tr.registered )
+	if ( !tr.registered || tr.skipRender )
 	{
 		return;
 	}
@@ -347,7 +350,7 @@ RE_AddDynamicLightToScene
 void RE_AddDynamicLightToScene( const vec3_t org, float intensity, float r, float g, float b, int additive ) {
 	dlight_t	*dl;
 
-	if ( !tr.registered ) {
+	if ( !tr.registered || tr.skipRender ) {
 		return;
 	}
 	if ( r_numdlights >= MAX_DLIGHTS ) {
@@ -407,7 +410,7 @@ void RE_RenderScene( const refdef_t *fd ) {
 	int				startTime;
 	static	int		lastTime = 0;
 
-	if ( !tr.registered ) {
+	if ( !tr.registered || tr.skipRender ) {
 		return;
 	}
 	GLimp_LogComment( "====== RE_RenderScene =====\n" );

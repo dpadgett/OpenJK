@@ -71,30 +71,35 @@ extern int com_frameTime;
 qboolean g_jkForceSendAck = qfalse;
 cvar_t *cl_wasmInterpMargin = NULL;
 cvar_t *cl_wasmSimHz = NULL;
+cvar_t *cl_wasmSkipRenderCGame = NULL;
 int g_jkExtrapolatedCount = 0;
 int g_jkCmdDupCount = 0;
 static int g_jkSimHz = 0;
 static int g_jkRenderFps = 0;
+static int g_jkCGameHz = 0;
+static uint64_t g_jkCGameSkipTicks = 0;
+static uint64_t g_jkCGameRenderTicks = 0;
+static double g_jkAvgSkipCGameUs = 0.0;
 extern qboolean g_jkInComFrame;
 extern qboolean g_jkSkipRenderThisFrame;
 extern void NET_PumpWebPackets( void );
 
 static void CL_WasmRecordTick( qboolean isRender ) {
-	static int s_winStartMs = 0;
+	static double s_winStartMs = 0.0;
 	static int s_simCount = 0;
 	static int s_renderCount = 0;
-	int now = Sys_Milliseconds();
-	if ( !s_winStartMs ) {
+	double now = emscripten_get_now();
+	if ( s_winStartMs <= 0.0 ) {
 		s_winStartMs = now;
 	}
 	s_simCount++;
 	if ( isRender ) {
 		s_renderCount++;
 	}
-	int elapsed = now - s_winStartMs;
-	if ( elapsed >= 400 ) {
-		g_jkSimHz = ( s_simCount * 1000 + elapsed / 2 ) / elapsed;
-		g_jkRenderFps = ( s_renderCount * 1000 + elapsed / 2 ) / elapsed;
+	double elapsed = now - s_winStartMs;
+	if ( elapsed >= 500.0 ) {
+		g_jkSimHz = (int)( ( s_simCount * 1000.0 ) / elapsed + 0.5 );
+		g_jkRenderFps = (int)( ( s_renderCount * 1000.0 ) / elapsed + 0.5 );
 		if ( cl_wasmSimHz ) {
 			Cvar_SetValue( "cl_wasmSimHz", (float)g_jkSimHz );
 		}
@@ -102,6 +107,48 @@ static void CL_WasmRecordTick( qboolean isRender ) {
 		s_simCount = 0;
 		s_renderCount = 0;
 	}
+}
+
+void CL_WasmRecordCGameTick( qboolean isSkipRender, double elapsedUs ) {
+	static double s_cgWinStartMs = 0.0;
+	static int s_cgWinCount = 0;
+	static int s_cgWinSkipCount = 0;
+	static double s_cgWinSkipUs = 0.0;
+	double now = emscripten_get_now();
+	if ( s_cgWinStartMs <= 0.0 ) {
+		s_cgWinStartMs = now;
+	}
+	s_cgWinCount++;
+	if ( isSkipRender ) {
+		g_jkCGameSkipTicks++;
+		s_cgWinSkipCount++;
+		s_cgWinSkipUs += elapsedUs;
+		if ( g_jkAvgSkipCGameUs <= 0.0 ) {
+			g_jkAvgSkipCGameUs = elapsedUs;
+		}
+	} else {
+		g_jkCGameRenderTicks++;
+	}
+	double elapsed = now - s_cgWinStartMs;
+	if ( elapsed >= 500.0 ) {
+		g_jkCGameHz = (int)( ( s_cgWinCount * 1000.0 ) / elapsed + 0.5 );
+		if ( s_cgWinSkipCount > 0 ) {
+			g_jkAvgSkipCGameUs = s_cgWinSkipUs / (double)s_cgWinSkipCount;
+		}
+		s_cgWinStartMs = now;
+		s_cgWinCount = 0;
+		s_cgWinSkipCount = 0;
+		s_cgWinSkipUs = 0.0;
+	}
+}
+
+void CL_WasmGetCGameStats( int *cgameHz, int *renderHz, int *simHz, uint64_t *skipTicks, uint64_t *renderTicks, double *avgSkipUs ) {
+	if ( cgameHz ) *cgameHz = g_jkCGameHz;
+	if ( renderHz ) *renderHz = g_jkRenderFps;
+	if ( simHz ) *simHz = g_jkSimHz;
+	if ( skipTicks ) *skipTicks = g_jkCGameSkipTicks;
+	if ( renderTicks ) *renderTicks = g_jkCGameRenderTicks;
+	if ( avgSkipUs ) *avgSkipUs = g_jkAvgSkipCGameUs;
 }
 
 void CL_WasmOnMainLoopFrame( double frameElapsedMs ) {
@@ -2652,6 +2699,26 @@ void CL_Frame ( int msec ) {
 
 #ifdef __EMSCRIPTEN__
 	if ( g_jkSkipRenderThisFrame ) {
+		if ( cl_wasmSkipRenderCGame && cl_wasmSkipRenderCGame->integer &&
+		     cls.state == CA_ACTIVE && cls.cgameStarted ) {
+			struct SkipRenderGuard {
+				SkipRenderGuard() {
+					if ( re && re->SetSkipRender ) {
+						re->SetSkipRender( qtrue );
+					}
+				}
+				~SkipRenderGuard() {
+					if ( re && re->SetSkipRender ) {
+						re->SetSkipRender( qfalse );
+					}
+					if ( G2VertSpaceServer ) {
+						G2VertSpaceServer->ResetHeap();
+					}
+				}
+			} skipRenderGuard;
+
+			CL_CGameRendering( STEREO_CENTER );
+		}
 		return;
 	}
 #endif
@@ -3412,6 +3479,7 @@ void CL_Init( void ) {
 	ui_bypassMainMenuLoad = Cvar_Get ("ui_bypassMainMenuLoad", "1", CVAR_INTERNAL, "Bypass main menu UI load" );
 	cl_wasmInterpMargin = Cvar_Get ("cl_wasmInterpMargin", "12", CVAR_ARCHIVE_ND, "Snapshot interpolation cushion in ms for WebTransport jitter (0-40)" );
 	cl_wasmSimHz = Cvar_Get ("cl_wasmSimHz", "0", CVAR_TEMP, "Measured decoupled simulation tick rate in Hz" );
+	cl_wasmSkipRenderCGame = Cvar_Get ("cl_wasmSkipRenderCGame", "1", CVAR_ARCHIVE, "Run CG_DRAW_ACTIVE_FRAME on non-VSync sim ticks while skipping WebGL rendering" );
 #else
 	cl_skipMenu = Cvar_Get ("cl_skipMenu", "0", CVAR_ARCHIVE_ND, "Skip main menu load and boot directly into demo" );
 	ui_bypassMainMenuLoad = Cvar_Get ("ui_bypassMainMenuLoad", "0", CVAR_INTERNAL, "Bypass main menu UI load" );
@@ -5241,6 +5309,11 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 	int cmdDupCount = g_jkCmdDupCount;
 	int simHz = g_jkSimHz;
 	int renderFps = g_jkRenderFps;
+	int cgameHz = g_jkCGameHz;
+	unsigned long long cgameSkipTicks = (unsigned long long)g_jkCGameSkipTicks;
+	unsigned long long cgameRenderTicks = (unsigned long long)g_jkCGameRenderTicks;
+	double avgSkipCgameUs = g_jkAvgSkipCGameUs;
+	int skipRenderCGame = ( cl_wasmSkipRenderCGame && cl_wasmSkipRenderCGame->integer ) ? 1 : 0;
 	int interpMargin = cl_wasmInterpMargin ? Com_Clampi( 0, 40, cl_wasmInterpMargin->integer ) : 12;
 	int demoRecId = clc.demorecording ? g_jkActiveDemoId : 0;
 	const char *demoRecNameSrc = clc.demorecording ? ( g_jkActiveDemoName[0] ? g_jkActiveDemoName : clc.demoName ) : "";
@@ -5250,6 +5323,11 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 	int cmdDupCount = 0;
 	int simHz = 0;
 	int renderFps = 0;
+	int cgameHz = 0;
+	unsigned long long cgameSkipTicks = 0;
+	unsigned long long cgameRenderTicks = 0;
+	double avgSkipCgameUs = 0.0;
+	int skipRenderCGame = 0;
 	int interpMargin = 12;
 	int demoRecId = 0;
 	const char *demoRecNameSrc = clc.demorecording ? clc.demoName : "";
@@ -5270,7 +5348,9 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 		"{\"state\":%d,\"demoplaying\":%d,\"servername\":\"%s\",\"mapname\":\"%s\","
 		"\"ping\":%d,\"serverPing\":%d,\"clientNum\":%d,\"serverTime\":%d,\"snapValid\":%d,"
 		"\"snapServerTime\":%d,\"serverTimeDelta\":%d,\"extrapolatedCount\":%d,\"cmdDupCount\":%d,"
-		"\"simHz\":%d,\"renderFps\":%d,\"comMaxfps\":%d,\"interpMargin\":%d,\"camSimTicks\":%d,"
+		"\"simHz\":%d,\"renderFps\":%d,\"renderHz\":%d,\"cgameHz\":%d,"
+		"\"cgameSkipTicks\":%llu,\"cgameRenderTicks\":%llu,\"avgSkipCgameUs\":%.1f,\"skipRenderCGame\":%d,"
+		"\"comMaxfps\":%d,\"interpMargin\":%d,\"camSimTicks\":%d,"
 		"\"pure\":%d,\"keyCatcher\":%d,\"connectPacketCount\":%d,"
 		"\"serverMessage\":\"%s\",\"errorMessage\":\"%s\",\"frameCount\":%d,"
 		"\"gamma\":%.3f,\"wideUI\":%d,\"drawFog\":%d,"
@@ -5291,6 +5371,12 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 		cmdDupCount,
 		simHz,
 		renderFps,
+		renderFps,
+		cgameHz,
+		cgameSkipTicks,
+		cgameRenderTicks,
+		avgSkipCgameUs,
+		skipRenderCGame,
 		com_maxfps ? com_maxfps->integer : 125,
 		interpMargin,
 		g_jkCamSimTicks,

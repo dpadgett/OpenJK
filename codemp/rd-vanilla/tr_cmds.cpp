@@ -154,6 +154,10 @@ void R_IssuePendingRenderCommands( void ) {
 	R_IssueRenderCommands( qfalse );
 }
 
+void RE_SetSkipRender( qboolean skip ) {
+	tr.skipRender = skip;
+}
+
 /*
 ============
 R_GetCommandBuffer
@@ -163,6 +167,10 @@ make sure there is enough command space
 */
 void *R_GetCommandBuffer( int bytes ) {
 	renderCommandList_t	*cmdList;
+
+	if ( tr.skipRender ) {
+		return NULL;
+	}
 
 	cmdList = &backEndData->commands;
 	bytes = PAD(bytes, sizeof (void *));
@@ -217,7 +225,7 @@ Passing NULL will set the color to white
 void	RE_SetColor( const float *rgba ) {
 	setColorCommand_t	*cmd;
 
-	if ( !tr.registered ) {
+	if ( !tr.registered || tr.skipRender ) {
 		return;
 	}
 	cmd = (setColorCommand_t *) R_GetCommandBuffer( sizeof( *cmd ) );
@@ -247,6 +255,9 @@ void RE_StretchPic ( float x, float y, float w, float h,
 					  float s1, float t1, float s2, float t2, qhandle_t hShader ) {
 	stretchPicCommand_t	*cmd;
 
+	if ( tr.skipRender ) {
+		return;
+	}
 	cmd = (stretchPicCommand_t *) R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
@@ -273,6 +284,9 @@ void RE_RotatePic ( float x, float y, float w, float h,
 					  float s1, float t1, float s2, float t2,float a, qhandle_t hShader ) {
 	rotatePicCommand_t	*cmd;
 
+	if ( tr.skipRender ) {
+		return;
+	}
 	cmd = (rotatePicCommand_t *) R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
@@ -300,6 +314,9 @@ void RE_RotatePic2 ( float x, float y, float w, float h,
 					  float s1, float t1, float s2, float t2,float a, qhandle_t hShader ) {
 	rotatePicCommand_t	*cmd;
 
+	if ( tr.skipRender ) {
+		return;
+	}
 	cmd = (rotatePicCommand_t *) R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
@@ -322,6 +339,9 @@ void RE_RenderWorldEffects(void)
 {
 	drawBufferCommand_t	*cmd;
 
+	if ( tr.skipRender ) {
+		return;
+	}
 	cmd = (drawBufferCommand_t *)R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd ) {
 		return;
@@ -333,6 +353,9 @@ void RE_RenderAutoMap(void)
 {
 	drawBufferCommand_t	*cmd;
 
+	if ( tr.skipRender ) {
+		return;
+	}
 	cmd = (drawBufferCommand_t *)R_GetCommandBuffer( sizeof( *cmd ) );
 	if ( !cmd )
 	{

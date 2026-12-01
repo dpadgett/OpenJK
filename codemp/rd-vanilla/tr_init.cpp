@@ -2274,6 +2274,7 @@ Q_EXPORT refexport_t* QDECL GetRefAPI( int apiVersion, refimport_t *rimp ) {
 
 	// AVI recording
 	re.TakeVideoFrame						= RE_TakeVideoFrame;
+	re.SetSkipRender						= RE_SetSkipRender;
 
 	// G2 stuff
 	re.InitSkins							= R_InitSkins;

@@ -1038,6 +1038,12 @@ static qboolean GLimp_StartDriverAndSetMode(glconfig_t *glConfig, const windowDe
 #ifdef _WIN32
 		SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
 #endif
+#ifdef __EMSCRIPTEN__
+		// Frame pacing is driven by emscripten_set_main_loop (requestAnimationFrame);
+		// disable SDL2's internal emscripten_sleep(0) in SDL_GL_SwapWindow so render
+		// frames execute synchronously without double-yielding or suspending Com_Frame.
+		SDL_SetHint( "SDL_EMSCRIPTEN_ASYNCIFY", "0" );
+#endif
 		if (SDL_Init(SDL_INIT_VIDEO) == -1)
 		{
 			Com_Printf( "SDL_Init( SDL_INIT_VIDEO ) FAILED (%s)\n", SDL_GetError());
