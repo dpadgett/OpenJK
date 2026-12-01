@@ -282,10 +282,26 @@ def resolve_demo_path(name: str, demo_dirs: list) -> str:
     return ""
 
 
+def build_newmod_pk3_entries(newmod_pk3_dirs: list) -> list:
+    entries = []
+    seen = set()
+    for name in OPTIONAL_MOD_PK3_NAMES:
+        lower = name.lower()
+        if lower in seen:
+            continue
+        resolved = resolve_pk3_path(name, newmod_pk3_dirs)
+        if resolved and os.path.isfile(resolved):
+            seen.add(lower)
+            info = inspect_pk3_central_dir(resolved, display_name=name)
+            info["base_init"] = True
+            entries.append(info)
+    return entries
+
+
 def build_manifest(pk3_dirs: list, demo_dirs: list) -> dict:
     pk3s = []
     seen_pk3s = set()
-    for name in CORE_PK3_NAMES + OPTIONAL_MOD_PK3_NAMES:
+    for name in CORE_PK3_NAMES:
         resolved = resolve_pk3_path(name, pk3_dirs)
         if resolved and os.path.isfile(resolved):
             seen_pk3s.add(name.lower())
@@ -295,10 +311,13 @@ def build_manifest(pk3_dirs: list, demo_dirs: list) -> dict:
     for d in pk3_dirs:
         if d and os.path.isdir(d) and os.path.realpath(d) not in default_norm:
             for fname in sorted(os.listdir(d)):
-                if fname.lower().endswith(".pk3") and not fname.startswith(".") and fname.lower() not in seen_pk3s:
+                fl = fname.lower()
+                if fl in NEWMOD_INIT_NAMES:
+                    continue
+                if fl.endswith(".pk3") and not fname.startswith(".") and fl not in seen_pk3s:
                     full = os.path.realpath(os.path.join(d, fname))
                     if os.path.isfile(full):
-                        seen_pk3s.add(fname.lower())
+                        seen_pk3s.add(fl)
                         info = inspect_pk3_central_dir(full, display_name=fname)
                         pk3s.append(info)
 
@@ -718,11 +737,24 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             enable_newmod = (mod_q == "newmod") or (newmod_q in ("1", "true", "yes"))
             with self.server.manifest_lock:
                 pk3_list = []
+                seen = set()
                 for entry in self.server.manifest.get("pk3s", []):
+                    name_l = (entry.get("name") or "").lower()
+                    if not enable_newmod and name_l in NEWMOD_INIT_NAMES:
+                        continue
                     item = dict(entry)
-                    if enable_newmod and item.get("name", "").lower() in NEWMOD_INIT_NAMES:
+                    if enable_newmod and name_l in NEWMOD_INIT_NAMES:
                         item["base_init"] = True
+                    seen.add(name_l)
                     pk3_list.append(item)
+                if enable_newmod:
+                    for nm_entry in getattr(self.server, "newmod_manifest_pk3s", []):
+                        nm_l = (nm_entry.get("name") or "").lower()
+                        if nm_l not in seen:
+                            item = dict(nm_entry)
+                            item["base_init"] = True
+                            seen.add(nm_l)
+                            pk3_list.append(item)
                 manifest_copy = {
                     "pk3s": pk3_list,
                     "demos": list(self.server.manifest.get("demos", [])),
@@ -754,7 +786,12 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             if not is_safe_filename(rel_name):
                 self._send_error_plain(404, "Not Found", head_only=head_only)
                 return
-            candidate = resolve_pk3_path(rel_name, self.server.pk3_dirs)
+            search_dirs = (
+                getattr(self.server, "newmod_pk3_dirs", self.server.pk3_dirs)
+                if rel_name.lower() in NEWMOD_INIT_NAMES
+                else self.server.pk3_dirs
+            )
+            candidate = resolve_pk3_path(rel_name, search_dirs)
             if not candidate:
                 self._send_error_plain(404, "Asset Not Found", head_only=head_only)
                 return
@@ -1267,6 +1304,8 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         self._dl_locks_guard = threading.Lock()
         self._dl_locks = {}
         self.manifest = build_manifest(self.pk3_dirs, demo_dirs)
+        self.newmod_pk3_dirs = [os.path.join(self.web_dir, "newmod-assets")] + list(self.pk3_dirs)
+        self.newmod_manifest_pk3s = build_newmod_pk3_entries(self.newmod_pk3_dirs)
         self.server_browser = ServerBrowserCache(default_server=self.wt_server)
         self.server_browser.warm_async()
 

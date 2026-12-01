@@ -208,4 +208,5 @@ web/.pydeps/
 web/.wt-dev-*
 web/openjk-newmod.js
 web/openjk-newmod.wasm
+web/newmod-assets/
 
