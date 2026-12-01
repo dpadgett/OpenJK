@@ -1117,10 +1117,10 @@
     })();
   }
 
-  // Harmonic rAF-anchored sim sub-tick scheduler:
+  // Fractional-accumulator rAF-anchored sim/cgame sub-tick scheduler:
   // Keeps WebGL rendering strictly synced to display VSync (rAF) while firing
-  // lightweight non-rendering input/net/3P-camera ticks evenly between rAF frames
-  // (e.g., 120Hz = 2x60Hz when com_maxfps is 125 on a 60Hz display).
+  // skip-render cgame/sim ticks at exact com_maxfps (e.g., true 125 Hz = 8.000 ms
+  // on both 60 Hz [60 render + 65 skip-render] and 120 Hz [120 render + 5 skip-render]).
   const simSched = {
     timerId: null,
     mcGen: 0,
@@ -1132,8 +1132,11 @@
     subdivisions: 1,
     targetMaxFps: 125,
     activeLive: false,
+    tickDebt: 0,
+    avgSkipMs: 0.4,
     ticksRun: 0,
     ticksSkipped: 0,
+    ticksCpuCapped: 0,
   };
 
   let simImmediateChannel = null;
@@ -1158,6 +1161,7 @@
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
+      simSched.tickDebt = 0;
       cancelSimSubTicks();
     }
   });
@@ -1172,7 +1176,7 @@
     const rafOrigin = now - renderMs;
     if (simSched.lastRafOrigin > 0) {
       const dt = rafOrigin - simSched.lastRafOrigin;
-      if (dt >= 3.0 && dt <= 50.0) {
+      if (dt >= 3.0 && dt <= 500.0) {
         // 15-sample rolling median locks onto true display VSync period while
         // rejecting both dropped-frame spikes (2x VSync) and short catch-up intervals.
         const ring = simSched.rafDtRing;
@@ -1191,51 +1195,135 @@
     simSched.lastRafOrigin = rafOrigin;
     simSched.activeLive = Boolean(activeLive);
     const maxFps = Number.isFinite(targetMaxFps)
-      ? Math.max(0, Math.min(250, Math.round(targetMaxFps)))
+      ? Math.max(0, Math.min(333, Math.round(targetMaxFps)))
       : 0;
+    if (maxFps !== simSched.targetMaxFps) {
+      simSched.tickDebt = 0;
+    }
     simSched.targetMaxFps = maxFps;
 
     if (!simSched.activeLive || maxFps <= 0 || document.hidden) {
       simSched.subdivisions = 1;
+      simSched.tickDebt = 0;
       return;
     }
     const mod = window.Module;
     if (!mod || !state.engineReady || typeof mod._JK_RunSimTick !== 'function') {
       simSched.subdivisions = 1;
+      simSched.tickDebt = 0;
       return;
     }
 
-    const targetPeriodMs = Math.max(4, Math.floor(1000 / maxFps));
-    const period = Math.max(4.0, simSched.rafPeriodMs);
-    if (period <= targetPeriodMs * 1.35 && renderMs < targetPeriodMs) {
+    const targetPeriodMs = 1000.0 / maxFps;
+    const period = Math.max(3.0, simSched.rafPeriodMs);
+    if (period <= targetPeriodMs * 1.005 && renderMs < targetPeriodMs) {
+      simSched.subdivisions = 1;
+      simSched.tickDebt = 0;
+      return;
+    }
+
+    // Fractional-accumulator scheduling across VSync windows:
+    // Each rAF render contributes 1 tick; accumulate the exact fractional
+    // remainder (windowMs / targetPeriodMs - 1) so 60 Hz displays run
+    // 60 render + 65 skip-render = 125 Hz, and 120 Hz displays run
+    // 120 render + 5 skip-render = 125 Hz.
+    const isVsyncLocked = period <= 22.0;
+    const vsyncSlots = isVsyncLocked ? Math.max(1, Math.ceil(renderMs / period)) : 1;
+    const windowMs = vsyncSlots * period;
+    const nextRafTs = rafOrigin + windowMs;
+    const exactSkipNeeded = Math.max(0, windowMs / targetPeriodMs - 1.0);
+    const debtCap = Math.max(3.5, Math.min(10.0, exactSkipNeeded + 1.5));
+    simSched.tickDebt = Math.min(debtCap, Math.max(-1.0, simSched.tickDebt + exactSkipNeeded));
+
+    let skipCount = Math.floor(simSched.tickDebt + 1e-6);
+    if (skipCount <= 0) {
       simSched.subdivisions = 1;
       return;
     }
 
-    // Align sub-ticks evenly inside the window until the next expected rAF VSync slot.
-    // If a render frame ran long (overran one VSync interval), compute the upcoming
-    // VSync slot rather than skipping all intermediate input/net/camera ticks.
-    const vsyncSlots = Math.max(1, Math.ceil(renderMs / period));
-    const windowMs = vsyncSlots * period;
-    const subdivisions = Math.min(4, Math.max(2, Math.round(windowMs / targetPeriodMs)));
+    const preRafGuardMs = isVsyncLocked
+      ? Math.min(2.5, Math.max(1.2, targetPeriodMs * 0.25))
+      : 0.5;
+    const deadlineTs = nextRafTs - preRafGuardMs;
+    const availMs = Math.max(0, deadlineTs - now);
+    if (isVsyncLocked && availMs <= 0.25) {
+      simSched.subdivisions = 1;
+      return;
+    }
+
+    const freeMs = Math.max(availMs, windowMs - renderMs);
+    const cpuBudgetMs = Math.max(2.0, freeMs * 0.72);
+    let maxByCpu = Math.max(0, Math.floor(cpuBudgetMs / Math.max(0.2, simSched.avgSkipMs)));
+    if (maxByCpu === 0) {
+      // Decay avgSkipMs gently so a single GC/JIT spike can never permanently deadlock scheduling.
+      simSched.avgSkipMs = Math.max(0.4, simSched.avgSkipMs * 0.85);
+      if (availMs >= 3.0 || !isVsyncLocked) {
+        maxByCpu = 1;
+      }
+    }
+    const minSlotMs = Math.max(2.5, Math.min(targetPeriodMs * 0.55, simSched.avgSkipMs + 0.5));
+    const maxByTime = isVsyncLocked
+      ? 1 + Math.floor(Math.max(0, availMs - 0.5) / minSlotMs)
+      : Math.max(1, Math.min(8, Math.ceil(windowMs / targetPeriodMs)));
+    const maxSkip = Math.min(10, maxByCpu, maxByTime);
+    if (skipCount > maxSkip) {
+      simSched.ticksCpuCapped += skipCount - maxSkip;
+      skipCount = maxSkip;
+      simSched.tickDebt = Math.min(simSched.tickDebt, skipCount + 0.5);
+    }
+
+    if (skipCount <= 0) {
+      simSched.subdivisions = 1;
+      return;
+    }
+
+    const subdivisions = skipCount + 1;
     simSched.subdivisions = subdivisions;
     const stepMs = windowMs / subdivisions;
-    const minGuardMs = Math.max(4, Math.floor(Math.min(stepMs, targetPeriodMs) * 0.65));
-    const preRafGuardMs = Math.min(4.6, stepMs * 0.55);
-    const nextRafTs = rafOrigin + windowMs;
+    const stepPreRafGuardMs = isVsyncLocked
+      ? Math.min(preRafGuardMs, Math.max(1.0, stepMs * 0.35))
+      : 0.25;
+    const stepDeadlineTs = nextRafTs - stepPreRafGuardMs;
 
-    const scheduleStep = (stepIdx) => {
-      if (stepIdx >= subdivisions || !simSched.activeLive || document.hidden) {
+    // Place skip-render sub-ticks uniformly across the VSync window when renderMs <= stepMs
+    // (the normal 60/120/144 Hz GPU case); if a heavy render overshot ideal slot 1, pack the
+    // remaining ticks cleanly across [now, stepDeadlineTs] so slot 2+ aren't pushed past rAF.
+    const slotTimes = new Array(skipCount);
+    let effectiveSpacingMs = stepMs;
+    if (rafOrigin + stepMs >= now - 0.5) {
+      for (let i = 0; i < skipCount; i++) {
+        slotTimes[i] = Math.min(stepDeadlineTs - 0.25, rafOrigin + (i + 1) * stepMs);
+      }
+    } else {
+      const packedStepMs =
+        skipCount > 1 ? Math.max(2.5, (stepDeadlineTs - now - 0.5) / skipCount) : stepMs;
+      effectiveSpacingMs = Math.min(stepMs, packedStepMs);
+      for (let i = 0; i < skipCount; i++) {
+        slotTimes[i] = Math.min(stepDeadlineTs - 0.25, now + i * packedStepMs);
+      }
+    }
+
+    const minGuardMs = Math.max(
+      2,
+      Math.min(4, Math.floor(Math.min(effectiveSpacingMs, targetPeriodMs) * 0.55))
+    );
+    let lastTickTs = rafOrigin;
+
+    const scheduleStep = (idx, fromAsync) => {
+      if (idx >= skipCount || !simSched.activeLive || document.hidden) {
         simSched.timerId = null;
         return;
       }
-      const targetTs = rafOrigin + stepIdx * stepMs;
-      const remainingMs = targetTs - performance.now();
+      const curCheck = performance.now();
+      const floorTs = idx > 0 ? lastTickTs + minGuardMs + 0.6 : rafOrigin + minGuardMs + 0.5;
+      const targetTs = Math.max(slotTimes[idx], floorTs);
+      const remainingMs = targetTs - curCheck;
+
       const runStep = () => {
         simSched.timerId = null;
         if (!simSched.activeLive || document.hidden) return;
         const curNow = performance.now();
-        if (curNow >= nextRafTs - preRafGuardMs) {
+        if (isVsyncLocked && curNow >= stepDeadlineTs) {
           simSched.ticksSkipped++;
           return;
         }
@@ -1244,34 +1332,61 @@
           return;
         }
         try {
+          const t0 = performance.now();
           const ran = mod._JK_RunSimTick(minGuardMs);
-          if (ran) simSched.ticksRun++;
-          else simSched.ticksSkipped++;
+          const dtSkip = performance.now() - t0;
+          if (ran) {
+            lastTickTs = t0;
+            simSched.ticksRun++;
+            simSched.tickDebt = Math.max(-1.0, simSched.tickDebt - 1.0);
+            if (Number.isFinite(dtSkip) && dtSkip >= 0) {
+              const clampedDt = Math.min(5.0, dtSkip);
+              simSched.avgSkipMs = simSched.avgSkipMs * 0.8 + clampedDt * 0.2;
+            }
+          } else {
+            simSched.ticksSkipped++;
+          }
         } catch (_) {}
-        if (stepIdx + 1 < subdivisions) {
-          scheduleStep(stepIdx + 1);
+        if (idx + 1 < skipCount) {
+          scheduleStep(idx + 1, false);
         }
       };
 
-      // Use a one-shot MessageChannel macrotask when we're already at/past the
-      // target slot time so the browser's 4ms setTimeout floor doesn't push the
-      // sub-tick into the pre-rAF guard window.
-      if (remainingMs <= 1.0 && simImmediateChannel) {
-        const gen = ++simSched.mcGen;
-        simSched.mcCallback = runStep;
-        simImmediateChannel.port2.postMessage(gen);
+      // In Chromium, setTimeout(fn, 1..4) is subject to a ~4.5ms floor + rAF priority
+      // starvation behind compositor commit, whereas MessageChannel and setTimeout(fn, 0)
+      // execute promptly once commit finishes without being starved past the next rAF.
+      const useImmediateMc =
+        remainingMs <= 1.5 ||
+        (curCheck >= floorTs &&
+          remainingMs <= 3.5 &&
+          (curCheck + 4.5 >= stepDeadlineTs || !isVsyncLocked));
+      if (useImmediateMc) {
+        if (fromAsync) {
+          runStep();
+        } else if (simImmediateChannel) {
+          const gen = ++simSched.mcGen;
+          simSched.mcCallback = runStep;
+          simImmediateChannel.port2.postMessage(gen);
+        } else {
+          simSched.timerId = setTimeout(runStep, 0);
+        }
+      } else if (remainingMs <= 4.5) {
+        simSched.timerId = setTimeout(runStep, 0);
       } else {
-        const delay = Math.max(1, Math.round(remainingMs));
+        const delay = Math.max(1, Math.floor(remainingMs - 1.5));
         simSched.timerId = setTimeout(runStep, delay);
       }
     };
 
-    if (now < nextRafTs - preRafGuardMs) {
-      const firstStep = Math.min(
-        subdivisions - 1,
-        Math.max(1, Math.floor((now - rafOrigin) / stepMs))
-      );
-      scheduleStep(firstStep);
+    // Defer initial scheduling past Blink's post-rAF WebGL commit via a single zero-cost
+    // MessageChannel hop so slot timing sees the true post-commit clock instead of racing
+    // delayed timers against BeginMainFrame.
+    if (simImmediateChannel) {
+      const gen = ++simSched.mcGen;
+      simSched.mcCallback = () => scheduleStep(0, true);
+      simImmediateChannel.port2.postMessage(gen);
+    } else if (!isVsyncLocked || now < stepDeadlineTs) {
+      scheduleStep(0, false);
     }
   };
 
@@ -5786,7 +5901,7 @@
       noInitialRun: false,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-3' : '?v=live-mvp-12');
+        return '/' + path + (useNewmod ? '?v=live-newmod-4' : '?v=live-mvp-12');
       },
       preRun: [
         function () {
@@ -5899,7 +6014,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-3' : '/openjk.js?v=live-mvp-12';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-4' : '/openjk.js?v=live-mvp-12';
     script.async = true;
     document.body.appendChild(script);
   }
@@ -5926,8 +6041,11 @@
       subdivisions: simSched.subdivisions,
       targetMaxFps: simSched.targetMaxFps,
       activeLive: simSched.activeLive,
+      tickDebt: Number(simSched.tickDebt.toFixed(3)),
+      avgSkipMs: Number(simSched.avgSkipMs.toFixed(3)),
       ticksRun: simSched.ticksRun,
       ticksSkipped: simSched.ticksSkipped,
+      ticksCpuCapped: simSched.ticksCpuCapped,
     }),
     getInputDebug: () => {
       const raw = callWasm('JK_GetInputDebugJSON', 'string', [], []);
