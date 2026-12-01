@@ -33,6 +33,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 FILE *debuglogfile;
 fileHandle_t logfile;
@@ -89,6 +92,7 @@ qboolean	com_fullyInitialized = qfalse;
 char	com_errorMessage[MAXPRINTMSG] = {0};
 
 void Com_WriteConfig_f( void );
+void Com_WriteConfiguration( void );
 
 //============================================================================
 
@@ -293,6 +297,8 @@ void NORETURN QDECL Com_Error( int code, const char *fmt, ... ) {
 		CL_SetWindowTitle(NULL);
 	}
 
+	Com_Printf( "Com_Error(code=%d): %s\n", code, com_errorMessage );
+
 	if ( code == ERR_DISCONNECT || code == ERR_SERVERDISCONNECT || code == ERR_DROP || code == ERR_NEED_CD ) {
 		CL_SetWindowTitle(NULL);
 		throw code;
@@ -321,6 +327,13 @@ extern void CL_VideoStartupQuit( void );
 #endif
 
 void Com_Quit_f( void ) {
+#ifdef __EMSCRIPTEN__
+	// In the browser client, /quit cannot exit the process without freezing
+	// the WebGL canvas; cleanly disconnect back to the web connect screen.
+	Com_WriteConfiguration();
+	CL_WasmQuitToMenu();
+	Com_Error( ERR_DISCONNECT, "Disconnected from server" );
+#else
 #ifndef DEDICATED
 	if ( !com_errorEntered && !UIVM_QuitRequest( (qboolean)!strcmp( Cmd_ArgsFrom( 1 ), "Closed window" ) ) ) {
 		return;
@@ -337,6 +350,7 @@ void Com_Quit_f( void ) {
 		FS_Shutdown(qtrue);
 	}
 	Sys_Quit ();
+#endif
 }
 
 extern cvar_t *s_mute;
@@ -1436,7 +1450,19 @@ void Com_WriteConfiguration( void ) {
 	}
 	cvar_modifiedFlags &= ~CVAR_ARCHIVE;
 
+#ifdef __EMSCRIPTEN__
+	if ( Cvar_VariableIntegerValue( "com_wasmPersistConfig" ) ) {
+		Com_WriteConfigToFile( Q3CONFIG_CFG );
+		EM_ASM({
+			if (typeof window !== 'undefined' && typeof window.__jkOnConfigWritten === 'function') {
+				window.__jkOnConfigWritten();
+			}
+		});
+	}
+	return;
+#else
 	Com_WriteConfigToFile( Q3CONFIG_CFG );
+#endif
 }
 
 
@@ -1482,11 +1508,33 @@ Com_ModifyMsec
 int Com_ModifyMsec( int msec ) {
 	int		clampTime;
 
+	if ( msec < 0 ) {
+		msec = 0;
+	}
+#ifdef __EMSCRIPTEN__
+	extern qboolean g_jkJustResumed;
+	if ( g_jkJustResumed ) {
+		g_jkJustResumed = qfalse;
+		if ( msec < 100 ) {
+			msec = 100;
+		}
+	}
+	if ( msec > 500 ) {
+		msec = 500;
+	}
+#endif
+
 	//
 	// modify time for debugging values
 	//
 	if ( com_fixedtime->integer ) {
 		msec = com_fixedtime->integer;
+	} else if ( com_timescale->value > 0.0f ) {
+		static float fracCarry = 0.0f;
+		float scaled = (float)msec * com_timescale->value + fracCarry;
+		int whole = (int)scaled;
+		fracCarry = scaled - (float)whole;
+		msec = whole;
 	} else if ( com_timescale->value ) {
 		msec *= com_timescale->value;
 	} else if (com_cameraMode->integer) {
@@ -1498,7 +1546,7 @@ int Com_ModifyMsec( int msec ) {
 	}
 
 	// don't let it scale below 1 msec
-	if ( msec < 1 && com_timescale->value) {
+	if ( msec < 1 && com_timescale->value >= 1.0f ) {
 		msec = 1;
 	}
 
@@ -1562,7 +1610,21 @@ int Com_TimeVal(int minMsec)
 Com_Frame
 =================
 */
+#ifdef __EMSCRIPTEN__
+qboolean g_jkInComFrame = qfalse;
+qboolean g_jkSkipRenderThisFrame = qfalse;
+namespace {
+struct ComFrameGuard {
+	ComFrameGuard() { g_jkInComFrame = qtrue; }
+	~ComFrameGuard() { g_jkInComFrame = qfalse; }
+};
+}
+#endif
+
 void Com_Frame( void ) {
+#ifdef __EMSCRIPTEN__
+	ComFrameGuard frameGuard;
+#endif
 
 	try
 	{
@@ -1580,6 +1642,9 @@ void Com_Frame( void ) {
 		int           timeAfter = 0;
 
 		// write config file if anything changed
+#ifdef __EMSCRIPTEN__
+		if ( !g_jkSkipRenderThisFrame )
+#endif
 		Com_WriteConfiguration();
 
 		//
@@ -1624,6 +1689,14 @@ void Com_Frame( void ) {
 		else
 			minMsec = 1;
 
+#ifdef __EMSCRIPTEN__
+		NET_PumpWebPackets();
+		if ( !g_jkSkipRenderThisFrame ) {
+			IN_Frame();
+		} else {
+			IN_ProcessEventsOnly();
+		}
+#else
 		timeVal = Com_TimeVal(minMsec);
 		do {
 			// Busy sleep the last millisecond for better timeout precision
@@ -1633,6 +1706,7 @@ void Com_Frame( void ) {
 				NET_Sleep(timeVal - 1);
 		} while( (timeVal = Com_TimeVal(minMsec)) != 0 );
 		IN_Frame();
+#endif
 
 		lastTime = com_frameTime;
 		com_frameTime = Com_EventLoop();
@@ -1683,6 +1757,9 @@ void Com_Frame( void ) {
 				timeBeforeEvents = Sys_Milliseconds ();
 			}
 			Com_EventLoop();
+#ifdef __EMSCRIPTEN__
+			NET_PumpWebPackets();
+#endif
 			Cbuf_Execute ();
 
 

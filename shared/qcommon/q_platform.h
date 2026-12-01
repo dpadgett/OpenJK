@@ -179,6 +179,22 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 	#endif
 
 	#define DLL_EXT ".so"
+
+// Emscripten / WebAssembly
+#elif defined(__EMSCRIPTEN__)
+
+	#include <endian.h>
+
+	#define OS_STRING "emscripten"
+	#define QINLINE inline
+	#define PATH_SEP '/'
+
+	#if !defined(ARCH_STRING)
+		#define ARCH_STRING "wasm32"
+	#endif
+
+	#define Q3_LITTLE_ENDIAN
+	#define DLL_EXT ".wasm"
 #endif
 
 #if (defined( _MSC_VER ) && (_MSC_VER < 1900)) || (defined(__GNUC__))

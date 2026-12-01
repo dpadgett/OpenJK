@@ -2070,3 +2070,22 @@ Ghoul2 Insert End
 */
 
 extern cgameImport_t *trap;
+
+#ifdef _CGAME
+#undef SMALLCHAR_WIDTH
+#undef SMALLCHAR_HEIGHT
+#define SMALLCHAR_WIDTH  SMALLCHAR_DEFAULT_WIDTH
+#define SMALLCHAR_HEIGHT SMALLCHAR_DEFAULT_HEIGHT
+#ifndef TINYCHAR_WIDTH
+#define TINYCHAR_WIDTH   (SMALLCHAR_WIDTH)
+#define TINYCHAR_HEIGHT  (SMALLCHAR_HEIGHT/2)
+#endif
+
+// NewJK extended these 5 cgameImport_t entrypoints with an extra trailing parameter
+// (chan = -1 / noShadowFromEntity = ENTITYNUM_NONE); adapt stock cgame call sites.
+#define S_AddLoopingSound(e, o, v, s)                  S_AddLoopingSound((e), (o), (v), (s), -1)
+#define R_AddLightToScene(o, i, r, g, b)               R_AddLightToScene((o), (i), (r), (g), (b), ENTITYNUM_NONE)
+#define FX_PlayEffect(f, o, fwd, vol, rad)             FX_PlayEffect((f), (o), (fwd), (vol), (rad), -1)
+#define FX_PlayEffectID(id, o, fwd, vol, rad, p)       FX_PlayEffectID((id), (o), (fwd), (vol), (rad), (p), -1)
+#define FX_PlayEntityEffectID(id, o, ax, bi, en, v, r) FX_PlayEntityEffectID((id), (o), (ax), (bi), (en), (v), (r), -1)
+#endif

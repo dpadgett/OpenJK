@@ -622,6 +622,15 @@ static void Upload32( unsigned *data,
 			height >>= 1;
 		}
 
+#ifdef __EMSCRIPTEN__
+		(void)c;
+		(void)scan;
+		(void)rMax;
+		(void)gMax;
+		(void)bMax;
+		(void)samples;
+		*pformat = GL_RGBA;
+#else
 		//
 		// scan the texture for each channel's max values
 		// and verify if the alpha channel is being used or not
@@ -707,6 +716,7 @@ static void Upload32( unsigned *data,
 				*pformat = 4;
 			}
 		}
+#endif
 
 		*pUploadWidth = width;
 		*pUploadHeight = height;
@@ -714,6 +724,7 @@ static void Upload32( unsigned *data,
 		// copy or resample data as appropriate for first MIP level
 		if (!mipmap)
 		{
+			R_LightScaleTexture (data, width, height, qtrue );
 			qglTexImage2D( uiTarget, 0, *pformat, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, data );
 			goto done;
 		}
@@ -882,7 +893,12 @@ qboolean RE_RegisterImages_LevelLoadEnd(void)
 		image_t *pImage = (*itImage).second;
 
 		// don't un-register system shaders (*fog, *dlight, *white, *default), but DO de-register lightmaps ("*<mapname>/lightmap%d")
+#ifdef __EMSCRIPTEN__
+		if ( (ri->Cvar_VariableIntegerValue("cl_wasmLiveMode") && pImage->imgName[0] != '*') ||
+			 (pImage->imgName[0] == '*' && strchr(pImage->imgName,'/')) )
+#else
 		if (pImage->imgName[0] != '*' || strchr(pImage->imgName,'/'))
+#endif
 		{
 			// image used on this level?
 			//
@@ -1011,7 +1027,12 @@ image_t *R_CreateImage( const char *name, const byte *pic, int width, int height
 	image = (image_t*) Z_Malloc( sizeof( image_t ), TAG_IMAGE_T, qtrue );
 //	memset(image,0,sizeof(*image));	// qtrue above does this
 
+#ifdef __EMSCRIPTEN__
+	qglGenTextures( 1, &image->texnum );
+	giTextureBindNum++;
+#else
 	image->texnum = 1024 + giTextureBindNum++;	// ++ is of course staggeringly important...
+#endif
 
 	// record which map it was used on...
 	//
@@ -1139,6 +1160,22 @@ static void R_CreateDlightImage( void )
 	R_LoadImage("gfx/2d/dlight", &pic, &width, &height);
 	if (pic)
 	{
+		for (int x = 0; x < width; x++) {
+			pic[(0 * width + x) * 4 + 0] = 0;
+			pic[(0 * width + x) * 4 + 1] = 0;
+			pic[(0 * width + x) * 4 + 2] = 0;
+			pic[((height - 1) * width + x) * 4 + 0] = 0;
+			pic[((height - 1) * width + x) * 4 + 1] = 0;
+			pic[((height - 1) * width + x) * 4 + 2] = 0;
+		}
+		for (int y = 0; y < height; y++) {
+			pic[(y * width + 0) * 4 + 0] = 0;
+			pic[(y * width + 0) * 4 + 1] = 0;
+			pic[(y * width + 0) * 4 + 2] = 0;
+			pic[(y * width + (width - 1)) * 4 + 0] = 0;
+			pic[(y * width + (width - 1)) * 4 + 1] = 0;
+			pic[(y * width + (width - 1)) * 4 + 2] = 0;
+		}
 		tr.dlightImage = R_CreateImage("*dlight", pic, width, height, GL_RGBA, qfalse, qfalse, qfalse, GL_CLAMP );
 		Z_Free(pic);
 	}
@@ -1263,7 +1300,9 @@ static void R_CreateFogImage( void ) {
 	borderColor[2] = 1.0;
 	borderColor[3] = 1;
 
+#ifndef __EMSCRIPTEN__
 	qglTexParameterfv( GL_TEXTURE_2D, GL_TEXTURE_BORDER_COLOR, borderColor );
+#endif
 }
 
 /*
@@ -1319,43 +1358,47 @@ void R_CreateBuiltinImages( void ) {
 
 	tr.screenImage = R_CreateImage("*screen", (byte *)data, 8, 8, GL_RGBA, qfalse, qfalse, qfalse, GL_REPEAT );
 
-	// Create the scene glow image. - AReis
-	tr.screenGlow = 1024 + giTextureBindNum++;
-	qglDisable( GL_TEXTURE_2D );
-	qglEnable( GL_TEXTURE_RECTANGLE_ARB );
-	qglBindTexture( GL_TEXTURE_RECTANGLE_ARB, tr.screenGlow );
-	qglTexImage2D( GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA16, glConfig.vidWidth, glConfig.vidHeight, 0, GL_RGB, GL_FLOAT, 0 );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP );
-
-	// Create the scene image. - AReis
-	tr.sceneImage = 1024 + giTextureBindNum++;
-	qglBindTexture( GL_TEXTURE_RECTANGLE_ARB, tr.sceneImage );
-	qglTexImage2D( GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA16, glConfig.vidWidth, glConfig.vidHeight, 0, GL_RGB, GL_FLOAT, 0 );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP );
-
-	// Create the minimized scene blur image.
-	if ( r_DynamicGlowWidth->integer > glConfig.vidWidth  )
+	extern bool g_bDynamicGlowSupported;
+	if ( g_bDynamicGlowSupported )
 	{
-		r_DynamicGlowWidth->integer = glConfig.vidWidth;
+		// Create the scene glow image. - AReis
+		tr.screenGlow = 1024 + giTextureBindNum++;
+		qglDisable( GL_TEXTURE_2D );
+		qglEnable( GL_TEXTURE_RECTANGLE_ARB );
+		qglBindTexture( GL_TEXTURE_RECTANGLE_ARB, tr.screenGlow );
+		qglTexImage2D( GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA16, glConfig.vidWidth, glConfig.vidHeight, 0, GL_RGB, GL_FLOAT, 0 );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP );
+
+		// Create the scene image. - AReis
+		tr.sceneImage = 1024 + giTextureBindNum++;
+		qglBindTexture( GL_TEXTURE_RECTANGLE_ARB, tr.sceneImage );
+		qglTexImage2D( GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA16, glConfig.vidWidth, glConfig.vidHeight, 0, GL_RGB, GL_FLOAT, 0 );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP );
+
+		// Create the minimized scene blur image.
+		if ( r_DynamicGlowWidth->integer > glConfig.vidWidth  )
+		{
+			r_DynamicGlowWidth->integer = glConfig.vidWidth;
+		}
+		if ( r_DynamicGlowHeight->integer > glConfig.vidHeight  )
+		{
+			r_DynamicGlowHeight->integer = glConfig.vidHeight;
+		}
+		tr.blurImage = 1024 + giTextureBindNum++;
+		qglBindTexture( GL_TEXTURE_RECTANGLE_ARB, tr.blurImage );
+		qglTexImage2D( GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA16, r_DynamicGlowWidth->integer, r_DynamicGlowHeight->integer, 0, GL_RGB, GL_FLOAT, 0 );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP );
+		qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP );
+		qglDisable( GL_TEXTURE_RECTANGLE_ARB );
 	}
-	if ( r_DynamicGlowHeight->integer > glConfig.vidHeight  )
-	{
-		r_DynamicGlowHeight->integer = glConfig.vidHeight;
-	}
-	tr.blurImage = 1024 + giTextureBindNum++;
-	qglBindTexture( GL_TEXTURE_RECTANGLE_ARB, tr.blurImage );
-	qglTexImage2D( GL_TEXTURE_RECTANGLE_ARB, 0, GL_RGBA16, r_DynamicGlowWidth->integer, r_DynamicGlowHeight->integer, 0, GL_RGB, GL_FLOAT, 0 );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_S, GL_CLAMP );
-	qglTexParameteri( GL_TEXTURE_RECTANGLE_ARB, GL_TEXTURE_WRAP_T, GL_CLAMP );
-	qglDisable( GL_TEXTURE_RECTANGLE_ARB );
 
 	if ( glConfigExt.doGammaCorrectionWithShaders )
 	{
@@ -1449,11 +1492,18 @@ void R_SetColorMappings( void ) {
 	if ( !glConfigExt.doGammaCorrectionWithShaders )
 	{
 		for ( i = 0; i < 256; i++ ) {
+#ifdef __EMSCRIPTEN__
+			// In WebGL, final display gamma is applied directly to the canvas via an sRGB
+			// SVG feComponentTransfer gamma filter (matching desktop hardware gamma ramps),
+			// so keep s_gammatable identity to avoid baking partial gamma into newly loaded textures.
+			inf = i;
+#else
 			if ( g == 1 ) {
 				inf = i;
 			} else {
 				inf = 255 * pow ( i/255.0f, 1.0f / g ) + 0.5f;
 			}
+#endif
 			inf <<= shift;
 			if (inf < 0) {
 				inf = 0;

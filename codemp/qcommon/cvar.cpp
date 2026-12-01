@@ -104,11 +104,15 @@ Cvar_FindVar
 static cvar_t *Cvar_FindVar( const char *var_name ) {
 	cvar_t	*var;
 	long hash;
+	int guard = 0;
 
 	hash = generateHashValue(var_name);
 
-	for (var=hashTable[hash] ; var ; var=var->hashNext) {
-		if (!Q_stricmp(var_name, var->name)) {
+	for (var=hashTable[hash] ; var && guard < MAX_CVARS ; var=var->hashNext, guard++) {
+		if (var->hashNext == var) {
+			var->hashNext = NULL;
+		}
+		if (var->name && !Q_stricmp(var_name, var->name)) {
 			return var;
 		}
 	}
@@ -243,8 +247,12 @@ Cvar_CommandCompletion
 */
 void	Cvar_CommandCompletion( callbackFunc_t callback ) {
 	cvar_t		*cvar;
+	int			guard = 0;
 
-	for ( cvar = cvar_vars ; cvar ; cvar = cvar->next ) {
+	for ( cvar = cvar_vars ; cvar && guard < MAX_CVARS ; cvar = cvar->next, guard++ ) {
+		if ( cvar->next == cvar ) {
+			cvar->next = NULL;
+		}
 		// Don't show internal cvars
 		if ( cvar->flags & CVAR_INTERNAL )
 		{
@@ -505,13 +513,26 @@ cvar_t *Cvar_Get( const char *var_name, const char *var_value, uint32_t flags, c
 	var->resetString = CopyString( var_value );
 	var->validate = qfalse;
 
-	// link the variable in
-	var->next = cvar_vars;
-	if(cvar_vars)
-		cvar_vars->prev = var;
+	// link the variable in (ensure not already linked to prevent cycles)
+	{
+		qboolean alreadyLinked = qfalse;
+		cvar_t *scan;
+		int guard = 0;
+		for ( scan = cvar_vars; scan && guard < MAX_CVARS; scan = scan->next, guard++ ) {
+			if ( scan == var ) {
+				alreadyLinked = qtrue;
+				break;
+			}
+		}
+		if ( !alreadyLinked ) {
+			var->next = cvar_vars;
+			if(cvar_vars)
+				cvar_vars->prev = var;
 
-	var->prev = NULL;
-	cvar_vars = var;
+			var->prev = NULL;
+			cvar_vars = var;
+		}
+	}
 
 	var->flags = flags;
 	// note what types of cvars have been modified (userinfo, archive, serverinfo, systeminfo)
@@ -520,12 +541,25 @@ cvar_t *Cvar_Get( const char *var_name, const char *var_value, uint32_t flags, c
 	hash = generateHashValue(var_name);
 	var->hashIndex = hash;
 
-	var->hashNext = hashTable[hash];
-	if(hashTable[hash])
-		hashTable[hash]->hashPrev = var;
+	{
+		qboolean alreadyHashed = qfalse;
+		cvar_t *hscan;
+		int hguard = 0;
+		for ( hscan = hashTable[hash]; hscan && hguard < MAX_CVARS; hscan = hscan->hashNext, hguard++ ) {
+			if ( hscan == var ) {
+				alreadyHashed = qtrue;
+				break;
+			}
+		}
+		if ( !alreadyHashed ) {
+			var->hashNext = hashTable[hash];
+			if(hashTable[hash])
+				hashTable[hash]->hashPrev = var;
 
-	var->hashPrev = NULL;
-	hashTable[hash] = var;
+			var->hashPrev = NULL;
+			hashTable[hash] = var;
+		}
+	}
 
 	return var;
 }
@@ -877,9 +911,13 @@ Any testing variables will be reset to the safe values
 */
 void Cvar_SetCheatState( void ) {
 	cvar_t	*var;
+	int		guard = 0;
 
 	// set all default vars to the safe value
-	for ( var = cvar_vars ; var ; var = var->next ) {
+	for ( var = cvar_vars ; var && guard < MAX_CVARS ; var = var->next, guard++ ) {
+		if ( var->next == var ) {
+			var->next = NULL;
+		}
 		if ( var->flags & CVAR_CHEAT ) {
 			// the CVAR_LATCHED|CVAR_CHEAT vars might escape the reset here
 			// because of a different var->latchedString
@@ -1126,7 +1164,11 @@ with the archive flag set to qtrue.
 */
 void Cvar_WriteVariables( fileHandle_t f ) {
 	CvarPtrVector cvars;
-	for (cvar_t *var = cvar_vars ; var ; var = var->next) {
+	int guard = 0;
+	for (cvar_t *var = cvar_vars ; var && guard < MAX_CVARS ; var = var->next, guard++) {
+		if ( var->next == var ) {
+			var->next = NULL;
+		}
 		if( !var->name )
 			continue;
 
@@ -1179,9 +1221,12 @@ void Cvar_List_f( void ) {
 		match = Cmd_Argv( 1 );
 
 	for ( var=cvar_vars, i=0;
-		var;
+		var && i < MAX_CVARS;
 		var=var->next, i++ )
 	{
+		if ( var->next == var ) {
+			var->next = NULL;
+		}
 		if ( !var->name || (match && !Com_Filter( match, var->name, qfalse ) && !Q_stristr(var->name, match)) )
 			continue;
 
@@ -1233,9 +1278,12 @@ void Cvar_ListModified_f( void ) {
 
 	// build a list of cvars that are modified
 	for ( var=cvar_vars, i=0;
-		var;
+		var && i < MAX_CVARS;
 		var=var->next, i++ )
 	{
+		if ( var->next == var ) {
+			var->next = NULL;
+		}
 		char *value = var->latchedString ? var->latchedString : var->string;
 		if ( !var->name || !var->modificationCount || !strcmp( value, var->resetString ) )
 			continue;
@@ -1347,11 +1395,15 @@ and variables added via the VMs if requested.
 void Cvar_Restart(qboolean unsetVM)
 {
 	cvar_t	*curvar;
+	int		guard = 0;
 
 	curvar = cvar_vars;
 
-	while(curvar)
+	while(curvar && guard < MAX_CVARS)
 	{
+		guard++;
+		if(curvar->next == curvar)
+			curvar->next = NULL;
 		if((curvar->flags & CVAR_USER_CREATED) ||
 			(unsetVM && (curvar->flags & CVAR_VM_CREATED)))
 		{
@@ -1389,11 +1441,15 @@ Cvar_InfoString
 char	*Cvar_InfoString( int bit ) {
 	static char	info[MAX_INFO_STRING];
 	cvar_t	*var;
+	int		guard = 0;
 
 	info[0] = 0;
 
-	for (var = cvar_vars ; var ; var = var->next)
+	for (var = cvar_vars ; var && guard < MAX_CVARS ; var = var->next, guard++)
 	{
+		if (var->next == var) {
+			var->next = NULL;
+		}
 		if (!(var->flags & CVAR_INTERNAL) && var->name &&
 			(var->flags & bit))
 		{
@@ -1414,11 +1470,15 @@ Cvar_InfoString_Big
 char	*Cvar_InfoString_Big( int bit ) {
 	static char	info[BIG_INFO_STRING];
 	cvar_t	*var;
+	int		guard = 0;
 
 	info[0] = 0;
 
-	for (var = cvar_vars ; var ; var = var->next)
+	for (var = cvar_vars ; var && guard < MAX_CVARS ; var = var->next, guard++)
 	{
+		if (var->next == var) {
+			var->next = NULL;
+		}
 		if (!(var->flags & CVAR_INTERNAL) && var->name &&
 			(var->flags & bit))
 		{

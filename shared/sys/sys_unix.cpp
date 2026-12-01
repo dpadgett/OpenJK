@@ -32,6 +32,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <libgen.h>
 #include <sched.h>
 #include <signal.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #include "qcommon/qcommon.h"
 #include "qcommon/q_shared.h"
@@ -79,6 +82,21 @@ unsigned long sys_timeBase = 0;
 int curtime;
 int Sys_Milliseconds (bool baseTime)
 {
+#ifdef __EMSCRIPTEN__
+	static double s_emTimeBase = 0.0;
+	double now = emscripten_get_now();
+	if ( !s_emTimeBase )
+	{
+		s_emTimeBase = now;
+	}
+	if ( baseTime )
+	{
+		curtime = (int)now;
+		return curtime;
+	}
+	curtime = (int)(now - s_emTimeBase);
+	return curtime;
+#else
 	struct timeval tp;
 
 	gettimeofday(&tp, NULL);
@@ -98,6 +116,7 @@ int Sys_Milliseconds (bool baseTime)
 	}
 
 	return curtime;
+#endif
 }
 
 int Sys_Milliseconds2( void )

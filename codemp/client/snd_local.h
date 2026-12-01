@@ -294,6 +294,7 @@ qboolean SND_RegisterAudio_LevelLoadEnd(qboolean bDeleteEverythingNotUsedThisLev
 
 void S_DisplayFreeMemory(void);
 void S_memoryLoad(sfx_t *sfx);
+qboolean S_SoundFileExists(sfx_t *sfx);
 //
 //////////////////////////////////
 

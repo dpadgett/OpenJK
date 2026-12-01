@@ -1058,6 +1058,7 @@ typedef struct trGlobals_s {
 	float					distanceCull;
 
 	float					widthRatioCoef;
+	int						anchor2D;
 } trGlobals_t;
 
 struct glconfigExt_t
@@ -1086,6 +1087,9 @@ extern trGlobals_t	tr;
 extern glconfig_t	glConfig;		// outside of TR since it shouldn't be cleared during ref re-init
 extern glconfigExt_t glConfigExt;
 extern glstate_t	glState;		// outside of TR since it shouldn't be cleared during ref re-init
+#ifdef __EMSCRIPTEN__
+#define window rd_window
+#endif
 extern window_t		window;
 
 
@@ -1240,6 +1244,18 @@ extern	cvar_t	*r_marksOnTriangleMeshes;
 
 extern	cvar_t	*r_aspectCorrectFonts;
 extern	cvar_t	*cl_ratioFix;
+extern	cvar_t	*r_wideUI;
+
+#define R_2D_ANCHOR_CENTER	0
+#define R_2D_ANCHOR_LEFT	1
+#define R_2D_ANCHOR_RIGHT	2
+#define R_2D_ANCHOR_RAW		3
+
+extern "C" {
+	float	R_Get2DVirtualWidth( void );
+	float	R_Get2DBias( void );
+	void	R_Set2DAnchor( int anchor );
+}
 
 extern	cvar_t	*r_cullDistanceOverride;
 
@@ -2025,6 +2041,7 @@ typedef struct stretchPicCommand_s {
 	float	w, h;
 	float	s1, t1;
 	float	s2, t2;
+	int		anchor;
 } stretchPicCommand_t;
 
 typedef struct rotatePicCommand_s {
@@ -2035,6 +2052,7 @@ typedef struct rotatePicCommand_s {
 	float	s1, t1;
 	float	s2, t2;
 	float	a;
+	int		anchor;
 } rotatePicCommand_t;
 
 typedef struct drawSurfsCommand_s {

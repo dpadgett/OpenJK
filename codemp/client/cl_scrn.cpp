@@ -581,18 +581,30 @@ This will be called twice if rendering in stereo mode
 void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 	re->BeginFrame( stereoFrame );
 
-	qboolean uiFullscreen = (qboolean)(cls.uiStarted && UIVM_IsFullscreen());
+	qboolean uiFullscreen = (qboolean)(cls.uiStarted && (Key_GetCatcher() & KEYCATCH_UI) && !clc.demoplaying && UIVM_IsFullscreen());
 
-	if ( !cls.uiStarted ) {
+	if ( !cls.uiStarted && !cls.cgameStarted ) {
+#ifdef __EMSCRIPTEN__
+		// Clear the framebuffer cleanly to black when disconnected with UI
+		// bypassed so the WebGL swapchain never flashes stale frames.
+		if ( cls.whiteShader ) {
+			re->SetColor( colorBlack );
+			re->DrawStretchPic( 0, 0, cls.glconfig.vidWidth, cls.glconfig.vidHeight, 0, 0, 0, 0, cls.whiteShader );
+			re->SetColor( NULL );
+		}
+		Con_DrawConsole();
+		return;
+#else
 		Com_DPrintf("draw screen without UI loaded\n");
 		return;
+#endif
 	}
 
 	// if the menu is going to cover the entire screen, we
 	// don't need to render anything under it
 	//actually, yes you do, unless you want clients to cycle out their reliable
 	//commands from sitting in the menu. -rww
-	if ( (cls.uiStarted && !uiFullscreen) || (!(cls.framecount&7) && cls.state == CA_ACTIVE) ) {
+	if ( !uiFullscreen || (!(cls.framecount&7) && cls.state == CA_ACTIVE) ) {
 		switch( cls.state ) {
 		default:
 			Com_Error( ERR_FATAL, "SCR_DrawScreenField: bad cls.state" );
@@ -603,26 +615,38 @@ void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 		case CA_DISCONNECTED:
 			// force menu up
 			S_StopAllSounds();
-			UIVM_SetActiveMenu( UIMENU_MAIN );
+			if ( cls.uiStarted ) {
+#ifdef __EMSCRIPTEN__
+				extern cvar_t *cl_skipMenu;
+				if ( !cl_skipMenu || !cl_skipMenu->integer )
+#endif
+				UIVM_SetActiveMenu( UIMENU_MAIN );
+			}
 			break;
 		case CA_CONNECTING:
 		case CA_CHALLENGING:
 		case CA_CONNECTED:
 			// connecting clients will only show the connection dialog
 			// refresh to update the time
-			UIVM_Refresh( cls.realtime );
-			UIVM_DrawConnectScreen( qfalse );
+			if ( cls.uiStarted ) {
+				UIVM_Refresh( cls.realtime );
+				UIVM_DrawConnectScreen( qfalse );
+			}
 			break;
 		case CA_LOADING:
 		case CA_PRIMED:
 			// draw the game information screen and loading progress
-			CL_CGameRendering( stereoFrame );
+			if ( cls.cgameStarted ) {
+				CL_CGameRendering( stereoFrame );
+			}
 
 			// also draw the connection information, so it doesn't
 			// flash away too briefly on local or lan games
 			// refresh to update the time
-			UIVM_Refresh( cls.realtime );
-			UIVM_DrawConnectScreen( qtrue );
+			if ( cls.uiStarted ) {
+				UIVM_Refresh( cls.realtime );
+				UIVM_DrawConnectScreen( qtrue );
+			}
 			break;
 		case CA_ACTIVE:
 			CL_CGameRendering( stereoFrame );
@@ -669,9 +693,22 @@ void SCR_UpdateScreen( void ) {
 	}
 	recursive = 1;
 
+#ifdef __EMSCRIPTEN__
+	static int s_lastPausedRenderedServerTime = -1;
+	if ( clc.demoplaying && cls.state == CA_ACTIVE && cl_freezeDemo && cl_freezeDemo->integer ) {
+		if ( s_lastPausedRenderedServerTime == cl.serverTime ) {
+			recursive = 0;
+			return;
+		}
+		s_lastPausedRenderedServerTime = cl.serverTime;
+	} else {
+		s_lastPausedRenderedServerTime = -1;
+	}
+#endif
+
 	// If there is no VM, there are also no rendering commands issued. Stop the renderer in
 	// that case.
-	if( cls.uiStarted || com_dedicated->integer )
+	if( cls.uiStarted || cls.cgameStarted || com_dedicated->integer )
 	{
 		// if running in stereo, we need to draw the frame twice
 		if ( cls.glconfig.stereoEnabled ) {

@@ -30,6 +30,9 @@ qboolean CL_DemoNextRecordIsGamestate( void );
 qboolean CL_DemoNextRecordLeavesSegment( void );
 extern qboolean demoApiServiceDemo;
 void CL_DemoFinish( void );
+void CL_DemoSeekToServerTime( int gamestate, int targetServer );
+qboolean CL_WasmHandleDemoCompleted( void );
+void CL_WasmOnDemoOpened( const char *demoName );
 
 #define DEMOCACHE_MAX_ENTS		81920
 

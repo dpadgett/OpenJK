@@ -68,6 +68,8 @@ option(BuildJK2SPRdVanilla "Whether to create projects for the jk2 sp renderer (
 option(BuildDiscordRichPresence "Whether to build with Discord Rich Presence integration" ON)
 
 option(BuildTests "Whether to build automatic unit tests (requires Boost)" OFF)
+option(BuildWasmNewMod "Include statically recompiled NewMod cgamex86/uix86 legacy VMs in Emscripten build" OFF)
+set(NEWMOD_RECOMP_DIR "/home/dan/OpenJK/newmod-recomp" CACHE PATH "Path to newmod-recomp directory containing recomp/full, recomp/ui_full, and shim/build/wasm")
 
 Include(CMakeDependentOption)
 CMAKE_DEPENDENT_OPTION(BuildSymbolServer "Build WIP Windows Symbol Server (experimental and unused)" OFF "NOT WIN32 OR NOT MSVC" OFF)
@@ -121,7 +123,16 @@ check_type_size("void*" CMAKE_SIZEOF_VOID_P)
 
 # ${Architecture} must match ARCH_STRING in q_platform.h,
 # and is used in DLL names (jagamex86.dll, jagamex86.dylib, jagamei386.so).
-if(WIN32)
+if(EMSCRIPTEN)
+	set(X86 OFF)
+	set(Architecture "wasm32")
+	set(UseInternalZlib ON CACHE BOOL "If set, use bundled zlib." FORCE)
+	set(UseInternalPNG ON CACHE BOOL "If set, use bundled libpng." FORCE)
+	set(UseInternalJPEG ON CACHE BOOL "If set, use bundled libjpeg." FORCE)
+	set(BuildDiscordRichPresence OFF CACHE BOOL "Whether to build with Discord Rich Presence integration" FORCE)
+	set(BuildMPRdVulkan OFF CACHE BOOL "Whether to create projects for the MP vulkan renderer (rd-vulkan_x86.dll)" FORCE)
+	set(BuildMPRend2 OFF CACHE BOOL "Whether to create projects for the EXPERIMENTAL MP rend2 renderer (rd-rend2_x86.dll)" FORCE)
+elseif(WIN32)
 	set(X86 ON)
 	if(CMAKE_SIZEOF_VOID_P MATCHES "8")
 		set(Architecture "x86_64")
@@ -379,7 +390,9 @@ endif()
 add_subdirectory(lib/minizip)
 
 # Add projects
-add_subdirectory(${SPDir})
+if(BuildSPEngine OR BuildSPGame OR BuildSPRdVanilla OR BuildJK2SPEngine OR BuildJK2SPRdVanilla)
+	add_subdirectory(${SPDir})
+endif()
 if(BuildJK2SPGame)
 	add_subdirectory("${JK2SPDir}/game")
 endif()

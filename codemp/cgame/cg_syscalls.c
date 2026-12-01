@@ -703,7 +703,11 @@ void CGSyscall_CM_Trace( trace_t *results, const vec3_t start, const vec3_t end,
 void CGSyscall_CM_TransformedTrace( trace_t *results, const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, const vec3_t origin, const vec3_t angles, int capsule ) { if ( capsule ) trap_CM_TransformedCapsuleTrace( results, start, end, mins, maxs, model, brushmask, origin, angles ); else trap_CM_TransformedBoxTrace( results, start, end, mins, maxs, model, brushmask, origin, angles ); }
 void CGSyscall_R_AddPolysToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts, int num ) { trap_R_AddPolyToScene( hShader, numVerts, verts ); }
 float CGSyscall_R_GetDistanceCull( void ) { float tmp; trap_R_GetDistanceCull( &tmp ); return tmp; }
-void CGSyscall_FX_PlayEffectID( int id, vec3_t org, vec3_t fwd, int vol, int rad, qboolean isPortal ) { if ( isPortal ) trap_FX_PlayPortalEffectID( id, org, fwd, vol, rad ); else trap_FX_PlayEffectID( id, org, fwd, vol, rad ); }
+void CGSyscall_S_AddLoopingSound( int entityNum, const vec3_t origin, const vec3_t velocity, sfxHandle_t sfx, int chan ) { (void)chan; trap_S_AddLoopingSound( entityNum, origin, velocity, sfx ); }
+void CGSyscall_R_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b, int noShadowFromEntity ) { (void)noShadowFromEntity; trap_R_AddLightToScene( org, intensity, r, g, b ); }
+void CGSyscall_FX_PlayEffect( const char *file, vec3_t org, vec3_t fwd, int vol, int rad, int chan ) { (void)chan; trap_FX_PlayEffect( file, org, fwd, vol, rad ); }
+void CGSyscall_FX_PlayEffectID( int id, vec3_t org, vec3_t fwd, int vol, int rad, qboolean isPortal, int chan ) { (void)chan; if ( isPortal ) trap_FX_PlayPortalEffectID( id, org, fwd, vol, rad ); else trap_FX_PlayEffectID( id, org, fwd, vol, rad ); }
+void CGSyscall_FX_PlayEntityEffectID( int id, vec3_t org, matrix3_t axis, const int boltInfo, const int entNum, int vol, int rad, int chan ) { (void)chan; trap_FX_PlayEntityEffectID( id, org, axis, boltInfo, entNum, vol, rad ); }
 void CGSyscall_G2API_CollisionDetect( CollisionRecord_t *collRecMap, void* ghoul2, const vec3_t angles, const vec3_t position, int frameNumber, int entNum, vec3_t rayStart, vec3_t rayEnd, vec3_t scale, int traceFlags, int useLod, float fRadius ) { trap_G2API_CollisionDetect( collRecMap, ghoul2, angles, position, frameNumber, entNum, rayStart, rayEnd, scale, traceFlags, useLod, fRadius ); }
 
 NORETURN void QDECL CG_Error( int level, const char *error, ... ) {
@@ -778,7 +782,7 @@ static void TranslateSyscalls( void ) {
 	trap->CM_TransformedPointContents		= trap_CM_TransformedPointContents;
 	trap->CM_TransformedTrace				= CGSyscall_CM_TransformedTrace;
 	trap->S_AddLocalSet						= trap_S_AddLocalSet;
-	trap->S_AddLoopingSound					= trap_S_AddLoopingSound;
+	trap->S_AddLoopingSound					= CGSyscall_S_AddLoopingSound;
 	trap->S_ClearLoopingSounds				= trap_S_ClearLoopingSounds;
 	trap->S_GetVoiceVolume					= trap_S_GetVoiceVolume;
 	trap->S_MuteSound						= trap_S_MuteSound;
@@ -797,7 +801,7 @@ static void TranslateSyscalls( void ) {
 	trap->AS_ParseSets						= trap_AS_ParseSets;
 	trap->R_AddAdditiveLightToScene			= trap_R_AddAdditiveLightToScene;
 	trap->R_AddDecalToScene					= trap_R_AddDecalToScene;
-	trap->R_AddLightToScene					= trap_R_AddLightToScene;
+	trap->R_AddLightToScene					= CGSyscall_R_AddLightToScene;
 	trap->R_AddPolysToScene					= CGSyscall_R_AddPolysToScene;
 	trap->R_AddRefEntityToScene				= trap_R_AddRefEntityToScene;
 	trap->R_AnyLanguage_ReadCharFromString	= trap_AnyLanguage_ReadCharFromString;
@@ -867,9 +871,9 @@ static void TranslateSyscalls( void ) {
 	trap->CIN_StopCinematic					= trap_CIN_StopCinematic;
 	trap->FX_AddLine						= trap_FX_AddLine;
 	trap->FX_RegisterEffect					= trap_FX_RegisterEffect;
-	trap->FX_PlayEffect						= trap_FX_PlayEffect;
+	trap->FX_PlayEffect						= CGSyscall_FX_PlayEffect;
 	trap->FX_PlayEffectID					= CGSyscall_FX_PlayEffectID;
-	trap->FX_PlayEntityEffectID				= trap_FX_PlayEntityEffectID;
+	trap->FX_PlayEntityEffectID				= CGSyscall_FX_PlayEntityEffectID;
 	trap->FX_PlayBoltedEffectID				= trap_FX_PlayBoltedEffectID;
 	trap->FX_AddScheduledEffects			= trap_FX_AddScheduledEffects;
 	trap->FX_InitSystem						= trap_FX_InitSystem;

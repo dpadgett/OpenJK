@@ -760,6 +760,18 @@ char *Sys_StripAppBundle( char *dir )
 #	endif
 #endif
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+extern void CL_WasmOnMainLoopFrame( double frameElapsedMs );
+static void Sys_MainLoopFrame( void )
+{
+	double startMs = emscripten_get_now();
+	Com_Frame();
+	double elapsedMs = emscripten_get_now() - startMs;
+	CL_WasmOnMainLoopFrame( elapsedMs );
+}
+#endif
+
 int main ( int argc, char* argv[] )
 {
 	int		i;
@@ -799,6 +811,9 @@ int main ( int argc, char* argv[] )
 
 	NET_Init();
 
+#ifdef __EMSCRIPTEN__
+	emscripten_set_main_loop( Sys_MainLoopFrame, 0, 1 );
+#else
 	// main game loop
 	while (1)
 	{
@@ -831,6 +846,7 @@ int main ( int argc, char* argv[] )
 		// run the game
 		Com_Frame();
 	}
+#endif
 
 	// never gets here
 	return 0;

@@ -966,6 +966,33 @@ static qboolean S_LoadSound_Actual( sfx_t *sfx )
 // wrapper function for above so I can guarantee that we don't attempt any audio-dumping during this call because
 //	of a z_malloc() fail recovery...
 //
+qboolean S_SoundFileExists( sfx_t *sfx )
+{
+	char sLoadName[MAX_QPATH];
+	char *psExt;
+	int len = strlen( sfx->sSoundName );
+	if ( len < 5 || sfx->sSoundName[0] == '*' ) {
+		return qfalse;
+	}
+	Q_strncpyz( sLoadName, sfx->sSoundName, sizeof( sLoadName ) );
+	Q_strlwr( sLoadName );
+	psExt = &sLoadName[strlen( sLoadName ) - 4];
+	if ( *psExt != '.' ) {
+		COM_DefaultExtension( sLoadName, sizeof( sLoadName ), ".wav" );
+		len = strlen( sLoadName );
+	}
+	if ( FS_ReadFile( sLoadName, NULL ) > 0 ) {
+		return qtrue;
+	}
+	sLoadName[len - 3] = 'm';
+	sLoadName[len - 2] = 'p';
+	sLoadName[len - 1] = '3';
+	if ( FS_ReadFile( sLoadName, NULL ) > 0 ) {
+		return qtrue;
+	}
+	return qfalse;
+}
+
 qboolean S_LoadSound( sfx_t *sfx )
 {
 	gbInsideLoadSound = qtrue;	// !!!!!!!!!!!!!

@@ -47,6 +47,10 @@ void CL_DemoCompleted( void ) {
 void CL_DemoFinish( void ) {
 	DemoDbg( "disconnecting to main menu" );
 
+	if ( CL_WasmHandleDemoCompleted() ) {
+		return;
+	}
+
 	CL_DemoCacheFree();
 	CL_DemoKeyframesFree();
 	if (cl_timedemo && cl_timedemo->integer) {
@@ -59,11 +63,17 @@ void CL_DemoFinish( void ) {
 		}
 	}
 
-	CL_Disconnect_f();
-	S_StopAllSounds();
-	UIVM_SetActiveMenu( UIMENU_MAIN );
+	if ( !cls.uiStarted ) {
+		CL_Disconnect( qfalse );
+		S_StopAllSounds();
+		CL_NextDemo();
+	} else {
+		CL_Disconnect_f();
+		S_StopAllSounds();
+		UIVM_SetActiveMenu( UIMENU_MAIN );
 
-	CL_NextDemo();
+		CL_NextDemo();
+	}
 }
 
 void CL_ReadDemoMessage( void ) {
@@ -329,7 +339,7 @@ int demoApiResumeGamestate = -1;	// a level-change seek's target, for the game m
 int demoApiResumeTarget = -1;
 
 // reposition for (gamestate, time) and decode up to it, performing the level load on the way
-static void CL_DemoSeekToServerTime( int gamestate, int targetServer ) {
+void CL_DemoSeekToServerTime( int gamestate, int targetServer ) {
 	const demoApiGamestate_t	*g;
 	int							guard = 0;
 
@@ -575,6 +585,21 @@ void CL_PlayDemo_f( void ) {
 
 	// open the demo file
 	arg = Cmd_Args();
+	while ( *arg == '/' || *arg == '\\' ) {
+		arg++;
+	}
+	if ( !Q_stricmpn( arg, "base/", 5 ) || !Q_stricmpn( arg, "base\\", 5 ) ) {
+		arg += 5;
+	}
+	while ( *arg == '/' || *arg == '\\' ) {
+		arg++;
+	}
+	if ( !Q_stricmpn( arg, "demos/", 6 ) || !Q_stricmpn( arg, "demos\\", 6 ) ) {
+		arg += 6;
+	}
+	while ( *arg == '/' || *arg == '\\' ) {
+		arg++;
+	}
 
 	// try exact string typed
 	{
@@ -747,6 +772,11 @@ void CL_PlayDemo_f( void ) {
 	// time from the gamestate load from messing causing a time skip
 	clc.firstDemoFrameSkipped = qfalse;
 	clc.demoTimescaleRemainder = 0.0f;
+	CL_WasmOnDemoOpened( arg );
+	{
+		extern int com_frameTime;
+		com_frameTime = Com_Milliseconds();
+	}
 
 }
 

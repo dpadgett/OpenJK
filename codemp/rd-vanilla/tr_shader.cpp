@@ -3232,6 +3232,7 @@ static const char *FindShaderInShaderText( const char *shadername ) {
 			if ( !Q_stricmp( token, shadername ) )
 				return p;
 		}
+		return NULL;
 	}
 
 	p = s_shaderText;

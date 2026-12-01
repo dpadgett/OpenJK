@@ -35,6 +35,10 @@ extern IHeapAllocator *G2VertSpaceClient;
 extern void CL_SetWindowTitle( const char *s );
 extern botlib_export_t *botlib_export;
 
+#ifdef __EMSCRIPTEN__
+extern "C" void CL_ResetWasmUICursor( void );
+#endif
+
 // ui interface
 static uiExport_t *uie; // ui export table
 static vm_t *uivm; // ui vm, valid for legacy and new api
@@ -44,6 +48,7 @@ static vm_t *uivm; // ui vm, valid for legacy and new api
 //
 
 void UIVM_Init( qboolean inGameLoad ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_INIT, inGameLoad );
 		return;
@@ -54,6 +59,7 @@ void UIVM_Init( qboolean inGameLoad ) {
 }
 
 void UIVM_Shutdown( void ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_SHUTDOWN );
 		VM_Call( uivm, UI_MENU_RESET );
@@ -66,6 +72,7 @@ void UIVM_Shutdown( void ) {
 }
 
 void UIVM_KeyEvent( int key, qboolean down ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_KEY_EVENT, key, down );
 		return;
@@ -76,6 +83,7 @@ void UIVM_KeyEvent( int key, qboolean down ) {
 }
 
 void UIVM_MouseEvent( int dx, int dy ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_MOUSE_EVENT, dx, dy );
 		return;
@@ -86,6 +94,7 @@ void UIVM_MouseEvent( int dx, int dy ) {
 }
 
 void UIVM_Refresh( int realtime ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_REFRESH, realtime );
 		return;
@@ -96,6 +105,7 @@ void UIVM_Refresh( int realtime ) {
 }
 
 qboolean UIVM_IsFullscreen( void ) {
+	if ( !uivm ) return qfalse;
 	if ( uivm->isLegacy ) {
 		return (qboolean)VM_Call( uivm, UI_IS_FULLSCREEN );
 	}
@@ -104,7 +114,15 @@ qboolean UIVM_IsFullscreen( void ) {
 	return uie->IsFullscreen();
 }
 
+qboolean UIVM_IsLegacy( void ) {
+	return ( uivm && uivm->isLegacy ) ? qtrue : qfalse;
+}
+
 void UIVM_SetActiveMenu( uiMenuCommand_t menu ) {
+	if ( !uivm ) return;
+#ifdef __EMSCRIPTEN__
+	CL_ResetWasmUICursor();
+#endif
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_SET_ACTIVE_MENU, menu );
 		return;
@@ -115,6 +133,7 @@ void UIVM_SetActiveMenu( uiMenuCommand_t menu ) {
 }
 
 qboolean UIVM_ConsoleCommand( int realTime ) {
+	if ( !uivm ) return qfalse;
 	if ( uivm->isLegacy ) {
 		return (qboolean)VM_Call( uivm, UI_CONSOLE_COMMAND, realTime );
 	}
@@ -124,6 +143,7 @@ qboolean UIVM_ConsoleCommand( int realTime ) {
 }
 
 void UIVM_DrawConnectScreen( qboolean overlay ) {
+	if ( !uivm ) return;
 	if ( uivm->isLegacy ) {
 		VM_Call( uivm, UI_DRAW_CONNECT_SCREEN, overlay );
 		return;
@@ -134,19 +154,19 @@ void UIVM_DrawConnectScreen( qboolean overlay ) {
 }
 
 void UIVM_PostConnect( void ) {
-	if ( uivm->isLegacy ) {
+	if ( uivm && cls.uiStarted && uivm->isLegacy ) {
 		VM_Call( uivm, UI_POST_CONNECT );
 	}
 }
 
 void UIVM_CvarHelp( const char *cvarName, qboolean enter, char *helpBuffer, size_t helpBufferSize ) {
-	if ( uivm->isLegacy ) {
+	if ( uivm && cls.uiStarted && uivm->isLegacy ) {
 		VM_Call( uivm, UI_CVAR_HELP, reinterpret_cast< intptr_t >( cvarName ), enter, reinterpret_cast< intptr_t >( helpBuffer ), helpBufferSize );
 	}
 }
 
 void UIVM_CommandHelp( const char *commandName, char *helpBuffer, size_t helpBufferSize ) {
-	if ( uivm->isLegacy ) {
+	if ( uivm && cls.uiStarted && uivm->isLegacy ) {
 		VM_Call( uivm, UI_CMD_HELP, reinterpret_cast< intptr_t >( commandName ), reinterpret_cast< intptr_t >( helpBuffer ), helpBufferSize );
 	}
 }
@@ -1297,7 +1317,9 @@ intptr_t CL_UISystemCalls( intptr_t *args ) {
 		return CL_G2API_AttachG2Model(VMA(1), args[2], VMA(3), args[4], args[5]);
 
 	case UI_R_FONT_DRAWSTRING_FLOAT:
-		re->Font_DrawString_Float(VMF(1), VMF(2), (const char *)VMA(3), (const float *)VMA(4), args[5], args[6], VMF(7));
+		if ( re && re->Font_DrawString_Float ) {
+			re->Font_DrawString_Float(VMF(1), VMF(2), (const char *)VMA(3), (const float *)VMA(4), args[5], args[6], VMF(7));
+		}
 		return 0;
 
 	case UI_DEMOSCAN_SUBMIT:

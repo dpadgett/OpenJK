@@ -454,6 +454,7 @@ qboolean trap_G2API_AttachG2Model(void *ghoul2From, int modelIndexFrom, void *gh
 
 int UISyscall_FS_Read( void *buffer, int len, fileHandle_t f ) { trap_FS_Read( buffer, len, f ); return 0; }
 int UISyscall_FS_Write( const void *buffer, int len, fileHandle_t f ) { trap_FS_Write( buffer, len, f ); return 0; }
+void UISyscall_R_AddLightToScene( const vec3_t org, float intensity, float r, float g, float b, int noShadowFromEntity ) { (void)noShadowFromEntity; trap_R_AddLightToScene( org, intensity, r, g, b ); }
 void UISyscall_R_AddPolysToScene( qhandle_t hShader, int numVerts, const polyVert_t *verts, int num ) { trap_R_AddPolyToScene( hShader, numVerts, verts ); }
 void UISyscall_G2API_CollisionDetect( CollisionRecord_t *collRecMap, void* ghoul2, const vec3_t angles, const vec3_t position, int frameNumber, int entNum, vec3_t rayStart, vec3_t rayEnd, vec3_t scale, int traceFlags, int useLod, float fRadius ) { trap_G2API_CollisionDetect( collRecMap, ghoul2, angles, position, frameNumber, entNum, rayStart, rayEnd, scale, traceFlags, useLod, fRadius ); }
 
@@ -592,7 +593,7 @@ static void TranslateSyscalls( void ) {
 	trap->R_Language_UsesSpaces				= trap_Language_UsesSpaces;
 	trap->R_AnyLanguage_ReadCharFromString	= trap_AnyLanguage_ReadCharFromString;
 
-	trap->R_AddLightToScene					= trap_R_AddLightToScene;
+	trap->R_AddLightToScene					= UISyscall_R_AddLightToScene;
 	trap->R_AddPolysToScene					= UISyscall_R_AddPolysToScene;
 	trap->R_AddRefEntityToScene				= trap_R_AddRefEntityToScene;
 	trap->R_ClearScene						= trap_R_ClearScene;

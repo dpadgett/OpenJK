@@ -21,7 +21,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include <SDL.h>
 #include <SDL_syswm.h>
+#ifndef __EMSCRIPTEN__
 #include <SDL_vulkan.h>					// surface creation and loader entry for the Vulkan backend
+#endif
 #include "qcommon/qcommon.h"
 #include "rd-common/tr_types.h"
 #include "sys/sys_local.h"
@@ -161,7 +163,7 @@ Minimize the game so that user is back at the desktop
 void WIN_VK_MinimizeFix(void);
 void GLimp_Minimize(void)
 {
-	if ( cl_hiddenWindow->integer )
+	if ( !screen || ( cl_hiddenWindow && cl_hiddenWindow->integer ) )
 		return;	// minimizing shows a hidden window on Windows
 
 	SDL_MinimizeWindow( screen );
@@ -169,6 +171,15 @@ void GLimp_Minimize(void)
 	// rebuilt, and the SDL event arrives too late for that
 	WIN_VK_MinimizeFix();
 }
+
+#ifdef __EMSCRIPTEN__
+extern "C" void WIN_Resize( int width, int height )
+{
+	if ( screen && width >= 64 && height >= 64 ) {
+		SDL_SetWindowSize( screen, width, height );
+	}
+}
+#endif
 
 #ifdef _WIN32
 static HWND flashWindowHandle = 0;
@@ -182,9 +193,11 @@ static void WIN_GetDrawableSize( window_t *window )
 {
 	int w = 0, h = 0;
 
+#ifndef __EMSCRIPTEN__
 	if ( window->api == GRAPHICS_API_VULKAN )
 		SDL_Vulkan_GetDrawableSize( screen, &w, &h );
 	else
+#endif
 		SDL_GL_GetDrawableSize( screen, &w, &h );
 
 	if ( w > 0 && h > 0 )
@@ -206,14 +219,16 @@ void WIN_Present( window_t *window )
 		if ( r_swapInterval->modified )
 		{
 			r_swapInterval->modified = qfalse;
+#ifndef __EMSCRIPTEN__
 			if ( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
 			{
 				Com_DPrintf( "SDL_GL_SetSwapInterval failed: %s\n", SDL_GetError() );
 			}
+#endif
 		}
 	}
 
-	if ( r_fullscreen->modified && cl_hiddenWindow->integer )
+	if ( r_fullscreen->modified && cl_hiddenWindow && cl_hiddenWindow->integer )
 		r_fullscreen->modified = qfalse;	// a hidden window stays windowed
 
 	if ( r_fullscreen->modified )
@@ -291,6 +306,9 @@ GLimp_DetectAvailableModes
 */
 static bool GLimp_DetectAvailableModes(void)
 {
+#ifdef __EMSCRIPTEN__
+	return true;
+#endif
 	int i, j;
 	char buf[ MAX_STRING_CHARS ] = { 0 };
 	SDL_Rect *modes;
@@ -477,6 +495,8 @@ int WIN_GetMonitors( monitorInfo_t *out, int max )
 		return 0;
 
 	const int num = SDL_GetNumVideoDisplays();
+	if ( num <= 0 )
+		return 0;
 	const int windowDisplay = screen ? SDL_GetWindowDisplayIndex( screen ) : -1;
 	int count = 0;
 
@@ -513,7 +533,7 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 	int samples;
 	int i = 0;
 	SDL_Surface *icon = NULL;
-	Uint32 flags = cl_hiddenWindow->integer ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN;
+	Uint32 flags = ( cl_hiddenWindow && cl_hiddenWindow->integer ) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN;
 	SDL_DisplayMode desktopMode;
 	int display = 0;
 	int x = SDL_WINDOWPOS_UNDEFINED, y = SDL_WINDOWPOS_UNDEFINED;
@@ -885,13 +905,17 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 				}
 
 				SDL_GL_SetAttribute( SDL_GL_DOUBLEBUFFER, 1 );
+#ifdef __EMSCRIPTEN__
+				SDL_GL_SetAttribute( SDL_GL_ACCELERATED_VISUAL, 0 );
+#else
 				SDL_GL_SetAttribute( SDL_GL_ACCELERATED_VISUAL, !r_allowSoftwareGL->integer );
+#endif
 			}
 
 			if( ( screen = SDL_CreateWindow( windowTitle, x, y,
 				windowDpiScaledWidth, windowDpiScaledHeight, flags ) ) == NULL )
 			{
-				Com_DPrintf( "SDL_CreateWindow failed: %s\n", SDL_GetError( ) );
+				Com_Printf( "SDL_CreateWindow failed: %s\n", SDL_GetError( ) );
 				continue;
 			}
 
@@ -907,7 +931,7 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 				{
 					case 16: mode.format = SDL_PIXELFORMAT_RGB565; break;
 					case 24: mode.format = SDL_PIXELFORMAT_RGB24;  break;
-					default: Com_DPrintf( "testColorBits is %d, can't fullscreen\n", testColorBits ); continue;
+					default: Com_DPrintf( "testColorBits is %d, can't fullscreen\n", testColorBits ); SDL_DestroyWindow( screen ); screen = NULL; continue;
 				}
 
 				mode.w = windowWidth;
@@ -918,6 +942,8 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 				if( SDL_SetWindowDisplayMode( screen, &mode ) < 0 )
 				{
 					Com_DPrintf( "SDL_SetWindowDisplayMode failed: %s\n", SDL_GetError( ) );
+					SDL_DestroyWindow( screen );
+					screen = NULL;
 					continue;
 				}
 			}
@@ -927,13 +953,17 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 				if( ( opengl_context = GLimp_CreateContext( screen, windowDesc ) ) == NULL )
 				{
 					Com_Printf( "SDL_GL_CreateContext failed: %s\n", SDL_GetError( ) );
+					SDL_DestroyWindow( screen );
+					screen = NULL;
 					continue;
 				}
 
+#ifndef __EMSCRIPTEN__
 				if ( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
 				{
 					Com_DPrintf( "SDL_GL_SetSwapInterval failed: %s\n", SDL_GetError() );
 				}
+#endif
 			}
 
 			glConfig->colorBits = testColorBits;
@@ -981,12 +1011,14 @@ static rserr_t GLimp_SetMode(glconfig_t *glConfig, const windowDesc_t *windowDes
 		return RSERR_UNKNOWN;
 	}
 
+#ifndef __EMSCRIPTEN__
 	// fix mouse when unfocused/minimized; skipped for a hidden window, which these would show
-	if ( !cl_hiddenWindow->integer )
+	if ( !( cl_hiddenWindow && cl_hiddenWindow->integer ) )
 	{
 		SDL_MinimizeWindow(screen);
 		SDL_RestoreWindow(screen);
 	}
+#endif
 
 	return RSERR_OK;
 }
@@ -1024,12 +1056,14 @@ static qboolean GLimp_StartDriverAndSetMode(glconfig_t *glConfig, const windowDe
 		Cvar_Set( "r_sdlDriver", driverName );
 	}
 
+#ifndef __EMSCRIPTEN__
 	if (SDL_GetNumVideoDisplays() <= 0)
 	{
 		Com_Error( ERR_FATAL, "SDL_GetNumVideoDisplays() FAILED (%s)", SDL_GetError() );
 	}
+#endif
 
-	if ( cl_hiddenWindow->integer )
+	if ( cl_hiddenWindow && cl_hiddenWindow->integer )
 	{
 		fullscreen = qfalse;
 		noborder = qfalse;
@@ -1257,11 +1291,13 @@ void WIN_VK_MinimizeFix(void) {
 // re-checks the window flags before trusting com_minimized, and clears it once the window
 // is back, so a stale flag cannot stall presentation forever
 qboolean WIN_VK_IsMinimized(void) {
-	if ( cl_hiddenWindow->integer )
+	if ( cl_hiddenWindow && cl_hiddenWindow->integer )
 		return qtrue;	// nothing to present to
 
 	if ( com_minimized->integer )
 	{
+		if ( !screen )
+			return qfalse;
 		//double check
 		Uint32 flags = SDL_GetWindowFlags( screen );
 
@@ -1278,6 +1314,9 @@ qboolean WIN_VK_IsMinimized(void) {
 // since the renderer cannot continue without it
 void *WIN_VK_GetInstanceProcAddress(void)
 {
+#ifdef __EMSCRIPTEN__
+	return NULL;
+#else
 	int code = SDL_Vulkan_LoadLibrary(NULL);
 
 	if (code) {
@@ -1285,11 +1324,18 @@ void *WIN_VK_GetInstanceProcAddress(void)
 	}
 
 	return SDL_Vulkan_GetVkGetInstanceProcAddr();
+#endif
 }
 
 // SDL owns the window, so it also creates the platform surface for it
 qboolean WIN_VK_createSurfaceImpl(VkInstance instance, VkSurfaceKHR *surface)
 {
+#ifdef __EMSCRIPTEN__
+	(void)instance;
+	if ( surface )
+		*surface = VK_NULL_HANDLE;
+	return qfalse;
+#else
 	if (!SDL_Vulkan_CreateSurface(screen, instance, surface))
 	{
 		surface = VK_NULL_HANDLE;
@@ -1297,6 +1343,7 @@ qboolean WIN_VK_createSurfaceImpl(VkInstance instance, VkSurfaceKHR *surface)
 	}
 
 	return qtrue;
+#endif
 }
 
 // nothing to do: the window belongs to SDL and outlives the Vulkan device, which destroys
@@ -1308,6 +1355,9 @@ void WIN_VK_destroyWindow(void)
 
 qboolean WIN_VK_ProbeSupport(void)
 {
+#ifdef __EMSCRIPTEN__
+	return qfalse;
+#else
 	// Headless check: try to create a throwaway VkInstance and see at least one physical
 	// device, without ever creating a window or surface. Kept to instance/device enumeration
 	// only -- real-world Vulkan crashes on broken/old drivers cluster around surface and
@@ -1364,20 +1414,39 @@ qboolean WIN_VK_ProbeSupport(void)
 	SDL_Vulkan_UnloadLibrary();
 
 	return supported;
+#endif
 }
 
 void CL_SetWindowTitle(const char *s) {
+	if ( !screen )
+		return;
+#ifdef __EMSCRIPTEN__
+	char clean[256];
+	const char *src = VALIDSTRING(s) ? s : CLIENT_WINDOW_TITLE;
+	size_t out = 0;
+	for ( size_t i = 0; src[i] && out + 1 < sizeof( clean ); i++ ) {
+		unsigned char ch = (unsigned char)src[i];
+		clean[out++] = ( ch < 0x20 || ch == 0x7F ) ? ' ' : (char)ch;
+	}
+	clean[out] = '\0';
+	SDL_SetWindowTitle( screen, clean[0] ? clean : CLIENT_WINDOW_TITLE );
+#else
 	SDL_SetWindowTitle(screen, VALIDSTRING(s) ? s : CLIENT_WINDOW_TITLE);
+#endif
 }
 
 void WIN_FlashWindow(void) {
-#if SDL_VERSION_ATLEAST(2, 0, 16)
-	if (screen && !cl_hiddenWindow->integer)
+#if !defined(__EMSCRIPTEN__) && SDL_VERSION_ATLEAST(2, 0, 16)
+	if (screen && !(cl_hiddenWindow && cl_hiddenWindow->integer))
 		SDL_FlashWindow(screen, SDL_FLASH_UNTIL_FOCUSED);
 #endif
 }
 
 void SetAlwaysOnTop(bool cgameStarted) {
+#ifdef __EMSCRIPTEN__
+	(void)cgameStarted;
+	return;
+#else
 	static bool initialized = false;
 	static bool lastCgameStarted = false;
 	if (!initialized || r_alwaysOnTop->modified || r_cgameControlsAlwaysOnTop->modified || cgameStarted != lastCgameStarted) {
@@ -1391,10 +1460,15 @@ void SetAlwaysOnTop(bool cgameStarted) {
 			SDL_SetWindowAlwaysOnTop(screen, r_alwaysOnTop->integer ? SDL_TRUE : SDL_FALSE);
 	}
 	lastCgameStarted = cgameStarted;
+#endif
 }
 
 void FixFocusLoss(bool cgameStarted) {
-	if (!cgameStarted || cl_hiddenWindow->integer)
+#ifdef __EMSCRIPTEN__
+	(void)cgameStarted;
+	return;
+#else
+	if (!cgameStarted || (cl_hiddenWindow && cl_hiddenWindow->integer))
 		return;
 
 	if (r_cgameControlsAlwaysOnTop->integer) {
@@ -1409,4 +1483,5 @@ void FixFocusLoss(bool cgameStarted) {
 	SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "1");
 	SDL_RaiseWindow(screen);
 	SDL_SetHint(SDL_HINT_FORCE_RAISEWINDOW, "0");
+#endif
 }

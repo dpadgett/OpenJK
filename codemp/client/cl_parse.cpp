@@ -453,11 +453,24 @@ new information out of it.  This will happen at every
 gamestate, and possibly during gameplay.
 ==================
 */
+#ifdef __EMSCRIPTEN__
+static qboolean s_inParseGamestate = qfalse;
+extern "C" void FS_WasmPrepareServerPaks(
+	const char *referencedSums,
+	const char *referencedNames,
+	const char *loadedSums,
+	const char *loadedNames,
+	const char *mapName,
+	const char *dlUrl,
+	const char *serverAddr
+);
+#endif
+
 void CL_SystemInfoChanged( void ) {
 	char			*systemInfo;
 	const char		*s, *t;
-	char			key[BIG_INFO_KEY];
-	char			value[BIG_INFO_VALUE];
+	static char		key[BIG_INFO_KEY];
+	static char		value[BIG_INFO_VALUE];
 	qboolean		gameSet;
 
 	systemInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SYSTEMINFO ];
@@ -469,8 +482,55 @@ void CL_SystemInfoChanged( void ) {
 
 	// don't set any vars when playing a demo
 	if ( clc.demoplaying ) {
+#ifdef __EMSCRIPTEN__
+		if ( !clc.demoRewinding && (s_inParseGamestate || cls.state < CA_PRIMED) ) {
+			static char refSums[BIG_INFO_VALUE];
+			static char refNames[BIG_INFO_VALUE];
+			static char pakSums[BIG_INFO_VALUE];
+			static char pakNames[BIG_INFO_VALUE];
+			static char mapName[MAX_QPATH];
+			static char dlUrl[MAX_STRING_CHARS];
+			const char *serverInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SERVERINFO ];
+			Q_strncpyz( refSums, Info_ValueForKey( systemInfo, "sv_referencedPaks" ), sizeof(refSums) );
+			Q_strncpyz( refNames, Info_ValueForKey( systemInfo, "sv_referencedPakNames" ), sizeof(refNames) );
+			Q_strncpyz( pakSums, Info_ValueForKey( systemInfo, "sv_paks" ), sizeof(pakSums) );
+			Q_strncpyz( pakNames, Info_ValueForKey( systemInfo, "sv_pakNames" ), sizeof(pakNames) );
+			Q_strncpyz( mapName, Info_ValueForKey( serverInfo, "mapname" ), sizeof(mapName) );
+			Q_strncpyz( dlUrl, Info_ValueForKey( serverInfo, "g_dlURL" ), sizeof(dlUrl) );
+			if ( !dlUrl[0] ) {
+				Q_strncpyz( dlUrl, Info_ValueForKey( systemInfo, "sv_dlURL" ), sizeof(dlUrl) );
+			}
+			FS_WasmPrepareServerPaks( refSums, refNames, pakSums, pakNames, mapName, dlUrl, NULL );
+		}
+#endif
 		return;
 	}
+
+#ifdef __EMSCRIPTEN__
+	if ( s_inParseGamestate || cls.state < CA_PRIMED ) {
+		static char liveRefSums[BIG_INFO_VALUE];
+		static char liveRefNames[BIG_INFO_VALUE];
+		static char livePakSums[BIG_INFO_VALUE];
+		static char livePakNames[BIG_INFO_VALUE];
+		static char liveMapName[MAX_QPATH];
+		static char liveDlUrl[MAX_STRING_CHARS];
+		const char *serverInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SERVERINFO ];
+		Q_strncpyz( liveRefSums, Info_ValueForKey( systemInfo, "sv_referencedPaks" ), sizeof(liveRefSums) );
+		Q_strncpyz( liveRefNames, Info_ValueForKey( systemInfo, "sv_referencedPakNames" ), sizeof(liveRefNames) );
+		Q_strncpyz( livePakSums, Info_ValueForKey( systemInfo, "sv_paks" ), sizeof(livePakSums) );
+		Q_strncpyz( livePakNames, Info_ValueForKey( systemInfo, "sv_pakNames" ), sizeof(livePakNames) );
+		Q_strncpyz( liveMapName, Info_ValueForKey( serverInfo, "mapname" ), sizeof(liveMapName) );
+		Q_strncpyz( liveDlUrl, Info_ValueForKey( serverInfo, "g_dlURL" ), sizeof(liveDlUrl) );
+		if ( !liveDlUrl[0] ) {
+			Q_strncpyz( liveDlUrl, Info_ValueForKey( systemInfo, "sv_dlURL" ), sizeof(liveDlUrl) );
+		}
+		if ( !liveDlUrl[0] ) {
+			Q_strncpyz( liveDlUrl, Info_ValueForKey( serverInfo, "sv_dlURL" ), sizeof(liveDlUrl) );
+		}
+		const char *serverAddr = Cvar_VariableString( "cl_currentServerAddress" );
+		FS_WasmPrepareServerPaks( liveRefSums, liveRefNames, livePakSums, livePakNames, liveMapName, liveDlUrl, serverAddr );
+	}
+#endif
 
 	s = Info_ValueForKey( systemInfo, "sv_cheats" );
 	cl_connectedToCheatServer = atoi( s );
@@ -553,6 +613,12 @@ void CL_ParseGamestate( msg_t *msg ) {
 	Con_Close();
 
 	clc.connectPacketCount = 0;
+
+#ifdef __EMSCRIPTEN__
+	if ( !clc.demoRewinding && !clc.demoplaying && clc.demorecording ) {
+		CL_StopRecordWithReason( "mapchange" );
+	}
+#endif
 
 	// wipe local client state
 	{
@@ -659,7 +725,13 @@ void CL_ParseGamestate( msg_t *msg ) {
 
 
 	// parse serverId and other cvars
+#ifdef __EMSCRIPTEN__
+	s_inParseGamestate = qtrue;
+#endif
 	CL_SystemInfoChanged();
+#ifdef __EMSCRIPTEN__
+	s_inParseGamestate = qfalse;
+#endif
 
 	// reinitialize the filesystem if the game directory has changed
 	if( FS_ConditionalRestart( clc.checksumFeed ) ) {

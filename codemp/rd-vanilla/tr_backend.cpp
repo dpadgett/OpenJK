@@ -347,6 +347,7 @@ void GL_State( uint32_t stateBits )
 	//
 	if ( diff & GLS_POLYMODE_LINE )
 	{
+#ifndef __EMSCRIPTEN__
 		if ( stateBits & GLS_POLYMODE_LINE )
 		{
 			qglPolygonMode( GL_FRONT_AND_BACK, GL_LINE );
@@ -355,6 +356,7 @@ void GL_State( uint32_t stateBits )
 		{
 			qglPolygonMode( GL_FRONT_AND_BACK, GL_FILL );
 		}
+#endif
 	}
 
 	//
@@ -1202,9 +1204,20 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 				rad = backEnd.currentEntity->e.radius;
 #endif
 
-				if (r)
+				if (r && glConfig.vidWidth >= 16 && glConfig.vidHeight >= 16)
 				{
 					int cX, cY;
+					int potRad = 16;
+					while ((potRad << 1) <= rad && (potRad << 1) <= glConfig.maxTextureSize)
+					{
+						potRad <<= 1;
+					}
+					while (potRad > 16 && (potRad > glConfig.vidWidth || potRad > glConfig.vidHeight))
+					{
+						potRad >>= 1;
+					}
+					rad = potRad;
+
 					cX = glConfig.vidWidth-x-(rad/2);
 					cY = glConfig.vidHeight-y-(rad/2);
 
@@ -1227,7 +1240,11 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 					}
 
 					//now copy a portion of the screen to this texture
+#ifdef __EMSCRIPTEN__
+					qglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, cX, cY, rad, rad, 0);
+#else
 					qglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16, cX, cY, rad, rad, 0);
+#endif
 
 					lastPostEnt = pRender->entNum;
 				}
@@ -1279,6 +1296,43 @@ RB_SetGL2D
 
 ================
 */
+extern "C" float R_Get2DVirtualWidth( void ) {
+	if ( r_wideUI && r_wideUI->integer && glConfig.vidHeight > 0 &&
+		glConfig.vidWidth * SCREEN_HEIGHT > glConfig.vidHeight * SCREEN_WIDTH ) {
+		return (float)SCREEN_HEIGHT * (float)glConfig.vidWidth / (float)glConfig.vidHeight;
+	}
+	return (float)SCREEN_WIDTH;
+}
+
+extern "C" float R_Get2DBias( void ) {
+	return ( R_Get2DVirtualWidth() - (float)SCREEN_WIDTH ) * 0.5f;
+}
+
+extern "C" void R_Set2DAnchor( int anchor ) {
+	tr.anchor2D = anchor;
+}
+
+static float RB_Get2DAnchorBias( int anchor ) {
+	const float bias = R_Get2DBias();
+	if ( bias <= 0.0f ) {
+		return 0.0f;
+	}
+	if ( anchor == R_2D_ANCHOR_RAW ) {
+		return 0.0f;
+	}
+	// r_wideUI 1: proportional 2D anchored to widescreen left/center/right edges.
+	// r_wideUI 2+: proportional 2D locked to the centered 4:3 region (console still RAW full width).
+	if ( r_wideUI && r_wideUI->integer == 1 ) {
+		if ( anchor == R_2D_ANCHOR_LEFT ) {
+			return 0.0f;
+		}
+		if ( anchor == R_2D_ANCHOR_RIGHT ) {
+			return 2.0f * bias;
+		}
+	}
+	return bias;
+}
+
 void	RB_SetGL2D (void) {
 	backEnd.projection2D = qtrue;
 
@@ -1287,7 +1341,7 @@ void	RB_SetGL2D (void) {
 	qglScissor( 0, 0, glConfig.vidWidth, glConfig.vidHeight );
 	qglMatrixMode(GL_PROJECTION);
     qglLoadIdentity ();
-	qglOrtho (0, 640, 480, 0, 0, 1);
+	qglOrtho (0, R_Get2DVirtualWidth(), SCREEN_HEIGHT, 0, 0, 1);
 	qglMatrixMode(GL_MODELVIEW);
     qglLoadIdentity ();
 
@@ -1346,7 +1400,11 @@ void RE_StretchRaw (int x, int y, int w, int h, int cols, int rows, const byte *
 	if ( cols != tr.scratchImage[client]->width || rows != tr.scratchImage[client]->height ) {
 		tr.scratchImage[client]->width = cols;
 		tr.scratchImage[client]->height = rows;
+#ifdef __EMSCRIPTEN__
+		qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA, cols, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, data );
+#else
 		qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGB8, cols, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, data );
+#endif
 		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
 		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, glConfig.clampToEdgeAvailable ? GL_CLAMP_TO_EDGE : GL_CLAMP );
@@ -1368,15 +1426,25 @@ void RE_StretchRaw (int x, int y, int w, int h, int cols, int rows, const byte *
 
 	qglColor3f( tr.identityLight, tr.identityLight, tr.identityLight );
 
+	const float rawBias = R_Get2DBias();
+	float rx = (float)x;
+	if ( rawBias > 0.0f ) {
+		if ( x <= 0 && y <= 0 && x + w >= SCREEN_WIDTH && y + h >= SCREEN_HEIGHT ) {
+			qglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+			qglClear( GL_COLOR_BUFFER_BIT );
+		}
+		rx += rawBias;
+	}
+
 	qglBegin (GL_QUADS);
 	qglTexCoord2f ( 0.5f / cols,  0.5f / rows );
-	qglVertex2f (x, y);
+	qglVertex2f (rx, y);
 	qglTexCoord2f ( ( cols - 0.5f ) / cols ,  0.5f / rows );
-	qglVertex2f (x+w, y);
+	qglVertex2f (rx+w, y);
 	qglTexCoord2f ( ( cols - 0.5f ) / cols, ( rows - 0.5f ) / rows );
-	qglVertex2f (x+w, y+h);
+	qglVertex2f (rx+w, y+h);
 	qglTexCoord2f ( 0.5f / cols, ( rows - 0.5f ) / rows );
-	qglVertex2f (x, y+h);
+	qglVertex2f (rx, y+h);
 	qglEnd ();
 }
 
@@ -1389,7 +1457,11 @@ void RE_UploadCinematic (int cols, int rows, const byte *data, int client, qbool
 		// Note: q3 has the commented sections being uploaded width/height
 		tr.scratchImage[client]->width = /*tr.scratchImage[client]->width =*/ cols;
 		tr.scratchImage[client]->height = /*tr.scratchImage[client]->height =*/ rows;
+#ifdef __EMSCRIPTEN__
+		qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGBA, cols, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, data );
+#else
 		qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGB8, cols, rows, 0, GL_RGBA, GL_UNSIGNED_BYTE, data );
+#endif
 		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
 		qglTexParameterf( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, glConfig.clampToEdgeAvailable ? GL_CLAMP_TO_EDGE : GL_CLAMP );
@@ -1468,28 +1540,51 @@ const void *RB_StretchPic ( const void *data ) {
 	baDest = (byteAlias_t *)&tess.vertexColors[numVerts + 2]; baDest->ui = baSource->ui;
 	baDest = (byteAlias_t *)&tess.vertexColors[numVerts + 3]; baDest->ui = baSource->ui;
 
-	tess.xyz[ numVerts ][0] = cmd->x;
+	// On widescreen displays keep 2D graphics proportional (1:1 aspect) while
+	// anchoring LEFT/RIGHT HUD groups to the widescreen edges and RAW console
+	// coordinates across [0 .. R_Get2DVirtualWidth()]. Full-width centered quads
+	// (backgrounds, screen tints, fades) expand edge-to-edge automatically.
+	float x = cmd->x;
+	float w = cmd->w;
+	const float bias = R_Get2DBias();
+	if ( bias > 0.0f )
+	{
+		if ( cmd->anchor == R_2D_ANCHOR_RAW )
+		{
+			// Direct virtual-widescreen coordinates [0 .. R_Get2DVirtualWidth()]
+		}
+		else if ( cmd->anchor == R_2D_ANCHOR_CENTER && x <= 0.0f && x + w >= SCREEN_WIDTH )
+		{
+			w += 2.0f * bias;
+		}
+		else
+		{
+			x += RB_Get2DAnchorBias( cmd->anchor );
+		}
+	}
+
+	tess.xyz[ numVerts ][0] = x;
 	tess.xyz[ numVerts ][1] = cmd->y;
 	tess.xyz[ numVerts ][2] = 0;
 
 	tess.texCoords[ numVerts ][0][0] = cmd->s1;
 	tess.texCoords[ numVerts ][0][1] = cmd->t1;
 
-	tess.xyz[ numVerts + 1 ][0] = cmd->x + cmd->w;
+	tess.xyz[ numVerts + 1 ][0] = x + w;
 	tess.xyz[ numVerts + 1 ][1] = cmd->y;
 	tess.xyz[ numVerts + 1 ][2] = 0;
 
 	tess.texCoords[ numVerts + 1 ][0][0] = cmd->s2;
 	tess.texCoords[ numVerts + 1 ][0][1] = cmd->t1;
 
-	tess.xyz[ numVerts + 2 ][0] = cmd->x + cmd->w;
+	tess.xyz[ numVerts + 2 ][0] = x + w;
 	tess.xyz[ numVerts + 2 ][1] = cmd->y + cmd->h;
 	tess.xyz[ numVerts + 2 ][2] = 0;
 
 	tess.texCoords[ numVerts + 2 ][0][0] = cmd->s2;
 	tess.texCoords[ numVerts + 2 ][0][1] = cmd->t2;
 
-	tess.xyz[ numVerts + 3 ][0] = cmd->x;
+	tess.xyz[ numVerts + 3 ][0] = x;
 	tess.xyz[ numVerts + 3 ][1] = cmd->y + cmd->h;
 	tess.xyz[ numVerts + 3 ][2] = 0;
 
@@ -1541,7 +1636,7 @@ const void *RB_RotatePic ( const void *data )
 		matrix3_t m = {
 			{ c, s, 0.0f },
 			{ -s, c, 0.0f },
-			{ cmd->x + cmd->w, cmd->y, 1.0f }
+			{ cmd->x + cmd->w + RB_Get2DAnchorBias( cmd->anchor ), cmd->y, 1.0f }
 		};
 
 		tess.numVertexes += 4;
@@ -1640,7 +1735,7 @@ const void *RB_RotatePic2 ( const void *data )
 			matrix3_t m = {
 				{ c, s, 0.0f },
 				{ -s, c, 0.0f },
-				{ cmd->x, cmd->y, 1.0f }
+				{ cmd->x + RB_Get2DAnchorBias( cmd->anchor ), cmd->y, 1.0f }
 			};
 
 			tess.numVertexes += 4;
@@ -1806,13 +1901,18 @@ const void	*RB_DrawBuffer( const void *data ) {
 
 	cmd = (const drawBufferCommand_t *)data;
 
+#ifndef __EMSCRIPTEN__
 	qglDrawBuffer( cmd->buffer );
+#endif
 
 	// clear screen for debugging
 	if (tr.world && tr.world->globalFog != -1)
 	{
 		const fog_t		*fog = &tr.world->fogs[tr.world->globalFog];
 
+#ifdef __EMSCRIPTEN__
+		GL_State( GLS_DEFAULT );
+#endif
 		qglClearColor(fog->parms.color[0],  fog->parms.color[1], fog->parms.color[2], 1.0f );
 		qglClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT );
 	}
@@ -1854,6 +1954,13 @@ const void	*RB_DrawBuffer( const void *data ) {
 		}
 		qglClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT );
 	}
+#ifdef __EMSCRIPTEN__
+	else {
+		GL_State( GLS_DEFAULT );
+		qglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+		qglClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT );
+	}
+#endif
 
 	return (const void *)(cmd + 1);
 }
@@ -1921,6 +2028,7 @@ void RB_ShowImages( void ) {
 
 static void RB_GammaCorrectRender()
 {
+#ifndef __EMSCRIPTEN__
 	qglPushAttrib(GL_CLIENT_ALL_ATTRIB_BITS);
 
 	RB_SetGL2D();
@@ -1962,6 +2070,7 @@ static void RB_GammaCorrectRender()
 	GL_SelectTexture(0);
 
 	qglPopAttrib();
+#endif
 }
 
 
@@ -2015,10 +2124,17 @@ void RB_Present( void )
 	GL_SelectTexture( 0 );
 	if ( !glConfigExt.blackBarsImage )
 	{
+#ifdef __EMSCRIPTEN__
+		qglGenTextures( 1, &glConfigExt.blackBarsImage );
+		giTextureBindNum++;
+		qglBindTexture( GL_TEXTURE_2D, glConfigExt.blackBarsImage );
+		qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGB, vw, vh, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL );
+#else
 		// numbered like every other image (tr_image.cpp): a name from the driver could collide with one
 		glConfigExt.blackBarsImage = 1024 + giTextureBindNum++;
 		qglBindTexture( GL_TEXTURE_2D, glConfigExt.blackBarsImage );
 		qglTexImage2D( GL_TEXTURE_2D, 0, GL_RGB8, vw, vh, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL );
+#endif
 		qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR );
 		qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR );
 		qglTexParameteri( GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE );
@@ -2101,9 +2217,11 @@ const void	*RB_SwapBuffers( const void *data ) {
 		Hunk_FreeTempMemory( stencilReadback );
 	}
 
+#ifndef __EMSCRIPTEN__
     if ( !glState.finishCalled ) {
         qglFinish();
 	}
+#endif
 
     GLimp_LogComment( "***************** RB_SwapBuffers *****************\n\n\n" );
 

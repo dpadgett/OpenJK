@@ -92,7 +92,14 @@ void SFxHelper::AdjustTime( int frametime )
 	{
 		float	oldFrac = mTimeFrac;
 
-		mOldTime = mTime;
+		if ( mTime <= 0 || frametime < mTime )
+		{
+			mOldTime = frametime;
+		}
+		else
+		{
+			mOldTime = mTime;
+		}
 		mTime = frametime;
 		mFrameTime = mTime - mOldTime;
 

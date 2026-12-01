@@ -576,11 +576,10 @@ public:
 	}
 	bool IsValid(int handle) const
 	{
-		if ( handle <= 0 )
+		if ( handle <= 0 || (handle&G2_INDEX_MASK) < 0 || (handle&G2_INDEX_MASK) >= MAX_G2_MODELS )
 		{
 			return false;
 		}
-		assert((handle&G2_INDEX_MASK)>=0&&(handle&G2_INDEX_MASK)<MAX_G2_MODELS); //junk handle
 		if (mIds[handle&G2_INDEX_MASK]!=handle) // not a valid handle, could be old
 		{
 			return false;
@@ -589,12 +588,10 @@ public:
 	}
 	void Delete(int handle)
 	{
-		if (handle <= 0)
+		if (handle <= 0 || (handle&G2_INDEX_MASK) < 0 || (handle&G2_INDEX_MASK) >= MAX_G2_MODELS)
 		{
 			return;
 		}
-		assert((handle&G2_INDEX_MASK)>=0&&(handle&G2_INDEX_MASK)<MAX_G2_MODELS); //junk handle
-		assert(mIds[handle&G2_INDEX_MASK]==handle); // not a valid handle, could be old or garbage
 		if (mIds[handle&G2_INDEX_MASK]==handle)
 		{
 			DeleteLow(handle&G2_INDEX_MASK);
@@ -602,17 +599,21 @@ public:
 	}
 	std::vector<CGhoul2Info> &Get(int handle)
 	{
-		assert(handle>0); //null handle
-		assert((handle&G2_INDEX_MASK)>=0&&(handle&G2_INDEX_MASK)<MAX_G2_MODELS); //junk handle
-		assert(mIds[handle&G2_INDEX_MASK]==handle); // not a valid handle, could be old or garbage
-		assert(!(handle<=0||(handle&G2_INDEX_MASK)<0||(handle&G2_INDEX_MASK)>=MAX_G2_MODELS||mIds[handle&G2_INDEX_MASK]!=handle));
-
+		static std::vector<CGhoul2Info> null;
+		if (handle<=0||(handle&G2_INDEX_MASK)<0||(handle&G2_INDEX_MASK)>=MAX_G2_MODELS||mIds[handle&G2_INDEX_MASK]!=handle)
+		{
+			null.clear();
+			return null;
+		}
 		return mInfos[handle&G2_INDEX_MASK];
 	}
 	const std::vector<CGhoul2Info> &Get(int handle) const
 	{
-		assert(handle>0);
-		assert(mIds[handle&G2_INDEX_MASK]==handle); // not a valid handle, could be old or garbage
+		static const std::vector<CGhoul2Info> null;
+		if (handle<=0||(handle&G2_INDEX_MASK)<0||(handle&G2_INDEX_MASK)>=MAX_G2_MODELS||mIds[handle&G2_INDEX_MASK]!=handle)
+		{
+			return null;
+		}
 		return mInfos[handle&G2_INDEX_MASK];
 	}
 
@@ -677,12 +678,17 @@ void RestoreGhoul2InfoArray()
 			singleton->Deserialize ((const char *)data, size);
 		Z_Free ((void *)data);
 
+#ifdef _DEBUG
 		assert (read == size);
+#endif
 	}
 }
 
 void SaveGhoul2InfoArray()
 {
+	if ( !singleton ) {
+		return;
+	}
 	size_t size = singleton->GetSerializedSize();
 	void *data = Z_Malloc (size, TAG_GHOUL2);
 #ifdef _DEBUG
@@ -690,7 +696,9 @@ void SaveGhoul2InfoArray()
 #endif
 		singleton->Serialize ((char *)data);
 
+#ifdef _DEBUG
 	assert (written == size);
+#endif
 
 	if ( !ri->PD_Store (PERSISTENT_G2DATA, data, size) )
 	{

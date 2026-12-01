@@ -311,7 +311,7 @@ void CGVM_CameraShake( void ) {
 }
 
 void CGVM_Chat(void) {
-	if (cgvm->isLegacy) {
+	if (cgvm && cgvm->isLegacy) {
 		VM_Call(cgvm, CG_CHAT);
 		return;
 	}
@@ -1226,7 +1226,7 @@ intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		return CL_DemoScan_Control( args[1], args[2], args[3] );
 
 	case CG_R_GETSURFACECOUNT:
-		return re->GetSurfaceCount();
+		return ( re && re->GetSurfaceCount ) ? re->GetSurfaceCount() : 0;
 
 	case CG_R_ADDADDITIVELIGHTTOSCENE:
 		re->AddAdditiveLightToScene( (const float *)VMA(1), VMF(2), VMF(3), VMF(4), VMF(5) );
@@ -1833,11 +1833,16 @@ intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		return Cvar_Flags( ( const char * )VMA( 1 ) );
 
 	case CG_R_FONT_DRAWSTRING_FLOAT:
-		re->Font_DrawString_Float(VMF(1), VMF(2), (const char *)VMA(3), (const float *)VMA(4), args[5], args[6], VMF(7));
+		if ( re && re->Font_DrawString_Float ) {
+			re->Font_DrawString_Float(VMF(1), VMF(2), (const char *)VMA(3), (const float *)VMA(4), args[5], args[6], VMF(7));
+		}
 		return 0;
 
 	case CG_R_FONT_STRLENPIXELS_FLOAT:
-		return PASSFLOAT(re->ext.Font_StrLenPixels((const char *)VMA(1), args[2], VMF(3)));
+		if ( re && re->ext.Font_StrLenPixels ) {
+			return PASSFLOAT(re->ext.Font_StrLenPixels((const char *)VMA(1), args[2], VMF(3)));
+		}
+		return 0;
 
 	case CG_S_SOUNDLENGTH:
 		return (int)S_GetSampleLengthInMilliSeconds(args[1]);

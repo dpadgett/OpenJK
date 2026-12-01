@@ -42,6 +42,10 @@ cvar_t *s_sdlMixSamps;
 /* The audio callback. All the magic happens here. */
 static int dmapos = 0;
 static int dmasize = 0;
+#ifdef __EMSCRIPTEN__
+static int s_lastAudioCallbackMs = 0;
+static int s_lastDmaUpdateMs = 0;
+#endif
 
 /*
 ===============
@@ -50,6 +54,10 @@ SNDDMA_AudioCallback
 */
 static void SNDDMA_AudioCallback(void *userdata, Uint8 *stream, int len)
 {
+#ifdef __EMSCRIPTEN__
+	s_lastAudioCallbackMs = Sys_Milliseconds();
+	s_lastDmaUpdateMs = s_lastAudioCallbackMs;
+#endif
 	int pos = (dmapos * (dma.samplebits/8));
 	if (pos >= dmasize)
 		dmapos = pos = 0;
@@ -71,16 +79,22 @@ static void SNDDMA_AudioCallback(void *userdata, Uint8 *stream, int len)
 			len2 = len - len1;
 		}
 		memcpy(stream, dma.buffer + pos, len1);
+#ifdef __EMSCRIPTEN__
+		memset(dma.buffer + pos, 0, len1);
+#endif
 		if (len2 <= 0)
 			dmapos += (len1 / (dma.samplebits/8));
 		else  /* wraparound? */
 		{
 			memcpy(stream+len1, dma.buffer, len2);
+#ifdef __EMSCRIPTEN__
+			memset(dma.buffer, 0, len2);
+#endif
 			dmapos = (len2 / (dma.samplebits/8));
 		}
 	}
 
-	if (dmapos >= dmasize)
+	if (dmapos >= dma.samples)
 		dmapos = 0;
 }
 
@@ -186,6 +200,9 @@ qboolean SNDDMA_Init(void)
 		desired.samples = s_sdlDevSamps->value;
 	else
 	{
+#ifdef __EMSCRIPTEN__
+		desired.samples = 512;
+#else
 		// just pick a sane default.
 		if (desired.freq <= 11025)
 			desired.samples = 256;
@@ -195,6 +212,7 @@ qboolean SNDDMA_Init(void)
 			desired.samples = 1024;
 		else
 			desired.samples = 2048;  // (*shrug*)
+#endif
 	}
 
 	desired.channels = (int) s_sdlChannels->value;
@@ -220,6 +238,10 @@ qboolean SNDDMA_Init(void)
 	tmp = s_sdlMixSamps->value;
 	if (!tmp)
 		tmp = (obtained.samples * obtained.channels) * 10;
+#ifdef __EMSCRIPTEN__
+	if (tmp < 65536)
+		tmp = 65536;
+#endif
 
 	if (tmp & (tmp - 1))  // not a power of two? Seems to confuse something.
 	{
@@ -238,6 +260,10 @@ qboolean SNDDMA_Init(void)
 	dma.speed = obtained.freq;
 	dmasize = (dma.samples * (dma.samplebits/8));
 	dma.buffer = (byte *)calloc(1, dmasize);
+#ifdef __EMSCRIPTEN__
+	s_lastAudioCallbackMs = Sys_Milliseconds();
+	s_lastDmaUpdateMs = s_lastAudioCallbackMs;
+#endif
 
 	Com_Printf("Starting SDL audio callback...\n");
 	SDL_PauseAudioDevice(dev, 0);  // start callback.
@@ -254,6 +280,28 @@ SNDDMA_GetDMAPos
 */
 int SNDDMA_GetDMAPos(void)
 {
+#ifdef __EMSCRIPTEN__
+	if (snd_inited && dma.samples > 0 && dma.speed > 0 && dma.channels > 0) {
+		int now = Sys_Milliseconds();
+		if (s_lastAudioCallbackMs > 0 && (now - s_lastAudioCallbackMs) <= 100) {
+			s_lastDmaUpdateMs = now;
+			return dmapos;
+		}
+		if (s_lastDmaUpdateMs <= 0) {
+			s_lastDmaUpdateMs = now;
+		}
+		int dt = now - s_lastDmaUpdateMs;
+		if (dt > 0) {
+			if (dt > 100) dt = 100;
+			int advance = (dt * dma.speed * dma.channels) / 1000;
+			advance &= ~(dma.channels - 1);
+			if (advance > 0) {
+				dmapos = (dmapos + advance) % dma.samples;
+				s_lastDmaUpdateMs = now;
+			}
+		}
+	}
+#endif
 	return dmapos;
 }
 

@@ -24,6 +24,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 // cl_cgame.c  -- client system interaction with client game
 #include "client.h"
 #include "cl_cgameapi.h"
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+#include "newmod_wasm_bridge.h"
+#endif
 #include "botlib/botlib.h"
 #include "FXExport.h"
 #include "FxUtil.h"
@@ -304,7 +307,7 @@ void CL_ConfigstringModified( void ) {
 	char		*old, *s;
 	int			i, index;
 	char		*dup;
-	gameState_t	oldGs;
+	static gameState_t	oldGs;
 	int			len;
 
 	index = atoi( Cmd_Argv(1) );
@@ -632,6 +635,15 @@ void CL_InitCGame( void ) {
 
 	cls.state = CA_LOADING;
 
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+	// NewMod cgamex86.dll runs CG_OPENUIMENU(1337) -> uiexport handshake during CG_INIT;
+	// ensure uix86.dll is active first even when cl_skipMenu=1 bypassed initial main menu load.
+	if ( !cls.uiStarted && NewMod_IsCGameActive() && NewMod_ShouldUseLegacyUI() ) {
+		cls.uiStarted = qtrue;
+		CL_InitUI();
+	}
+#endif
+
 	// init for this gamestate
 	// use the lastExecutedServerCommand instead of the serverCommandSequence
 	// otherwise server commands sent just before a gamestate are dropped
@@ -692,7 +704,17 @@ void CL_CGameRendering( stereoFrame_t stereo ) {
 	re->G2API_SetTime(cl.serverTime, 1);
 	//rww - RAGDOLL_END
 
+	extern int g_jkActiveRenderedFrames;
+	int tBeforeDraw = Sys_Milliseconds();
 	CGVM_DrawActiveFrame( cl.serverTime, stereo, clc.demoplaying );
+	int tDrawElapsed = Sys_Milliseconds() - tBeforeDraw;
+	if ( clc.demoplaying && g_jkActiveRenderedFrames <= 2 && tDrawElapsed > 500 ) {
+		extern int com_frameTime;
+		com_frameTime = Com_Milliseconds();
+	} else if ( clc.demoplaying && g_jkActiveRenderedFrames <= 6 && tDrawElapsed > 250 ) {
+		extern int com_frameTime;
+		com_frameTime = Com_Milliseconds() - 100;
+	}
 }
 
 
@@ -825,8 +847,20 @@ void CL_BecomeActive( void ) {
 	cls.state = CA_ACTIVE;
 
 	// set the timedelta so we are exactly on this first frame
+#ifdef __EMSCRIPTEN__
+	{
+		extern cvar_t *cl_wasmInterpMargin;
+		int initMargin = 0;
+		if ( !clc.demoplaying && cl_wasmInterpMargin ) {
+			initMargin = Com_Clampi( 0, 40, cl_wasmInterpMargin->integer );
+		}
+		cl.serverTimeDelta = cl.snap.serverTime - cls.realtime - initMargin;
+		cl.oldServerTime = cl.snap.serverTime - initMargin;
+	}
+#else
 	cl.serverTimeDelta = cl.snap.serverTime - cls.realtime;
 	cl.oldServerTime = cl.snap.serverTime;
+#endif
 
 	clc.timeDemoBaseTime = cl.snap.serverTime;
 
@@ -889,15 +923,21 @@ void CL_SetCGameTime( void ) {
 	}
 
 	if ( cl.snap.serverTime < cl.oldFrameServerTime ) {
-		Com_Error( ERR_DROP, "cl.snap.serverTime < cl.oldFrameServerTime" );
+		if ( clc.demoplaying ) {
+			cl.oldFrameServerTime = cl.snap.serverTime;
+			cl.oldServerTime = cl.snap.serverTime;
+			cl.serverTimeDelta = cl.snap.serverTime - cls.realtime;
+		} else {
+			Com_Error( ERR_DROP, "cl.snap.serverTime < cl.oldFrameServerTime" );
+		}
 	}
 	cl.oldFrameServerTime = cl.snap.serverTime;
 
 
 	// get our current view of time
 
-	if ( clc.demoplaying && (!com_timescale->value || cl_paused->integer) ) {
-		// timescale 0 is used to lock a demo in place for single frame advances
+	if ( clc.demoplaying && (!com_timescale->value || cl_paused->integer || (cl_freezeDemo && cl_freezeDemo->integer)) ) {
+		// timescale 0 or cl_freezeDemo is used to lock a demo in place for single frame advances
 		cl.serverTimeDelta -= cls.frametime;
 	} else
 	{
@@ -930,9 +970,29 @@ void CL_SetCGameTime( void ) {
 
 		// note if we are almost past the latest frame (without timeNudge),
 		// so we will try and adjust back a bit when the next snapshot arrives
+#ifdef __EMSCRIPTEN__
+		{
+			extern cvar_t *cl_wasmInterpMargin;
+			extern int g_jkExtrapolatedCount;
+			int interpMargin = CL_ExtrapolationMargin();
+			if ( !clc.demoplaying && cl_wasmInterpMargin ) {
+				int cfgMargin = Com_Clampi( 0, 40, cl_wasmInterpMargin->integer );
+				if ( cfgMargin > interpMargin ) {
+					interpMargin = cfgMargin;
+				}
+			}
+			if ( cls.realtime + cl.serverTimeDelta >= cl.snap.serverTime - interpMargin ) {
+				cl.extrapolatedSnapshot = qtrue;
+			}
+			if ( !clc.demoplaying && cls.realtime + cl.serverTimeDelta >= cl.snap.serverTime ) {
+				g_jkExtrapolatedCount++;
+			}
+		}
+#else
 		if ( cls.realtime + cl.serverTimeDelta >= cl.snap.serverTime - CL_ExtrapolationMargin() ) {
 			cl.extrapolatedSnapshot = qtrue;
 		}
+#endif
 	}
 
 	// if we have gotten new snapshots, drift serverTimeDelta
@@ -962,12 +1022,14 @@ void CL_SetCGameTime( void ) {
 		cl.serverTime = clc.timeDemoBaseTime + clc.timeDemoFrames * 50;
 	}
 
+	extern qboolean g_jkDemoJustLooped;
 	while ( cl.serverTime >= cl.snap.serverTime ) {
 		// feed another messag, which should change
 		// the contents of cl.snap
 		CL_ReadDemoMessage();
-		if ( cls.state != CA_ACTIVE ) {
-			return;		// end of demo
+		if ( cls.state != CA_ACTIVE || g_jkDemoJustLooped ) {
+			g_jkDemoJustLooped = qfalse;
+			return;		// end of demo or looped to start
 		}
 	}
 }

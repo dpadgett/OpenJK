@@ -33,6 +33,9 @@ if(MSVC)
 	add_definitions(-D_CRT_SECURE_NO_WARNINGS)
 	set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} /wd4996")
 endif(MSVC)
+if(NOT WIN32)
+	add_definitions(-DHAVE_UNISTD_H=1)
+endif()
 
 add_library(bundled_zlib STATIC adler32.c
                                 compress.c

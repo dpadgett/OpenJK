@@ -397,6 +397,10 @@ std::unique_ptr<char[]> GetKeyValue(const char *input, const char *key) {
 }
 
 // table is painted from *paintedtime to endtime into dest; muted zeroes every volume; transferToDma = the speaker
+extern "C" {
+	long long g_jkAudioSamplesMixed = 0;
+}
+
 // paint (music, the test tone, the output mute, the DMA buffer and the AVI audio)
 void S_PaintChannelsCore( channel_t *table, int *paintedtime, int endtime, portable_samplepair_t *dest, qboolean muted, qboolean transferToDma ) {
 	int 	i;
@@ -602,6 +606,9 @@ void S_PaintChannelsCore( channel_t *table, int *paintedtime, int endtime, porta
 			}
 			// transfer out according to DMA format
 			S_TransferPaintBuffer( end );
+			if ( end > painted ) {
+				g_jkAudioSamplesMixed += ( end - painted );
+			}
 		}
 		*paintedtime = end;
 	}

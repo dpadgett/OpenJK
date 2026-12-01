@@ -440,6 +440,7 @@ extern	cvar_t	*cl_showSend;
 extern	cvar_t	*cl_timeNudge;
 extern	cvar_t	*cl_enableTimeNudge;
 extern	cvar_t	*cl_showTimeDelta;
+extern	cvar_t	*cl_freezeDemo;
 extern	cvar_t	*cl_demoTimeFrac;
 extern	cvar_t	*cl_demoTimeDebug;
 extern	cvar_t	*cl_demoKeyframeMB;
@@ -613,6 +614,12 @@ int  CL_DemoScan_WaitJob( int jobId, demoScanResultHeader_t *out, int tries );
 extern float cl_demoFxTimeFrac;
 void CL_DemoNoteGamestateParsed( void );
 void CL_ReadDemoMessage( void );
+#ifdef __EMSCRIPTEN__
+void CL_StopRecordWithReason( const char *reason );
+void CL_WasmMouseDelta( float dx, float dy );
+void CL_WasmMouseReset( void );
+extern qboolean g_jkHasFreshInput;
+#endif
 
 void CL_InitDownloads(void);
 void CL_NextDownload(void);
@@ -716,6 +723,12 @@ void	SCR_DrawSmallStringExt( int x, int y, const char *string, float *setColor, 
 int		SCR_Strlen(const char *str);
 void	SCR_DrawSmallChar( int x, int y, int ch );
 void	SCR_DrawSmallChar_ConsoleNotify( int x, int y, int ch );
+
+#ifdef __EMSCRIPTEN__
+void	CL_TouchMove( float forward, float right );
+void	CL_TouchLook( float dx, float dy );
+void	CL_TouchReset( void );
+#endif
 
 
 //

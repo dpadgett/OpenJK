@@ -502,7 +502,9 @@ void IN_KeyUp( kbutton_t *b ) {
 	c = Cmd_Argv(2);
 	uptime = atoi(c);
 	if ( uptime ) {
-		b->msec += uptime - b->downtime;
+		if ( uptime >= b->downtime ) {
+			b->msec += uptime - b->downtime;
+		}
 	} else {
 		b->msec += frame_msec / 2;
 	}
@@ -911,6 +913,79 @@ void CL_AdjustAngles( void ) {
 	}
 }
 
+#ifdef __EMSCRIPTEN__
+qboolean g_jkHasFreshInput = qfalse;
+static float s_touchMoveForward = 0.0f;
+static float s_touchMoveRight = 0.0f;
+static float s_wasmMouseDx[2] = { 0.0f, 0.0f };
+static float s_wasmMouseDy[2] = { 0.0f, 0.0f };
+static float s_wasmUiResX = 0.0f;
+static float s_wasmUiResY = 0.0f;
+
+void CL_WasmMouseDelta( float dx, float dy ) {
+	if ( dx == 0.0f && dy == 0.0f ) {
+		return;
+	}
+	if ( ( g_clAutoMapMode && cls.cgameStarted ) ||
+		( Key_GetCatcher() & ( KEYCATCH_UI | KEYCATCH_CGAME ) ) ) {
+		s_wasmUiResX += dx;
+		s_wasmUiResY += dy;
+		int ix = (int)s_wasmUiResX;
+		int iy = (int)s_wasmUiResY;
+		s_wasmUiResX -= (float)ix;
+		s_wasmUiResY -= (float)iy;
+		if ( ix != 0 || iy != 0 ) {
+			CL_MouseEvent( ix, iy, cls.realtime );
+		}
+		return;
+	}
+	s_wasmMouseDx[cl.mouseIndex] += dx;
+	s_wasmMouseDy[cl.mouseIndex] += dy;
+	g_jkHasFreshInput = qtrue;
+}
+
+void CL_WasmMouseReset( void ) {
+	s_wasmMouseDx[0] = s_wasmMouseDx[1] = 0.0f;
+	s_wasmMouseDy[0] = s_wasmMouseDy[1] = 0.0f;
+	s_wasmUiResX = 0.0f;
+	s_wasmUiResY = 0.0f;
+	cl.mouseDx[0] = cl.mouseDx[1] = 0;
+	cl.mouseDy[0] = cl.mouseDy[1] = 0;
+}
+
+void CL_TouchMove( float forward, float right ) {
+	if ( forward < -1.0f ) forward = -1.0f;
+	if ( forward > 1.0f ) forward = 1.0f;
+	if ( right < -1.0f ) right = -1.0f;
+	if ( right > 1.0f ) right = 1.0f;
+	s_touchMoveForward = forward;
+	s_touchMoveRight = right;
+	g_jkHasFreshInput = qtrue;
+}
+
+void CL_TouchLook( float dx, float dy ) {
+	if ( cls.state != CA_ACTIVE || Key_GetCatcher() != 0 ) {
+		return;
+	}
+	CL_WasmMouseDelta( dx, dy );
+}
+
+void CL_TouchReset( void ) {
+	s_touchMoveForward = 0.0f;
+	s_touchMoveRight = 0.0f;
+	s_wasmUiResX = 0.0f;
+	s_wasmUiResY = 0.0f;
+	in_up.active = qfalse;
+	in_up.down[0] = in_up.down[1] = 0;
+	in_down.active = qfalse;
+	in_down.down[0] = in_down.down[1] = 0;
+	for ( int i = 0; i < MAX_KBUTTONS; i++ ) {
+		in_buttons[i].active = qfalse;
+		in_buttons[i].down[0] = in_buttons[i].down[1] = 0;
+	}
+}
+#endif
+
 extern int keycatchLockTime;
 
 /*
@@ -954,6 +1029,23 @@ void CL_KeyMove( usercmd_t *cmd ) {
 
 	forward += movespeed * ((keycatchLockTime && Sys_Milliseconds() < keycatchLockTime) ? 1 : CL_KeyState(&in_forward));
 	forward -= movespeed * CL_KeyState (&in_back);
+
+#ifdef __EMSCRIPTEN__
+	if ( s_touchMoveForward != 0.0f || s_touchMoveRight != 0.0f ) {
+		float mag = sqrtf( s_touchMoveForward * s_touchMoveForward + s_touchMoveRight * s_touchMoveRight );
+		if ( mag > 0.12f ) {
+			if ( mag < 0.55f && !in_speed.active ) {
+				cmd->buttons |= BUTTON_WALKING;
+				forward += (int)( 46.0f * ( s_touchMoveForward / 0.55f ) );
+				side += (int)( 46.0f * ( s_touchMoveRight / 0.55f ) );
+			} else {
+				cmd->buttons &= ~BUTTON_WALKING;
+				forward += (int)( 127.0f * s_touchMoveForward );
+				side += (int)( 127.0f * s_touchMoveRight );
+			}
+		}
+	}
+#endif
 
 	cmd->forwardmove = ClampChar( forward );
 	cmd->rightmove = ClampChar( side );
@@ -1082,6 +1174,15 @@ void CL_MouseMove( usercmd_t *cmd ) {
 	const float	speed = static_cast<float>(frame_msec);
 
 	// allow mouse smoothing
+#ifdef __EMSCRIPTEN__
+	if ( m_filter->integer ) {
+		mx = ( (float)cl.mouseDx[0] + s_wasmMouseDx[0] + (float)cl.mouseDx[1] + s_wasmMouseDx[1] ) * 0.5f;
+		my = ( (float)cl.mouseDy[0] + s_wasmMouseDy[0] + (float)cl.mouseDy[1] + s_wasmMouseDy[1] ) * 0.5f;
+	} else {
+		mx = (float)cl.mouseDx[cl.mouseIndex] + s_wasmMouseDx[cl.mouseIndex];
+		my = (float)cl.mouseDy[cl.mouseIndex] + s_wasmMouseDy[cl.mouseIndex];
+	}
+#else
 	if ( m_filter->integer ) {
 		mx = ( cl.mouseDx[0] + cl.mouseDx[1] ) * 0.5;
 		my = ( cl.mouseDy[0] + cl.mouseDy[1] ) * 0.5;
@@ -1089,10 +1190,15 @@ void CL_MouseMove( usercmd_t *cmd ) {
 		mx = cl.mouseDx[cl.mouseIndex];
 		my = cl.mouseDy[cl.mouseIndex];
 	}
+#endif
 
 	cl.mouseIndex ^= 1;
 	cl.mouseDx[cl.mouseIndex] = 0;
 	cl.mouseDy[cl.mouseIndex] = 0;
+#ifdef __EMSCRIPTEN__
+	s_wasmMouseDx[cl.mouseIndex] = 0.0f;
+	s_wasmMouseDy[cl.mouseIndex] = 0.0f;
+#endif
 
 	if ( mx == 0.0f && my == 0.0f )
 		return;
@@ -1588,6 +1694,21 @@ void CL_CreateNewCommands( void ) {
 	const int realCmdMask = (cl_commandSize->integer >= 64 && cl_commandSize->integer <= 512) ? (cl_commandSize->integer - 1) : (CMD_MASK);
 	cmdNum = cl.cmdNumber & realCmdMask;
 	cl.cmds[cmdNum] = CL_CreateCmd();
+#ifdef __EMSCRIPTEN__
+	{
+		extern int g_jkCmdDupCount;
+		static int s_jkLastCmdServerTime = 0;
+		int curServerTime = cl.cmds[cmdNum].serverTime;
+		if ( cls.state == CA_ACTIVE && !clc.demoplaying ) {
+			if ( s_jkLastCmdServerTime > 0 && curServerTime >= s_jkLastCmdServerTime - 5000 && curServerTime <= s_jkLastCmdServerTime ) {
+				g_jkCmdDupCount++;
+			}
+			s_jkLastCmdServerTime = curServerTime;
+		} else {
+			s_jkLastCmdServerTime = 0;
+		}
+	}
+#endif
 }
 
 /*
@@ -1644,10 +1765,23 @@ qboolean CL_ReadyToSendPacket( void ) {
 	}
 	oldPacketNum = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
 	delta = cls.realtime -  cl.outPackets[ oldPacketNum ].p_realtime;
-	if ( delta < 1000 / cl_maxpackets->integer ) {
-		// the accumulated commands will go out in the next packet
-		return qfalse;
+	{
+		int minDelta = 1000 / cl_maxpackets->integer;
+#ifdef __EMSCRIPTEN__
+		// Allow 1ms browser timer quantization tolerance so 120-125Hz sub-ticks
+		// at ~7.8-8.3ms never skip a packet and drop cl_maxpackets 125 to 60pps.
+		if ( minDelta >= 4 ) {
+			minDelta -= 1;
+		}
+#endif
+		if ( delta < minDelta ) {
+			// the accumulated commands will go out in the next packet
+			return qfalse;
+		}
 	}
+#ifdef __EMSCRIPTEN__
+	g_jkHasFreshInput = qfalse;
+#endif
 
 	return qtrue;
 }

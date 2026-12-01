@@ -221,6 +221,11 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 	int			get;
 	qboolean	sgn;
 	int			i, nbits;
+
+	if ( msg->readcount > msg->cursize ) {
+		return 0;
+	}
+
 	value = 0;
 
 	if ( bits < 0 ) {
@@ -231,6 +236,11 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 	}
 
 	if (msg->oob) {
+		if (msg->readcount + (bits>>3) > msg->cursize) {
+			msg->readcount = msg->cursize + 1;
+			return 0;
+		}
+
 		if (bits==8) {
 			value = msg->data[msg->readcount];
 			msg->readcount += 1;
@@ -250,24 +260,54 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 			Com_Error(ERR_DROP, "can't read %d bits\n", bits);
 		}
 	} else {
+		int bit = msg->bit;
+		int maxBit = msg->cursize << 3;
+		const byte *fin = msg->data;
 		nbits = 0;
 		if (bits&7) {
 			nbits = bits&7;
+			if (bit + nbits > maxBit) {
+				msg->readcount = msg->cursize + 1;
+				return 0;
+			}
 			for(i=0;i<nbits;i++) {
-				value |= (Huff_getBit(msg->data, &msg->bit)<<i);
+				value |= (((fin[bit>>3] >> (bit&7)) & 0x1)<<i);
+				bit++;
 			}
 			bits = bits - nbits;
 		}
 		if (bits) {
+			node_t *treeRoot = msgHuff.decompressor.tree;
 			for(i=0;i<bits;i+=8) {
-				Huff_offsetReceive (msgHuff.decompressor.tree, &get, msg->data, &msg->bit);
+				node_t *node = treeRoot;
+				while (node && node->symbol == INTERNAL_NODE) {
+					if (bit >= maxBit) {
+						msg->bit = maxBit + 1;
+						msg->readcount = msg->cursize + 1;
+						return 0;
+					}
+					if ((fin[bit>>3] >> (bit&7)) & 0x1) {
+						node = node->right;
+					} else {
+						node = node->left;
+					}
+					bit++;
+				}
+				get = node ? node->symbol : 0;
 #ifdef _NEWHUFFTABLE_
 				fwrite(&get, 1, 1, fp);
 #endif // _NEWHUFFTABLE_
 				value |= (get<<(i+nbits));
+
+				if (bit > maxBit) {
+					msg->bit = bit;
+					msg->readcount = msg->cursize + 1;
+					return 0;
+				}
 			}
 		}
-		msg->readcount = (msg->bit>>3)+1;
+		msg->bit = bit;
+		msg->readcount = (bit>>3)+1;
 	}
 	if ( sgn && bits > 0 && bits < 32 ) {
 		if ( value & ( 1 << ( bits - 1 ) ) ) {
@@ -1159,7 +1199,9 @@ void MSG_ReadDeltaEntity( msg_t *msg, entityState_t *from, entityState_t *to,
 
 	// check for no delta
 	if ( MSG_ReadBits( msg, 1 ) == 0 ) {
-		*to = *from;
+		if ( to != from ) {
+			*to = *from;
+		}
 		to->number = number;
 		return;
 	}
@@ -1186,15 +1228,16 @@ void MSG_ReadDeltaEntity( msg_t *msg, entityState_t *from, entityState_t *to,
 		print = 0;
 	}
 
+	if ( to != from ) {
+		*to = *from;
+	}
 	to->number = number;
 
 	for ( i = 0, field = entityStateFields ; i < lc ; i++, field++ ) {
-		fromF = (int *)( (byte *)from + field->offset );
 		toF = (int *)( (byte *)to + field->offset );
 
 		if ( ! MSG_ReadBits( msg, 1 ) ) {
-			// no change
-			*toF = *fromF;
+			// no change (*to = *from already copied)
 		} else {
 			if ( field->bits == 0 ) {
 				// float
@@ -1231,12 +1274,7 @@ void MSG_ReadDeltaEntity( msg_t *msg, entityState_t *from, entityState_t *to,
 			}
 		}
 	}
-	for ( i = lc, field = &entityStateFields[lc] ; i < numFields ; i++, field++ ) {
-		fromF = (int *)( (byte *)from + field->offset );
-		toF = (int *)( (byte *)to + field->offset );
-		// no change
-		*toF = *fromF;
-	}
+	(void)fromF;
 
 	if ( print ) {
 		if ( msg->bit == 0 ) {
@@ -2367,22 +2405,19 @@ void MSG_ReadDeltaPlayerstate (msg_t *msg, playerState_t *from, playerState_t *t
 		Com_Error( ERR_DROP, "invalid playerState field count (got: %i, expecting: %i)", lc, numFields );
 
 	for ( i = 0, field = PSFields ; i < lc ; i++, field++ ) {
-		fromF = (int *)( (byte *)from + field->offset );
 		toF = (int *)( (byte *)to + field->offset );
 
 #ifdef _ONEBIT_COMBO
 		if (numBitsInMask < 32 &&
 			field->bits == 1)
 		{
-			*toF = *fromF;
 			numBitsInMask++;
 			continue;
 		}
 #endif
 
 		if ( ! MSG_ReadBits( msg, 1 ) ) {
-			// no change
-			*toF = *fromF;
+			// no change (*to = *from already copied)
 		} else {
 			if ( field->bits == 0 ) {
 				// float
@@ -2411,12 +2446,7 @@ void MSG_ReadDeltaPlayerstate (msg_t *msg, playerState_t *from, playerState_t *t
 			}
 		}
 	}
-	for ( i=lc,field = &PSFields[lc];i<numFields; i++, field++) {
-		fromF = (int *)( (byte *)from + field->offset );
-		toF = (int *)( (byte *)to + field->offset );
-		// no change
-		*toF = *fromF;
-	}
+	(void)fromF;
 
 	// read the arrays
 	if (MSG_ReadBits( msg, 1 ) ) {

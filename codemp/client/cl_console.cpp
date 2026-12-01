@@ -29,6 +29,20 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "qcommon/stringed_ingame.h"
 #include "qcommon/game_version.h"
 
+#ifdef __EMSCRIPTEN__
+extern "C" float R_Get2DVirtualWidth( void );
+extern "C" void R_Set2DAnchor( int anchor );
+#define CON_2D_ANCHOR_CENTER	0
+#define CON_2D_ANCHOR_LEFT		1
+#define CON_2D_ANCHOR_RAW		3
+#else
+static inline float R_Get2DVirtualWidth( void ) { return (float)SCREEN_WIDTH; }
+static inline void R_Set2DAnchor( int anchor ) { (void)anchor; }
+#define CON_2D_ANCHOR_CENTER	0
+#define CON_2D_ANCHOR_LEFT		1
+#define CON_2D_ANCHOR_RAW		3
+#endif
+
 extern cvar_t *cl_renderer;
 
 
@@ -305,8 +319,13 @@ void Con_CheckResize (void)
 	// real window width, not the render-scaled target: console text is measured in on-screen pixels
 	width = (CL_RealVidWidth() / SMALLCHAR_WIDTH) - 2;
 
-	if (width == con.linewidth)
+	if (width == con.linewidth) {
+		if (CL_RealVidWidth() > 0 && CL_RealVidHeight() > 0) {
+			con.xadjust = R_Get2DVirtualWidth() / CL_RealVidWidth();
+			con.yadjust = 480.0f / CL_RealVidHeight();
+		}
 		return;
+	}
 
 
 	if (width < 1)			// video hasn't been initialized yet
@@ -329,7 +348,7 @@ void Con_CheckResize (void)
 
 		// on wide screens, we will center the text
 		// likewise for the 640x480 virtual-coordinate scale factors
-		con.xadjust = 640.0f / CL_RealVidWidth();
+		con.xadjust = R_Get2DVirtualWidth() / CL_RealVidWidth();
 		// real window height, not the render-scaled target
 		con.yadjust = 480.0f / CL_RealVidHeight();
 
@@ -650,6 +669,7 @@ void Con_DrawNotify(void)
 	currentColor = 7;
 	re->SetColor(g_color_table[currentColor]);
 
+	R_Set2DAnchor( CON_2D_ANCHOR_RAW );
 	v = cl_consoleFeedYBase->integer + cl_consoleFeedYOffset->integer;
 
 	{
@@ -737,6 +757,7 @@ void Con_DrawNotify(void)
 	v = 168;
 
 	re->SetColor(NULL);
+	R_Set2DAnchor( CON_2D_ANCHOR_CENTER );
 
 	if (Key_GetCatcher() & (KEYCATCH_UI | KEYCATCH_CGAME)) {
 		return;
@@ -995,6 +1016,8 @@ void Con_DrawSolidConsole( float frac ) {
 	re->SetColor( console_color );
 	re->DrawStretchPic( 0, y, SCREEN_WIDTH, 2, 0, 0, 0, 0, cls.whiteShader );
 
+	R_Set2DAnchor( CON_2D_ANCHOR_RAW );
+
 	static char version[MAX_STRING_CHARS] = { 0 };
 	static int len = 0;
 	if (!version[0]) {
@@ -1119,6 +1142,7 @@ void Con_DrawSolidConsole( float frac ) {
 	}
 
 	re->SetColor( NULL );
+	R_Set2DAnchor( CON_2D_ANCHOR_CENTER );
 }
 
 

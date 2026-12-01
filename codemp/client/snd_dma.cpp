@@ -456,9 +456,14 @@ void S_Init( void ) {
 	s_separation = Cvar_Get ("s_separation", "0.5", CVAR_ARCHIVE);
 	s_khz = Cvar_Get ("s_khz", "44", CVAR_ARCHIVE|CVAR_LATCH);
 	s_allowDynamicMusic = Cvar_Get ("s_allowDynamicMusic", "1", CVAR_ARCHIVE);
+#ifdef __EMSCRIPTEN__
+	s_mixahead = Cvar_Get ("s_mixahead", "0.14", CVAR_ARCHIVE);
+	s_mixPreStep = Cvar_Get ("s_mixPreStep", "0.015", CVAR_ARCHIVE);
+#else
 	s_mixahead = Cvar_Get ("s_mixahead", "0.2", CVAR_ARCHIVE);
 
 	s_mixPreStep = Cvar_Get ("s_mixPreStep", "0.05", CVAR_ARCHIVE);
+#endif
 	s_show = Cvar_Get ("s_show", "0", CVAR_CHEAT);
 	s_testsound = Cvar_Get ("s_testsound", "0", CVAR_CHEAT);
 	s_debugdynamic = Cvar_Get("s_debugdynamic","0", CVAR_CHEAT);
@@ -818,15 +823,12 @@ sfx_t *S_FindName( const char *name ) {
 
 	sfx_t	*sfx;
 
-	if (!name) {
-		Com_Error (ERR_FATAL, "S_FindName: NULL");
-	}
-	if (!name[0]) {
-		Com_Error (ERR_FATAL, "S_FindName: empty name");
+	if (!name || !name[0]) {
+		return &s_knownSfx[0];
 	}
 
 	if (strlen(name) >= MAX_QPATH) {
-		Com_Error (ERR_FATAL, "Sound name too long: %s", name);
+		return &s_knownSfx[0];
 	}
 
 	char sSoundNameNoExt[MAX_QPATH];
@@ -1022,7 +1024,7 @@ sfxHandle_t	S_RegisterSound( const char *name)
 {
 	sfx_t	*sfx;
 
-	if (!s_soundStarted) {
+	if (!s_soundStarted || !name || !name[0]) {
 		return 0;
 	}
 
@@ -1053,6 +1055,16 @@ sfxHandle_t	S_RegisterSound( const char *name)
 		}
 	}
 
+#ifdef __EMSCRIPTEN__
+	if ( !S_SoundFileExists( sfx ) ) {
+		sfx->bDefaultSound = qtrue;
+		sfx->bInMemory = qtrue;
+		return 0;
+	}
+	sfx->bDefaultSound = qfalse;
+	sfx->bInMemory = qfalse;
+	return sfx - s_knownSfx;
+#else
 	sfx->bInMemory = qfalse;
 
 	S_memoryLoad(sfx);
@@ -1068,6 +1080,7 @@ sfxHandle_t	S_RegisterSound( const char *name)
 	}
 
 	return sfx - s_knownSfx;
+#endif
 }
 
 void S_memoryLoad(sfx_t	*sfx)
@@ -1481,6 +1494,9 @@ void S_StartAmbientSound( const vec3_t origin, int entityNum, unsigned char volu
 	if (sfx->bInMemory == qfalse){
 		S_memoryLoad(sfx);
 	}
+	if (sfx->bDefaultSound) {
+		return;
+	}
 	SND_TouchSFX(sfx);
 
 #ifdef USE_OPENAL
@@ -1608,6 +1624,9 @@ void S_StartSound(const vec3_t origin, int entityNum, int entchannel, sfxHandle_
 	sfx = &s_knownSfx[ sfxHandle ];
 	if (sfx->bInMemory == qfalse){
 		S_memoryLoad(sfx);
+	}
+	if (sfx->bDefaultSound) {
+		return;
 	}
 	SND_TouchSFX(sfx);
 
@@ -1753,6 +1772,14 @@ float S_GetSampleLengthInMilliSeconds( sfxHandle_t sfxHandle)
 		return 0.0f;
 
 	sfx = &s_knownSfx[ sfxHandle ];
+#ifdef __EMSCRIPTEN__
+	if ( sfx->bInMemory == qfalse ) {
+		S_memoryLoad( sfx );
+	}
+	if ( sfx->bDefaultSound ) {
+		return 0.0f;
+	}
+#endif
 
 	float f = (float)sfx->iSoundLengthInSamples / (float)dma.speed;
 
@@ -1798,6 +1825,9 @@ void S_ClearSoundBuffer( void ) {
 		if (dma.buffer)
 			memset(dma.buffer, clear, dma.samples * dma.samplebits/8);
 		SNDDMA_Submit ();
+#ifdef __EMSCRIPTEN__
+		s_paintedtime = 0;
+#endif
 	}
 #ifdef USE_OPENAL
 	else
@@ -1994,6 +2024,9 @@ void S_AddLoopingSound( int entityNum, const vec3_t origin, const vec3_t velocit
 	if (sfx->bInMemory == qfalse) {
 		S_memoryLoad(sfx);
 	}
+	if (sfx->bDefaultSound || !sfx->iSoundLengthInSamples) {
+		return;
+	}
 	SND_TouchSFX(sfx);
 
 	if ( !sfx->iSoundLengthInSamples ) {
@@ -2064,6 +2097,9 @@ void S_AddAmbientLoopingSound( const vec3_t origin, unsigned char volume, sfxHan
 	sfx = &s_knownSfx[ sfxHandle ];
 	if (sfx->bInMemory == qfalse){
 		S_memoryLoad(sfx);
+	}
+	if (sfx->bDefaultSound || !sfx->iSoundLengthInSamples) {
+		return;
 	}
 	SND_TouchSFX(sfx);
 
@@ -2907,6 +2943,14 @@ void S_GetSoundtime(void)
 
 	s_soundtime = buffers*fullsamples + samplepos/dma.channels;
 
+#ifdef __EMSCRIPTEN__
+	{
+		int target = (int)(s_soundtime + s_mixPreStep->value * dma.speed);
+		if ( s_paintedtime < s_soundtime || s_paintedtime > target ) {
+			s_paintedtime = target;
+		}
+	}
+#else
 #if 0
 // check to make sure that we haven't overshot
 	if (s_paintedtime < s_soundtime)
@@ -2921,6 +2965,7 @@ void S_GetSoundtime(void)
 	} else {
 		s_paintedtime = s_soundtime + dma.submission_chunk;
 	}
+#endif
 }
 
 
@@ -4619,6 +4664,11 @@ void S_StartBackgroundTrack( const char *intro, const char *loop, qboolean bCall
 	{	//we have no sound, so don't even bother trying
 		return;
 	}
+
+#ifdef __EMSCRIPTEN__
+	S_StopBackgroundTrack();
+	return;
+#endif
 
 	if ( !intro ) {
 		intro = "";

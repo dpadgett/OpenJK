@@ -1173,7 +1173,7 @@ void RB_CalcDiffuseColor( unsigned char *colors )
 	numVertexes = tess.numVertexes;
 	for (i = 0 ; i < numVertexes ; i++, v += 4, normal += 4) {
 		incoming = DotProduct (normal, lightDir);
-		if ( incoming <= 0 ) {
+		if ( !( incoming > 0.0f ) ) {
 			*(int *)&colors[i*4] = ambientLightInt;
 			continue;
 		}
@@ -1244,7 +1244,7 @@ void RB_CalcDiffuseEntityColor( unsigned char *colors )
 	for ( i = 0 ; i < numVertexes ; i++, v += 4, normal += 4)
 	{
 		incoming = DotProduct (normal, lightDir);
-		if ( incoming <= 0 ) {
+		if ( !( incoming > 0.0f ) ) {
 			*(int *)&colors[i*4] = ambientLightInt;
 			continue;
 		}

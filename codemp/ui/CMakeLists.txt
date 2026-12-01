@@ -92,7 +92,14 @@ set(MPUIRendererFiles
 source_group("rd-common" FILES ${MPUIRendererFiles})
 set(MPUIFiles ${MPUIFiles} ${MPUIRendererFiles})
 
-add_library(${MPUI} SHARED ${MPUIFiles})
+if(EMSCRIPTEN)
+	list(REMOVE_ITEM MPUIFiles ${SharedCommonFiles} ${SharedCommonSafeFiles})
+	set(MPUIDefines ${MPUIDefines} "GetModuleAPI=GetUIAPI_Static")
+	add_library(${MPUI} STATIC ${MPUIFiles})
+	target_compile_options(${MPUI} PRIVATE -include "${MPDir}/ui/ui_sym_prefix.h")
+else()
+	add_library(${MPUI} SHARED ${MPUIFiles})
+endif()
 
 if(NOT MSVC)
 	# remove "lib" prefix for .so/.dylib files

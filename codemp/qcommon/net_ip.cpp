@@ -24,6 +24,10 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 
 #include "qcommon/qcommon.h"
 
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
 #ifdef _WIN32
 	#include <winsock.h>
 
@@ -94,6 +98,9 @@ static cvar_t	*net_socksPassword;
 
 static cvar_t	*net_ip;
 static cvar_t	*net_port;
+#ifndef __EMSCRIPTEN__
+static cvar_t	*net_wtProxyPort;
+#endif
 
 static cvar_t	*net_dropsim;
 
@@ -101,6 +108,222 @@ static struct sockaddr_in	socksRelayAddr;
 
 static SOCKET	ip_socket = INVALID_SOCKET;
 static SOCKET	socks_socket = INVALID_SOCKET;
+#ifndef __EMSCRIPTEN__
+static SOCKET	wt_proxy_socket = INVALID_SOCKET;
+char *NET_ErrorString( void );
+
+static const byte WT_PROXY_MAGIC[4] = { 'J', 'K', 'W', 'T' };
+
+#define MAX_WT_PEERS 256
+typedef struct wtPeer_s {
+	qboolean			inUse;
+	byte				ip[4];
+	unsigned short		port;
+	struct sockaddr_in	proxyAddr;
+	int					lastSeenMs;
+} wtPeer_t;
+
+static wtPeer_t wtPeers[MAX_WT_PEERS];
+
+static wtPeer_t *WT_FindPeer( const byte ip[4], unsigned short port ) {
+	for ( int i = 0; i < MAX_WT_PEERS; i++ ) {
+		if ( wtPeers[i].inUse && wtPeers[i].port == port && memcmp( wtPeers[i].ip, ip, 4 ) == 0 ) {
+			return &wtPeers[i];
+		}
+	}
+	return NULL;
+}
+
+static void WT_UpsertPeer( const byte ip[4], unsigned short port, const struct sockaddr_in *proxyAddr ) {
+	int now = Sys_Milliseconds();
+	wtPeer_t *slot = WT_FindPeer( ip, port );
+	if ( !slot ) {
+		int oldestIdx = 0;
+		for ( int i = 0; i < MAX_WT_PEERS; i++ ) {
+			if ( !wtPeers[i].inUse ) {
+				slot = &wtPeers[i];
+				break;
+			}
+			if ( wtPeers[i].lastSeenMs < wtPeers[oldestIdx].lastSeenMs ) {
+				oldestIdx = i;
+			}
+		}
+		if ( !slot ) {
+			slot = &wtPeers[oldestIdx];
+		}
+		slot->inUse = qtrue;
+		memcpy( slot->ip, ip, 4 );
+		slot->port = port;
+	}
+	slot->proxyAddr = *proxyAddr;
+	slot->lastSeenMs = now;
+}
+
+static SOCKET NET_WTProxySocket( int port, int *err ) {
+	SOCKET				newsocket;
+	struct sockaddr_in	address;
+	u_long				_true = 1;
+	int					reuse = 1;
+
+	*err = 0;
+	Com_Printf( "Opening WebTransport loopback proxy socket: 127.0.0.1:%i\n", port );
+
+	if ( ( newsocket = socket( AF_INET, SOCK_DGRAM, IPPROTO_UDP ) ) == INVALID_SOCKET ) {
+		*err = socketError;
+		Com_Printf( "WARNING: NET_WTProxySocket: socket: %s\n", NET_ErrorString() );
+		return INVALID_SOCKET;
+	}
+
+	if ( ioctlsocket( newsocket, FIONBIO, &_true ) == SOCKET_ERROR ) {
+		*err = socketError;
+		Com_Printf( "WARNING: NET_WTProxySocket: ioctl FIONBIO: %s\n", NET_ErrorString() );
+		closesocket( newsocket );
+		return INVALID_SOCKET;
+	}
+
+	setsockopt( newsocket, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof( reuse ) );
+
+	memset( &address, 0, sizeof( address ) );
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl( INADDR_LOOPBACK );
+	address.sin_port = htons( (unsigned short)port );
+
+	if ( bind( newsocket, (const struct sockaddr *)&address, sizeof( address ) ) == SOCKET_ERROR ) {
+		*err = socketError;
+		Com_Printf( "WARNING: NET_WTProxySocket: bind 127.0.0.1:%i failed: %s\n", port, NET_ErrorString() );
+		closesocket( newsocket );
+		return INVALID_SOCKET;
+	}
+
+	return newsocket;
+}
+#endif
+
+#ifdef __EMSCRIPTEN__
+#define WASM_NET_QUEUE_SIZE 256
+typedef struct wasmNetPacket_s {
+	byte			ip[4];
+	unsigned short	port;
+	int				len;
+	byte			data[MAX_MSGLEN];
+} wasmNetPacket_t;
+
+static wasmNetPacket_t s_wasmNetQueue[WASM_NET_QUEUE_SIZE];
+static int s_wasmNetHead = 0;
+static int s_wasmNetTail = 0;
+
+#define MAX_WASM_HOSTS 64
+typedef struct wasmHostEntry_s {
+	char	hostname[MAX_QPATH];
+	byte	ip[4];
+} wasmHostEntry_t;
+
+static wasmHostEntry_t s_wasmHosts[MAX_WASM_HOSTS];
+static int s_numWasmHosts = 0;
+
+EM_JS(void, wasm_js_net_send, (int ip0, int ip1, int ip2, int ip3, int port, const byte *data, int len), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkNetSend === 'function') {
+			var ipStr = ip0 + '.' + ip1 + '.' + ip2 + '.' + ip3;
+			var copy = HEAPU8.slice(data, data + len);
+			window.__jkNetSend(ipStr, port, copy);
+		}
+	} catch (e) {
+		console.error('[OpenJK Net] wasm_js_net_send error:', e);
+	}
+});
+
+EM_JS(void, wasm_js_net_register_host, (const char *hostPtr, int ip0, int ip1, int ip2, int ip3), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkNetRegisterHost === 'function') {
+			var host = UTF8ToString(hostPtr);
+			var ipStr = ip0 + '.' + ip1 + '.' + ip2 + '.' + ip3;
+			window.__jkNetRegisterHost(host, ipStr);
+		}
+	} catch (e) {}
+});
+
+extern "C" {
+
+EMSCRIPTEN_KEEPALIVE int JK_NetPushPacket( int ip0, int ip1, int ip2, int ip3, int portHostOrder, const byte *data, int len ) {
+	if ( !data || len <= 0 || len > MAX_MSGLEN ) {
+		return 0;
+	}
+	int nextHead = ( s_wasmNetHead + 1 ) % WASM_NET_QUEUE_SIZE;
+	if ( nextHead == s_wasmNetTail ) {
+		// Queue full: drop oldest packet to keep latest state fresh
+		s_wasmNetTail = ( s_wasmNetTail + 1 ) % WASM_NET_QUEUE_SIZE;
+	}
+	wasmNetPacket_t *pkt = &s_wasmNetQueue[s_wasmNetHead];
+	pkt->ip[0] = (byte)(ip0 & 0xff);
+	pkt->ip[1] = (byte)(ip1 & 0xff);
+	pkt->ip[2] = (byte)(ip2 & 0xff);
+	pkt->ip[3] = (byte)(ip3 & 0xff);
+	pkt->port = htons( (unsigned short)(portHostOrder & 0xffff) );
+	pkt->len = len;
+	memcpy( pkt->data, data, len );
+	s_wasmNetHead = nextHead;
+	return 1;
+}
+
+EMSCRIPTEN_KEEPALIVE int JK_NetRegisterHost( const char *hostname, int ip0, int ip1, int ip2, int ip3 ) {
+	if ( !hostname || !hostname[0] ) {
+		return 0;
+	}
+	for ( int i = 0; i < s_numWasmHosts; i++ ) {
+		if ( !Q_stricmp( s_wasmHosts[i].hostname, hostname ) ) {
+			s_wasmHosts[i].ip[0] = (byte)(ip0 & 0xff);
+			s_wasmHosts[i].ip[1] = (byte)(ip1 & 0xff);
+			s_wasmHosts[i].ip[2] = (byte)(ip2 & 0xff);
+			s_wasmHosts[i].ip[3] = (byte)(ip3 & 0xff);
+			return 1;
+		}
+	}
+	if ( s_numWasmHosts >= MAX_WASM_HOSTS ) {
+		return 0;
+	}
+	wasmHostEntry_t *entry = &s_wasmHosts[s_numWasmHosts++];
+	Q_strncpyz( entry->hostname, hostname, sizeof( entry->hostname ) );
+	entry->ip[0] = (byte)(ip0 & 0xff);
+	entry->ip[1] = (byte)(ip1 & 0xff);
+	entry->ip[2] = (byte)(ip2 & 0xff);
+	entry->ip[3] = (byte)(ip3 & 0xff);
+	return 1;
+}
+
+} // extern "C"
+
+void NET_PumpWebPackets( void ) {
+	static byte bufData[MAX_MSGLEN + 1];
+	netadr_t from;
+	msg_t netmsg;
+
+	while ( s_wasmNetTail != s_wasmNetHead ) {
+		wasmNetPacket_t *pkt = &s_wasmNetQueue[s_wasmNetTail];
+		int copyLen = pkt->len;
+		if ( copyLen > MAX_MSGLEN ) {
+			copyLen = MAX_MSGLEN;
+		}
+		memset( &from, 0, sizeof( from ) );
+		from.type = NA_IP;
+		memcpy( from.ip, pkt->ip, 4 );
+		from.port = pkt->port;
+		memcpy( bufData, pkt->data, copyLen );
+		s_wasmNetTail = ( s_wasmNetTail + 1 ) % WASM_NET_QUEUE_SIZE;
+
+		if ( net_dropsim && net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f ) {
+			if ( rand() < (int)(((double)RAND_MAX) / 100.0 * (double)net_dropsim->value) ) {
+				continue;
+			}
+		}
+
+		MSG_Init( &netmsg, bufData, sizeof( bufData ) );
+		netmsg.cursize = copyLen;
+		netmsg.readcount = 0;
+		CL_PacketEvent( from, &netmsg );
+	}
+}
+#endif
 
 #define	MAX_IPS		16
 static	int		numIP;
@@ -197,6 +420,44 @@ Sys_StringToSockaddr
 */
 static qboolean Sys_StringToSockaddr( const char *s, struct sockaddr_in *sadr )
 {
+#ifdef __EMSCRIPTEN__
+	memset( sadr, 0, sizeof( *sadr ) );
+	sadr->sin_family = AF_INET;
+	sadr->sin_port = 0;
+
+	if ( !s || !s[0] ) {
+		return qfalse;
+	}
+	if ( !Q_stricmp( s, "localhost" ) ) {
+		byte ip[4] = { 127, 0, 0, 1 };
+		memcpy( &sadr->sin_addr.s_addr, ip, 4 );
+		return qtrue;
+	}
+	if ( s[0] >= '0' && s[0] <= '9' ) {
+		in_addr_t parsed = inet_addr( s );
+		if ( parsed != INADDR_NONE ) {
+			sadr->sin_addr.s_addr = parsed;
+			return qtrue;
+		}
+	}
+	// Check registered hostname->IP table
+	for ( int i = 0; i < s_numWasmHosts; i++ ) {
+		if ( !Q_stricmp( s_wasmHosts[i].hostname, s ) ) {
+			memcpy( &sadr->sin_addr.s_addr, s_wasmHosts[i].ip, 4 );
+			return qtrue;
+		}
+	}
+	// Auto-assign deterministic synthetic IPv4 in RFC 2544 (198.18.x.y) so JS WebTransport maps it without blocking DNS
+	if ( s_numWasmHosts < MAX_WASM_HOSTS ) {
+		int idx = s_numWasmHosts;
+		byte ip[4] = { 198, 18, (byte)((idx >> 8) & 0xff), (byte)((idx & 0xff) + 1) };
+		JK_NetRegisterHost( s, ip[0], ip[1], ip[2], ip[3] );
+		wasm_js_net_register_host( s, ip[0], ip[1], ip[2], ip[3] );
+		memcpy( &sadr->sin_addr.s_addr, ip, 4 );
+		return qtrue;
+	}
+	return qfalse;
+#else
 	struct hostent	*h;
 
 	memset( sadr, 0, sizeof( *sadr ) );
@@ -216,6 +477,7 @@ static qboolean Sys_StringToSockaddr( const char *s, struct sockaddr_in *sadr )
 	}
 
 	return qtrue;
+#endif
 }
 
 /*
@@ -248,56 +510,105 @@ int	recvfromCount;
 #endif
 
 qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, fd_set *fdr ) {
+#ifdef __EMSCRIPTEN__
+	(void)net_from;
+	(void)net_message;
+	(void)fdr;
+	return qfalse;
+#else
 	int ret, err;
 	socklen_t fromlen;
 	struct sockaddr_in from;
 
-	if ( ip_socket == INVALID_SOCKET || !FD_ISSET(ip_socket, fdr) ) {
-		return qfalse;
-	}
-
-	fromlen = sizeof( from );
+	if ( ip_socket != INVALID_SOCKET && FD_ISSET(ip_socket, fdr) ) {
+		fromlen = sizeof( from );
 #ifdef _DEBUG
-	recvfromCount++;		// performance check
+		recvfromCount++;		// performance check
 #endif
-	ret = recvfrom( ip_socket, (char *)net_message->data, net_message->maxsize, 0, (struct sockaddr *)&from, &fromlen );
+		ret = recvfrom( ip_socket, (char *)net_message->data, net_message->maxsize, 0, (struct sockaddr *)&from, &fromlen );
 
-	if ( ret == SOCKET_ERROR ) {
-		err = socketError;
+		if ( ret == SOCKET_ERROR ) {
+			err = socketError;
 
-		if( err == EAGAIN || err == ECONNRESET )
-			return qfalse;
+			if( err != EAGAIN && err != ECONNRESET ) {
+				Com_Printf( "NET_GetPacket: %s\n", NET_ErrorString() );
+			}
+		} else {
+			memset( from.sin_zero, 0, 8 );
 
-		Com_Printf( "NET_GetPacket: %s\n", NET_ErrorString() );
-		return qfalse;
+			if ( usingSocks && memcmp( &from, &socksRelayAddr, fromlen ) == 0 ) {
+				if ( ret < 10 || net_message->data[0] != 0 || net_message->data[1] != 0 || net_message->data[2] != 0 || net_message->data[3] != 1 ) {
+					return qfalse;
+				}
+				net_from->type = NA_IP;
+				net_from->ip[0] = net_message->data[4];
+				net_from->ip[1] = net_message->data[5];
+				net_from->ip[2] = net_message->data[6];
+				net_from->ip[3] = net_message->data[7];
+				memcpy( &net_from->port, &net_message->data[8], 2 );
+				net_message->readcount = 10;
+			}
+			else {
+				SockadrToNetadr( &from, net_from );
+				net_message->readcount = 0;
+			}
+
+			if( ret >= net_message->maxsize ) {
+				Com_Printf( "Oversize packet from %s\n", NET_AdrToString (*net_from) );
+				return qfalse;
+			}
+
+			net_message->cursize = ret;
+			return qtrue;
+		}
 	}
 
-	memset( from.sin_zero, 0, 8 );
-
-	if ( usingSocks && memcmp( &from, &socksRelayAddr, fromlen ) == 0 ) {
-		if ( ret < 10 || net_message->data[0] != 0 || net_message->data[1] != 0 || net_message->data[2] != 0 || net_message->data[3] != 1 ) {
+	if ( wt_proxy_socket != INVALID_SOCKET && FD_ISSET(wt_proxy_socket, fdr) ) {
+		static byte wtRecvBuf[MAX_MSGLEN + 32];
+		fromlen = sizeof( from );
+		ret = recvfrom( wt_proxy_socket, (char *)wtRecvBuf, sizeof( wtRecvBuf ), 0, (struct sockaddr *)&from, &fromlen );
+		if ( ret == SOCKET_ERROR ) {
+			err = socketError;
+			if ( err != EAGAIN && err != ECONNRESET ) {
+				Com_Printf( "NET_GetPacket(wtProxy): %s\n", NET_ErrorString() );
+			}
 			return qfalse;
 		}
+
+		// Strictly trust localhost only
+		if ( from.sin_family != AF_INET || from.sin_addr.s_addr != htonl( INADDR_LOOPBACK ) ) {
+			return qfalse;
+		}
+		if ( ret < 10 || memcmp( wtRecvBuf, WT_PROXY_MAGIC, 4 ) != 0 ) {
+			return qfalse;
+		}
+
+		int payloadLen = ret - 10;
+		if ( payloadLen >= net_message->maxsize ) {
+			Com_Printf( "Oversize WebTransport packet (%i bytes)\n", payloadLen );
+			return qfalse;
+		}
+
+		byte clientIp[4];
+		unsigned short clientPort;
+		memcpy( clientIp, &wtRecvBuf[4], 4 );
+		memcpy( &clientPort, &wtRecvBuf[8], 2 );
+
+		WT_UpsertPeer( clientIp, clientPort, &from );
+
+		memset( net_from, 0, sizeof( *net_from ) );
 		net_from->type = NA_IP;
-		net_from->ip[0] = net_message->data[4];
-		net_from->ip[1] = net_message->data[5];
-		net_from->ip[2] = net_message->data[6];
-		net_from->ip[3] = net_message->data[7];
-		memcpy( &net_from->port, &net_message->data[8], 2 );
-		net_message->readcount = 10;
-	}
-	else {
-		SockadrToNetadr( &from, net_from );
+		memcpy( net_from->ip, clientIp, 4 );
+		net_from->port = clientPort;
+
+		memcpy( net_message->data, &wtRecvBuf[10], payloadLen );
 		net_message->readcount = 0;
+		net_message->cursize = payloadLen;
+		return qtrue;
 	}
 
-	if( ret >= net_message->maxsize ) {
-		Com_Printf( "Oversize packet from %s\n", NET_AdrToString (*net_from) );
-		return qfalse;
-	}
-
-	net_message->cursize = ret;
-	return qtrue;
+	return qfalse;
+#endif
 }
 
 //=============================================================================
@@ -310,12 +621,46 @@ Sys_SendPacket
 ==================
 */
 void Sys_SendPacket( int length, const void *data, netadr_t to ) {
+#ifdef __EMSCRIPTEN__
+	if ( to.type != NA_BROADCAST && to.type != NA_IP ) {
+		Com_Error( ERR_FATAL, "Sys_SendPacket: bad address type" );
+		return;
+	}
+	if ( length <= 0 || !data ) {
+		return;
+	}
+	wasm_js_net_send( to.ip[0], to.ip[1], to.ip[2], to.ip[3], ntohs( to.port ), (const byte *)data, length );
+	return;
+#else
 	int					ret;
 	struct sockaddr_in	addr;
 
 	if ( to.type != NA_BROADCAST && to.type != NA_IP ) {
 		Com_Error( ERR_FATAL, "Sys_SendPacket: bad address type" );
 		return;
+	}
+
+	if ( wt_proxy_socket != INVALID_SOCKET && to.type == NA_IP ) {
+		wtPeer_t *peer = WT_FindPeer( to.ip, to.port );
+		if ( peer ) {
+			static byte wtSendBuf[MAX_MSGLEN + 32];
+			if ( length < 0 || length + 10 > (int)sizeof( wtSendBuf ) ) {
+				return;
+			}
+			memcpy( &wtSendBuf[0], WT_PROXY_MAGIC, 4 );
+			memcpy( &wtSendBuf[4], to.ip, 4 );
+			memcpy( &wtSendBuf[8], &to.port, 2 );
+			memcpy( &wtSendBuf[10], data, length );
+			ret = sendto( wt_proxy_socket, (const char *)wtSendBuf, length + 10, 0,
+				(const struct sockaddr *)&peer->proxyAddr, sizeof( peer->proxyAddr ) );
+			if ( ret == SOCKET_ERROR ) {
+				int err = socketError;
+				if ( err != EAGAIN ) {
+					Com_Printf( "NET_SendPacket(wtProxy): %s\n", NET_ErrorString() );
+				}
+			}
+			return;
+		}
 	}
 
 	if ( ip_socket == INVALID_SOCKET ) {
@@ -352,6 +697,7 @@ void Sys_SendPacket( int length, const void *data, netadr_t to ) {
 
 		Com_Printf( "NET_SendPacket: %s\n", NET_ErrorString() );
 	}
+#endif
 }
 
 //=============================================================================
@@ -816,6 +1162,10 @@ NET_OpenIP
 */
 void NET_OpenIP( void )
 {
+#ifdef __EMSCRIPTEN__
+	Com_Printf( "WebTransport browser networking initialized.\n" );
+	return;
+#else
 	int port = net_port->integer;
 	int err;
 
@@ -847,6 +1197,11 @@ void NET_OpenIP( void )
 		if ( ip_socket == INVALID_SOCKET )
 			Com_Printf( "WARNING: Couldn't bind to a v4 ip address.\n");
 	}
+
+	if ( net_wtProxyPort && net_wtProxyPort->integer > 0 && net_wtProxyPort->integer <= 65535 ) {
+		wt_proxy_socket = NET_WTProxySocket( net_wtProxyPort->integer, &err );
+	}
+#endif
 }
 
 //===================================================================
@@ -874,6 +1229,12 @@ static qboolean NET_GetCvars( void ) {
 	net_port = Cvar_Get( "net_port", XSTRING( PORT_SERVER ), CVAR_LATCH );
 	modified += net_port->modified;
 	net_port->modified = qfalse;
+
+#ifndef __EMSCRIPTEN__
+	net_wtProxyPort = Cvar_Get( "net_wtProxyPort", "0", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtProxyPort->modified;
+	net_wtProxyPort->modified = qfalse;
+#endif
 
 	net_socksEnabled = Cvar_Get( "net_socksEnabled", "0", CVAR_LATCH | CVAR_ARCHIVE );
 	modified += net_socksEnabled->modified;
@@ -952,6 +1313,13 @@ void NET_Config( qboolean enableNetworking ) {
 			closesocket( socks_socket );
 			socks_socket = INVALID_SOCKET;
 		}
+#ifndef __EMSCRIPTEN__
+		if ( wt_proxy_socket != INVALID_SOCKET ) {
+			closesocket( wt_proxy_socket );
+			wt_proxy_socket = INVALID_SOCKET;
+		}
+		memset( wtPeers, 0, sizeof( wtPeers ) );
+#endif
 	}
 
 	if ( start ) {
@@ -1057,6 +1425,14 @@ void NET_Sleep( int msec ) {
 		FD_SET(ip_socket, &fdset); // network socket
 		highestfd = ip_socket;
 	}
+#ifndef __EMSCRIPTEN__
+	if (wt_proxy_socket != INVALID_SOCKET) {
+		FD_SET(wt_proxy_socket, &fdset);
+		if (wt_proxy_socket > highestfd) {
+			highestfd = wt_proxy_socket;
+		}
+	}
+#endif
 
 #ifdef _WIN32
 	if(highestfd == INVALID_SOCKET)

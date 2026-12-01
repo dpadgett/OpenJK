@@ -1401,6 +1401,11 @@ void CL_DemoScan_RefreshLayout( void ) {
 }
 
 void CL_DemoScan_Init( void ) {
+#ifdef __EMSCRIPTEN__
+	// Single-threaded Wasm build: do not spawn background SDL threads/mutexes.
+	dsReady = qfalse;
+	return;
+#else
 	dsHuffTree = MSG_HuffDecodeTree();
 	DS_ComputeLayout( &dsStaged );
 	DS_ApplyLayout();
@@ -1411,6 +1416,7 @@ void CL_DemoScan_Init( void ) {
 	dsReady = (qboolean)( dsHuffTree && dsNumFields > 0 && dsMutex && dsCond );
 #ifdef DEMO_DEBUG
 	Cmd_AddCommand( "demoScanDump", CL_DemoScanDump_f, "Scan a demo file the way the ui module would and print what came back" );
+#endif
 #endif
 }
 

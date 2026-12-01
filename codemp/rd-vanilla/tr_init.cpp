@@ -168,7 +168,12 @@ cvar_t	*r_debugSort;
 cvar_t	*r_marksOnTriangleMeshes;
 
 cvar_t	*r_aspectCorrectFonts;
+#ifdef __EMSCRIPTEN__
+extern cvar_t	*cl_ratioFix;
+#else
 cvar_t	*cl_ratioFix;
+#endif
+cvar_t	*r_wideUI;
 
 cvar_t *r_fullbrightcolor_weapon_sab;
 cvar_t *r_fullbrightcolor_weapon_pis;
@@ -232,7 +237,11 @@ cvar_t	*broadsword_dircap=0;
 Ghoul2 Insert End
 */
 
+#ifdef __EMSCRIPTEN__
+extern cvar_t *se_language;
+#else
 cvar_t *se_language;
+#endif
 
 cvar_t *r_aviMotionJpegQuality;
 cvar_t *r_screenshotJpegQuality;
@@ -349,6 +358,10 @@ void R_Splash()
 
 static void GLW_InitTextureCompression( void )
 {
+#ifdef __EMSCRIPTEN__
+	glConfig.textureCompression = TC_NONE;
+	return;
+#endif
 	bool newer_tc, old_tc;
 
 	// Check for available tc methods.
@@ -487,6 +500,13 @@ static void GLimp_InitExtensions( void )
 
 	// GL_EXT_texture_env_add
 	glConfig.textureEnvAddAvailable = qfalse;
+#ifdef __EMSCRIPTEN__
+	if ( r_ext_texture_env_add->integer )
+	{
+		glConfig.textureEnvAddAvailable = qtrue;
+		Com_Printf ("...using GL_EXT_texture_env_add\n" );
+	}
+#else
 	if ( ri->GL_ExtensionSupported( "GL_EXT_texture_env_add" ) )
 	{
 		if ( r_ext_texture_env_add->integer )
@@ -504,9 +524,11 @@ static void GLimp_InitExtensions( void )
 	{
 		Com_Printf ("...GL_EXT_texture_env_add not found\n" );
 	}
+#endif
 
 	// GL_EXT_texture_filter_anisotropic
 	glConfig.maxTextureFilterAnisotropy = 0;
+#ifndef __EMSCRIPTEN__
 	if ( ri->GL_ExtensionSupported( "GL_EXT_texture_filter_anisotropic" ) )
 	{
 		qglGetFloatv( GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &glConfig.maxTextureFilterAnisotropy );
@@ -527,6 +549,7 @@ static void GLimp_InitExtensions( void )
 		}
 	}
 	else
+#endif
 	{
 		Com_Printf ("...GL_EXT_texture_filter_anisotropic not found\n" );
 		ri->Cvar_Set( "r_ext_texture_filter_anisotropic_avail", "0" );
@@ -540,6 +563,29 @@ static void GLimp_InitExtensions( void )
 	qglMultiTexCoord2fARB = NULL;
 	qglActiveTextureARB = NULL;
 	qglClientActiveTextureARB = NULL;
+#ifdef __EMSCRIPTEN__
+	if ( r_ext_multitexture->integer )
+	{
+		qglActiveTextureARB = glActiveTexture;
+		qglClientActiveTextureARB = glClientActiveTexture;
+		qglGetIntegerv( GL_MAX_TEXTURE_UNITS_ARB, &glConfig.maxActiveTextures );
+		if ( glConfig.maxActiveTextures > 1 )
+		{
+			Com_Printf ("...using GL_ARB_multitexture\n" );
+		}
+		else
+		{
+			qglMultiTexCoord2fARB = NULL;
+			qglActiveTextureARB = NULL;
+			qglClientActiveTextureARB = NULL;
+			Com_Printf ("...not using GL_ARB_multitexture, < 2 texture units\n" );
+		}
+	}
+	else
+	{
+		Com_Printf ("...ignoring GL_ARB_multitexture\n" );
+	}
+#else
 	if ( ri->GL_ExtensionSupported( "GL_ARB_multitexture" ) )
 	{
 		if ( r_ext_multitexture->integer )
@@ -574,6 +620,7 @@ static void GLimp_InitExtensions( void )
 	{
 		Com_Printf ("...GL_ARB_multitexture not found\n" );
 	}
+#endif
 
 	// GL_EXT_compiled_vertex_array
 	qglLockArraysEXT = NULL;
@@ -847,7 +894,9 @@ static void InitOpenGL( void )
 
 		// set default state
 		GL_SetDefaultState();
+#ifndef __EMSCRIPTEN__
 		R_Splash();	//get something on screen asap
+#endif
 	}
 	else
 	{
@@ -1372,7 +1421,9 @@ void GL_SetDefaultState( void )
 	//
 	glState.glStateBits = GLS_DEPTHTEST_DISABLE | GLS_DEPTHMASK_TRUE;
 
+#ifndef __EMSCRIPTEN__
 	qglPolygonMode (GL_FRONT_AND_BACK, GL_FILL);
+#endif
 	qglDepthMask( GL_TRUE );
 	qglDisable( GL_DEPTH_TEST );
 	qglEnable( GL_SCISSOR_TEST );
@@ -1623,7 +1674,11 @@ void R_Register( void )
 	r_texturebits						= ri->Cvar_Get( "r_texturebits",					"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
 	r_texturebitslm						= ri->Cvar_Get( "r_texturebitslm",					"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
 	r_overBrightBits					= ri->Cvar_Get( "r_overBrightBits",					"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
+#ifdef __EMSCRIPTEN__
+	r_mapOverBrightBits					= ri->Cvar_Get( "r_mapOverBrightBits",				"0",						CVAR_ARCHIVE, "" );
+#else
 	r_mapOverBrightBits					= ri->Cvar_Get( "r_mapOverBrightBits",				"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
+#endif
 	r_simpleMipMaps						= ri->Cvar_Get( "r_simpleMipMaps",					"1",						CVAR_ARCHIVE|CVAR_LATCH, "" );
 	r_vertexLight						= ri->Cvar_Get( "r_vertexLight",					"0",						CVAR_ARCHIVE|CVAR_LATCH, "" );
 	r_uiFullScreen						= ri->Cvar_Get( "r_uifullscreen",					"0",						CVAR_NONE, "" );
@@ -1636,7 +1691,11 @@ void R_Register( void )
 	r_lodCurveError						= ri->Cvar_Get( "r_lodCurveError",					"250",						CVAR_ARCHIVE, "" );
 	r_lodbias							= ri->Cvar_Get( "r_lodbias",						"0",						CVAR_ARCHIVE, "" );
 	r_autolodscalevalue					= ri->Cvar_Get( "r_autolodscalevalue",				"0",						CVAR_ROM, "" );
+#ifdef __EMSCRIPTEN__
+	r_flares							= ri->Cvar_Get( "r_flares",							"0",						CVAR_ARCHIVE, "" );
+#else
 	r_flares							= ri->Cvar_Get( "r_flares",							"1",						CVAR_ARCHIVE, "" );
+#endif
 
 	r_znear								= ri->Cvar_Get( "r_znear",							"4",						CVAR_ARCHIVE, "" );
 	ri->Cvar_CheckRange( r_znear, 0.001f, 10, qfalse );
@@ -1661,7 +1720,11 @@ void R_Register( void )
 	r_cullRoofFaces						= ri->Cvar_Get( "r_cullRoofFaces",					"0",						CVAR_CHEAT, "" ); //attempted smart method of culling out upwards facing surfaces on roofs for automap shots -rww
 	r_roofCullCeilDist					= ri->Cvar_Get( "r_roofCullCeilDist",				"256",						CVAR_CHEAT, "" ); //attempted smart method of culling out upwards facing surfaces on roofs for automap shots -rww
 	r_roofCullFloorDist					= ri->Cvar_Get( "r_roofCeilFloorDist",				"128",						CVAR_CHEAT, "" ); //attempted smart method of culling out upwards facing surfaces on roofs for automap shots -rww
+#ifdef __EMSCRIPTEN__
+	r_primitives						= ri->Cvar_Get( "r_primitives",						"2",						CVAR_ARCHIVE, "" );
+#else
 	r_primitives						= ri->Cvar_Get( "r_primitives",						"0",						CVAR_ARCHIVE, "" );
+#endif
 	ri->Cvar_CheckRange( r_primitives, MIN_PRIMITIVES, MAX_PRIMITIVES, qtrue );
 	r_ambientScale						= ri->Cvar_Get( "r_ambientScale",					"0.6",						CVAR_CHEAT, "" );
 	r_directedScale						= ri->Cvar_Get( "r_directedScale",					"1",						CVAR_CHEAT, "" );
@@ -1672,7 +1735,11 @@ void R_Register( void )
 	r_debugLight						= ri->Cvar_Get( "r_debuglight",						"0",						CVAR_TEMP, "" );
 	r_debugSort							= ri->Cvar_Get( "r_debugSort",						"0",						CVAR_CHEAT, "" );
 	r_dlightStyle						= ri->Cvar_Get( "r_dlightStyle",					"1",						CVAR_TEMP, "" );
+#ifdef __EMSCRIPTEN__
+	r_surfaceSprites					= ri->Cvar_Get( "r_surfaceSprites",					"0",						CVAR_ARCHIVE, "" );
+#else
 	r_surfaceSprites					= ri->Cvar_Get( "r_surfaceSprites",					"1",						CVAR_ARCHIVE, "" );
+#endif
 	r_surfaceWeather					= ri->Cvar_Get( "r_surfaceWeather",					"0",						CVAR_TEMP, "" );
 	r_windSpeed							= ri->Cvar_Get( "r_windSpeed",						"0",						CVAR_NONE, "" );
 	r_windAngle							= ri->Cvar_Get( "r_windAngle",						"0",						CVAR_NONE, "" );
@@ -1707,12 +1774,18 @@ void R_Register( void )
 	r_offsetFactor						= ri->Cvar_Get( "r_offsetfactor",					"-1",						CVAR_CHEAT, "" );
 	r_offsetUnits						= ri->Cvar_Get( "r_offsetunits",					"-2",						CVAR_CHEAT, "" );
 	r_lockpvs							= ri->Cvar_Get( "r_lockpvs",						"0",						CVAR_CHEAT, "" );
+#ifdef __EMSCRIPTEN__
+	r_noportals							= ri->Cvar_Get( "r_noportals",						"1",						CVAR_CHEAT, "" );
+	r_shadows							= ri->Cvar_Get( "cg_shadows",						"0",						CVAR_NONE, "" );
+#else
 	r_noportals							= ri->Cvar_Get( "r_noportals",						"0",						CVAR_CHEAT, "" );
 	r_shadows							= ri->Cvar_Get( "cg_shadows",						"1",						CVAR_NONE, "" );
+#endif
 	r_shadowRange						= ri->Cvar_Get( "r_shadowRange",					"1000",						CVAR_NONE, "" );
 	r_marksOnTriangleMeshes				= ri->Cvar_Get( "r_marksOnTriangleMeshes",			"0",						CVAR_ARCHIVE, "" );
 	r_aspectCorrectFonts				= ri->Cvar_Get( "r_aspectCorrectFonts",				"0",						CVAR_ARCHIVE, "" );
 	cl_ratioFix							= ri->Cvar_Get(	"cl_ratioFix",						"0",						CVAR_ARCHIVE, "" );
+	r_wideUI							= ri->Cvar_Get( "r_wideUI",							"1",						CVAR_ARCHIVE, "" );
 	r_maxpolys							= ri->Cvar_Get( "r_maxpolys",						XSTRING( DEFAULT_MAX_POLYS ),		CVAR_NONE, "" );
 	r_maxpolyverts						= ri->Cvar_Get( "r_maxpolyverts",					XSTRING( DEFAULT_MAX_POLYVERTS ),	CVAR_NONE, "" );
 
@@ -1759,7 +1832,11 @@ Ghoul2 Insert Start
 /*
 Ghoul2 Insert End
 */
+#ifdef __EMSCRIPTEN__
+	r_modelpoolmegs = ri->Cvar_Get("r_modelpoolmegs", "64", CVAR_ARCHIVE, "" );
+#else
 	r_modelpoolmegs = ri->Cvar_Get("r_modelpoolmegs", "20", CVAR_ARCHIVE, "" );
+#endif
 	if (ri->Sys_LowPhysicalMemory() )
 		ri->Cvar_Set("r_modelpoolmegs", "0");
 
@@ -1975,12 +2052,28 @@ void RE_Shutdown( qboolean destroyWindow, qboolean restarting ) {
 
 	// shut down platform specific OpenGL stuff
 	if ( destroyWindow ) {
+		if ( glConfigExt.blackBarsImage ) {
+			qglDeleteTextures( 1, &glConfigExt.blackBarsImage );
+			glConfigExt.blackBarsImage = 0;
+		}
 		// the library is unloaded after this, and the cache and the ghoul2 info array with it
 		extern void R_ModelFree( void );
 		R_ModelFree();
 		extern void Ghoul2InfoArray_Free( void );
 		Ghoul2InfoArray_Free();
+#ifdef __EMSCRIPTEN__
+		// Under Emscripten, rd-vanilla is statically linked and WebGL/GLEmulation
+		// state is bound to the single canvas context. Keep the SDL/WebGL context
+		// alive across vid_restart (restarting=qtrue) while still releasing textures
+		// and restarting UI/CGame cleanly.
+		if ( !restarting ) {
+			ri->WIN_Shutdown();
+			memset( &glConfig, 0, sizeof( glConfig ) );
+			memset( &glConfigExt, 0, sizeof( glConfigExt ) );
+		}
+#else
 		ri->WIN_Shutdown();
+#endif
 	}
 
 	tr.registered = qfalse;
@@ -1995,9 +2088,11 @@ Touch all images to make sure they are resident
 */
 void RE_EndRegistration( void ) {
 	R_IssuePendingRenderCommands();
+#ifndef __EMSCRIPTEN__
 	if (!ri->Sys_LowPhysicalMemory()) {
 		RB_ShowImages();
 	}
+#endif
 }
 
 void RE_GetLightStyle(int style, color4ub_t color)
@@ -2062,6 +2157,18 @@ static float GetDistanceCull( void ) {
 static void GetRealRes( int *w, int *h ) {
 	*w = glConfig.vidWidth;
 	*h = glConfig.vidHeight;
+}
+
+extern "C" void R_UpdateVideoSize( int width, int height ) {
+	if ( width < 64 ) width = 64;
+	if ( height < 64 ) height = 64;
+	if ( glConfig.vidWidth > 0 ) {
+		glConfig.vidWidth = width;
+		glConfig.vidHeight = height;
+		if ( cl_ratioFix ) {
+			R_Set2DRatio();
+		}
+	}
 }
 
 extern void R_SVModelInit( void ); //tr_model.cpp
@@ -2276,5 +2383,14 @@ Q_EXPORT refexport_t* QDECL GetRefAPI( int apiVersion, refimport_t *rimp ) {
 
 	return &re;
 }
+
+#ifdef __EMSCRIPTEN__
+GLAPI void GLAPIENTRY glCallList( GLuint list ) { (void)list; }
+GLAPI void GLAPIENTRY glDeleteLists( GLuint list, GLsizei range ) { (void)list; (void)range; }
+GLAPI GLuint GLAPIENTRY glGenLists( GLsizei range ) { (void)range; return 0; }
+GLAPI void GLAPIENTRY glNewList( GLuint list, GLenum mode ) { (void)list; (void)mode; }
+GLAPI void GLAPIENTRY glEndList( void ) {}
+GLAPI void GLAPIENTRY glArrayElement( GLint i ) { (void)i; }
+#endif
 
 } //extern "C"

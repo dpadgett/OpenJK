@@ -139,7 +139,14 @@ set(MPCGameGFiles
 source_group("ghoul2" FILES ${MPCGameG2Files})
 set(MPCGameFiles ${MPCGameFiles} ${MPCGameG2Files})
 
-add_library(${MPCGame} SHARED ${MPCGameFiles})
+if(EMSCRIPTEN)
+	list(REMOVE_ITEM MPCGameFiles ${SharedCommonFiles} ${SharedCommonSafeFiles})
+	set(MPCGameDefines ${MPCGameDefines} "GetModuleAPI=GetCGameAPI_Static")
+	add_library(${MPCGame} STATIC ${MPCGameFiles})
+	target_compile_options(${MPCGame} PRIVATE -include "${MPDir}/cgame/cg_sym_prefix.h")
+else()
+	add_library(${MPCGame} SHARED ${MPCGameFiles})
+endif()
 
 if(NOT MSVC)
 	# remove "lib" prefix for .so/.dylib files

@@ -39,6 +39,14 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #endif
 #endif
 #include <minizip/unzip.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+
+extern "C" {
+long long g_jkPk3BytesTransferred = 0;
+int g_jkPk3RangeRequests = 0;
+}
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -215,6 +223,10 @@ typedef struct pack_s {
 	int				hashSize;					// hash table size (power of 2)
 	fileInPack_t*	*hashTable;					// hash table
 	fileInPack_t*	buildBuffer;				// buffer with the filenames etc.
+#ifdef __EMSCRIPTEN__
+	int				*headerLongs;				// saved entry CRCs (slot 0 = checksumFeed) for pure_checksum recomputation
+	int				numHeaderLongs;
+#endif
 } pack_t;
 
 typedef struct directory_s {
@@ -292,6 +304,7 @@ typedef struct fileHandleData_s {
 	int			zipFilePos;
 	int			zipFileLen;
 	qboolean	zipFile;
+	qboolean	zipEntryOpened;
 	char		name[MAX_ZPATH];
 } fileHandleData_t;
 
@@ -335,6 +348,422 @@ FILE*		missingFiles = NULL;
 #    define __func__ "(unknown)"
 #  endif
 #endif
+
+#ifdef __EMSCRIPTEN__
+#define WASM_PK3_CHUNK_SIZE 262144
+#define MAX_WASM_PK3_ARCHIVES 1024
+
+typedef struct WasmPk3Archive_s {
+	char			name[128];
+	char			basename[128];
+	int				checksum;
+	unsigned long	size;
+	unsigned long	cd_offset;
+	unsigned long	cd_size;
+	qboolean		base_init;
+	char			maps[512];
+	unsigned char	*cd_data;
+	unsigned long	num_chunks;
+	unsigned char	**chunks;
+	pack_t			*loadedPack;
+} WasmPk3Archive;
+
+typedef struct WasmPk3Stream_s {
+	WasmPk3Archive	*archive;
+	unsigned long	pos;
+	int				err;
+} WasmPk3Stream;
+
+static WasmPk3Archive g_wasmPk3Archives[MAX_WASM_PK3_ARCHIVES];
+static int g_numWasmPk3Archives = 0;
+static qboolean g_wasmPk3Initialized = qfalse;
+static unsigned long g_wasmPk3ReadHint = 0;
+extern "C" int JK_DemoIsPlaying( void );
+
+EM_JS(int, wasm_js_fetch_manifest, (char *buf, int maxLen), {
+	try {
+		var data = (typeof window !== 'undefined' && window.__jkPk3Manifest) ? window.__jkPk3Manifest : null;
+		if (!data) {
+			var xhr = new XMLHttpRequest();
+			xhr.open('GET', '/base/manifest.json', false);
+			xhr.send(null);
+			if (xhr.status < 200 || xhr.status >= 300) return 0;
+			data = JSON.parse(xhr.responseText);
+			if (typeof window !== 'undefined') window.__jkPk3Manifest = data;
+		}
+		var list = (data && data.pk3s) ? data.pk3s : [];
+		var lines = list.map(function(p) {
+			var base = p.basename || (p.name ? p.name.replace(/[.](?:dis_)?pk_?3?.*$/i, "").toLowerCase() : "");
+			var sum = (typeof p.checksum === 'number') ? (p.checksum | 0) : 0;
+			var baseInit = (typeof p.base_init === 'boolean')
+				? (p.base_init ? 1 : 0)
+				: (/^assets[0-3][.]pk3$/i.test(p.name || "") ? 1 : 0);
+			var mapsStr = Array.isArray(p.maps) ? p.maps.join(',') : (p.maps || "");
+			return p.name + '|' + base + '|' + sum + '|' + p.size + '|' + p.cd_offset + '|' + p.cd_size + '|' + baseInit + '|' + mapsStr;
+		}).join('\n');
+		var bytes = new TextEncoder().encode(lines);
+		var copyLen = Math.min(bytes.length, maxLen - 1);
+		HEAPU8.set(bytes.subarray(0, copyLen), buf);
+		HEAPU8[buf + copyLen] = 0;
+		return list.length;
+	} catch (e) {
+		console.error('wasm_js_fetch_manifest failed:', e);
+		return 0;
+	}
+});
+
+EM_JS(int, wasm_js_fetch_remote_pk3, (
+	const char *pk3NamePtr,
+	const char *dlBasePtr,
+	const char *fallbackBasePtr,
+	const char *refererPtr,
+	char *outLineBuf,
+	int maxLen
+), {
+	try {
+		var pk3Name = pk3NamePtr ? UTF8ToString(pk3NamePtr) : '';
+		if (!pk3Name) return 0;
+		var dlBase = dlBasePtr ? UTF8ToString(dlBasePtr) : '';
+		var fallbackBase = fallbackBasePtr ? UTF8ToString(fallbackBasePtr) : '';
+		var referer = refererPtr ? UTF8ToString(refererPtr) : '';
+		if (typeof window !== 'undefined' && typeof window.__jkOnPk3DownloadStatus === 'function') {
+			try { window.__jkOnPk3DownloadStatus('start', pk3Name, dlBase || fallbackBase); } catch (e0) {}
+		}
+		var qs = 'file=' + encodeURIComponent(pk3Name);
+		if (dlBase) qs += '&base=' + encodeURIComponent(dlBase);
+		if (fallbackBase) qs += '&fallback=' + encodeURIComponent(fallbackBase);
+		if (referer) qs += '&referer=' + encodeURIComponent(referer);
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', '/api/fetch-pk3?' + qs, false);
+		xhr.send(null);
+		if (xhr.status < 200 || xhr.status >= 300) {
+			var errMsg = 'HTTP ' + xhr.status;
+			try {
+				var errObj = JSON.parse(xhr.responseText || '{}');
+				if (errObj && errObj.error) errMsg = errObj.error;
+			} catch (e1) {}
+			if (typeof window !== 'undefined' && typeof window.__jkOnPk3DownloadStatus === 'function') {
+				try { window.__jkOnPk3DownloadStatus('error', pk3Name, errMsg); } catch (e2) {}
+			}
+			return 0;
+		}
+		var resp = JSON.parse(xhr.responseText || '{}');
+		if (!resp || !resp.ok || !resp.pk3 || !resp.pk3.name) {
+			return 0;
+		}
+		var p = resp.pk3;
+		if (typeof window !== 'undefined') {
+			if (!window.__jkPk3Manifest) window.__jkPk3Manifest = { pk3s: [], demos: [] };
+			if (Array.isArray(window.__jkPk3Manifest.pk3s)) {
+				var foundIdx = -1;
+				for (var i = 0; i < window.__jkPk3Manifest.pk3s.length; i++) {
+					var x = window.__jkPk3Manifest.pk3s[i];
+					if (x && x.name && x.name.toLowerCase() === p.name.toLowerCase()) {
+						foundIdx = i;
+						break;
+					}
+				}
+				if (foundIdx >= 0) window.__jkPk3Manifest.pk3s[foundIdx] = p;
+				else window.__jkPk3Manifest.pk3s.push(p);
+			}
+		}
+		var base = p.basename || p.name.replace(/[.](?:dis_)?pk_?3?.*$/i, '').toLowerCase();
+		var sum = (typeof p.checksum === 'number') ? (p.checksum | 0) : 0;
+		var mapsStr = Array.isArray(p.maps) ? p.maps.join(',') : (p.maps || '');
+		var line = p.name + '|' + base + '|' + sum + '|' + p.size + '|' + p.cd_offset + '|' + p.cd_size + '|0|' + mapsStr;
+		var bytes = new TextEncoder().encode(line);
+		var copyLen = Math.min(bytes.length, maxLen - 1);
+		HEAPU8.set(bytes.subarray(0, copyLen), outLineBuf);
+		HEAPU8[outLineBuf + copyLen] = 0;
+		if (typeof window !== 'undefined' && typeof window.__jkOnPk3DownloadStatus === 'function') {
+			try { window.__jkOnPk3DownloadStatus('done', p.name, resp.cached ? 'cached' : (resp.source || '')); } catch (e3) {}
+		}
+		return 1;
+	} catch (e) {
+		console.error('wasm_js_fetch_remote_pk3 failed:', e);
+		return 0;
+	}
+});
+
+EM_JS(int, wasm_js_get_cached_cd, (const char *namePtr, int start, int end, unsigned char *dst), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkPk3GetCachedCD === 'function') {
+			return window.__jkPk3GetCachedCD(UTF8ToString(namePtr), start, end, dst) | 0;
+		}
+	} catch (e) {}
+	return 0;
+});
+
+EM_JS(int, wasm_js_has_cached_chunk, (const char *namePtr, int chunkIdx), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkPk3HasCachedChunk === 'function') {
+			return window.__jkPk3HasCachedChunk(UTF8ToString(namePtr), chunkIdx) ? 1 : 0;
+		}
+	} catch (e) {}
+	return 0;
+});
+
+EM_JS(int, wasm_js_get_cached_chunk, (const char *namePtr, int chunkIdx, unsigned char *dst, int maxLen), {
+	try {
+		if (typeof window !== 'undefined' && typeof window.__jkPk3GetCachedChunk === 'function') {
+			return window.__jkPk3GetCachedChunk(UTF8ToString(namePtr), chunkIdx, dst, maxLen) | 0;
+		}
+	} catch (e) {}
+	return 0;
+});
+
+EM_JS(int, wasm_js_fetch_range, (const char *namePtr, int start, int end, unsigned char *dst), {
+	try {
+		var name = UTF8ToString(namePtr);
+		var xhr = new XMLHttpRequest();
+		xhr.open('GET', '/base/' + name, false);
+		xhr.setRequestHeader('Range', 'bytes=' + start + '-' + end);
+		xhr.overrideMimeType('text/plain; charset=x-user-defined');
+		xhr.send(null);
+		if (xhr.status !== 200 && xhr.status !== 206) {
+			console.error('Range fetch failed for', name, start, end, xhr.status);
+			return -1;
+		}
+		var text = xhr.responseText || "";
+		var expected = (end - start) + 1;
+		var copyLen = Math.min(text.length, expected);
+		for (var i = 0; i < copyLen; i++) {
+			HEAPU8[dst + i] = text.charCodeAt(i) & 0xff;
+		}
+		if (typeof window !== 'undefined' && typeof window.__jkPk3OnRangeFetched === 'function' && copyLen > 0) {
+			try {
+				window.__jkPk3OnRangeFetched(name, start, end, HEAPU8.subarray(dst, dst + copyLen));
+			} catch (e2) {}
+		}
+		if (typeof Module !== 'undefined') {
+			Module._pk3BytesTransferred = (Module._pk3BytesTransferred || 0) + copyLen;
+			Module._pk3RangeRequests = (Module._pk3RangeRequests || 0) + 1;
+		}
+		return copyLen;
+	} catch (e) {
+		console.error('wasm_js_fetch_range exception:', e);
+		return -1;
+	}
+});
+
+static WasmPk3Archive *WasmPK3_FindArchive(const char *path) {
+	const char *slash1 = strrchr(path, '/');
+	const char *slash2 = strrchr(path, '\\');
+	const char *base = path;
+	if (slash1 && slash2) base = (slash1 > slash2 ? slash1 : slash2) + 1;
+	else if (slash1) base = slash1 + 1;
+	else if (slash2) base = slash2 + 1;
+
+	for (int i = 0; i < g_numWasmPk3Archives; i++) {
+		if (!Q_stricmp(g_wasmPk3Archives[i].name, base)) {
+			return &g_wasmPk3Archives[i];
+		}
+	}
+	return NULL;
+}
+
+static voidpf ZCALLBACK wasm_pk3_open(voidpf opaque, const char *filename, int mode) {
+	(void)opaque;
+	(void)mode;
+	WasmPk3Archive *arch = WasmPK3_FindArchive(filename);
+	if (!arch) return NULL;
+	WasmPk3Stream *st = (WasmPk3Stream *)malloc(sizeof(WasmPk3Stream));
+	if (!st) return NULL;
+	st->archive = arch;
+	st->pos = 0;
+	st->err = 0;
+	return (voidpf)st;
+}
+
+static uLong ZCALLBACK wasm_pk3_read(voidpf opaque, voidpf stream, void *buf, uLong size) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	if (!st || !st->archive || size == 0) return 0;
+	WasmPk3Archive *arch = st->archive;
+	if (st->pos >= arch->size) return 0;
+	if (st->pos + size > arch->size) {
+		size = arch->size - st->pos;
+	}
+
+	if (arch->cd_data && st->pos >= arch->cd_offset && (st->pos + size) <= (arch->cd_offset + arch->cd_size)) {
+		memcpy(buf, arch->cd_data + (st->pos - arch->cd_offset), size);
+		st->pos += size;
+		return size;
+	}
+
+	unsigned long hint = g_wasmPk3ReadHint;
+	g_wasmPk3ReadHint = 0;
+	unsigned long target_end = st->pos + size;
+	if (hint > 0) {
+		if (hint > 8 * 1024 * 1024) hint = 8 * 1024 * 1024;
+		if (st->pos + size + hint > target_end) {
+			target_end = st->pos + size + hint;
+		}
+		if (target_end > arch->size) {
+			target_end = arch->size;
+		}
+	}
+
+	unsigned long c_start = st->pos / WASM_PK3_CHUNK_SIZE;
+	unsigned long c_end = (target_end - 1) / WASM_PK3_CHUNK_SIZE;
+
+	for (unsigned long c = c_start; c <= c_end; c++) {
+		if (!arch->chunks[c] && wasm_js_has_cached_chunk(arch->name, (int)c)) {
+			unsigned long c_byte_start = c * WASM_PK3_CHUNK_SIZE;
+			unsigned long c_byte_end = c_byte_start + WASM_PK3_CHUNK_SIZE;
+			if (c_byte_end > arch->size) c_byte_end = arch->size;
+			unsigned long c_len = c_byte_end - c_byte_start;
+			arch->chunks[c] = (unsigned char *)malloc(c_len);
+			if (arch->chunks[c]) {
+				if (wasm_js_get_cached_chunk(arch->name, (int)c, arch->chunks[c], (int)c_len) <= 0) {
+					free(arch->chunks[c]);
+					arch->chunks[c] = NULL;
+				}
+			}
+		}
+	}
+
+	for (unsigned long c = c_start; c <= c_end; c++) {
+		if (!arch->chunks[c]) {
+			unsigned long miss_start = c;
+			unsigned long miss_end = c;
+			while (miss_end + 1 <= c_end && !arch->chunks[miss_end + 1]) {
+				miss_end++;
+			}
+			unsigned long byte_start = miss_start * WASM_PK3_CHUNK_SIZE;
+			unsigned long byte_end = (miss_end + 1) * WASM_PK3_CHUNK_SIZE;
+			if (byte_end > arch->size) byte_end = arch->size;
+			unsigned long span_len = byte_end - byte_start;
+			unsigned char *temp_buf = (unsigned char *)malloc(span_len);
+			if (!temp_buf) {
+				st->err = 1;
+				return 0;
+			}
+			int fetched = wasm_js_fetch_range(arch->name, (int)byte_start, (int)(byte_end - 1), temp_buf);
+			if (fetched <= 0) {
+				free(temp_buf);
+				st->err = 1;
+				return 0;
+			}
+			g_jkPk3BytesTransferred += fetched;
+			if ( JK_DemoIsPlaying() || g_jkPk3RangeRequests < 8 ) {
+				g_jkPk3RangeRequests += 1;
+			}
+
+			for (unsigned long mc = miss_start; mc <= miss_end; mc++) {
+				unsigned long c_byte_start = mc * WASM_PK3_CHUNK_SIZE;
+				unsigned long c_byte_end = c_byte_start + WASM_PK3_CHUNK_SIZE;
+				if (c_byte_end > arch->size) c_byte_end = arch->size;
+				unsigned long c_len = c_byte_end - c_byte_start;
+				arch->chunks[mc] = (unsigned char *)malloc(c_len);
+				if (arch->chunks[mc]) {
+					unsigned long off_in_temp = c_byte_start - byte_start;
+					if (off_in_temp + c_len <= (unsigned long)fetched) {
+						memcpy(arch->chunks[mc], temp_buf + off_in_temp, c_len);
+					} else if (off_in_temp < (unsigned long)fetched) {
+						memcpy(arch->chunks[mc], temp_buf + off_in_temp, (unsigned long)fetched - off_in_temp);
+					}
+				}
+			}
+			free(temp_buf);
+			c = miss_end;
+		}
+	}
+
+	unsigned char *out = (unsigned char *)buf;
+	unsigned long remaining = size;
+	while (remaining > 0) {
+		unsigned long c_idx = st->pos / WASM_PK3_CHUNK_SIZE;
+		unsigned long c_off = st->pos % WASM_PK3_CHUNK_SIZE;
+		unsigned long c_avail = WASM_PK3_CHUNK_SIZE - c_off;
+		if (st->pos + c_avail > arch->size) {
+			c_avail = arch->size - st->pos;
+		}
+		unsigned long to_copy = (remaining < c_avail) ? remaining : c_avail;
+		if (!arch->chunks[c_idx]) {
+			st->err = 1;
+			break;
+		}
+		memcpy(out, arch->chunks[c_idx] + c_off, to_copy);
+		out += to_copy;
+		st->pos += to_copy;
+		remaining -= to_copy;
+	}
+
+	return size - remaining;
+}
+
+static uLong ZCALLBACK wasm_pk3_write(voidpf opaque, voidpf stream, const void *buf, uLong size) {
+	(void)opaque; (void)stream; (void)buf; (void)size;
+	return 0;
+}
+
+static long ZCALLBACK wasm_pk3_tell(voidpf opaque, voidpf stream) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	return st ? (long)st->pos : -1;
+}
+
+static long ZCALLBACK wasm_pk3_seek(voidpf opaque, voidpf stream, uLong offset, int origin) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	if (!st || !st->archive) return -1;
+	long newPos = 0;
+	if (origin == ZLIB_FILEFUNC_SEEK_SET) newPos = (long)offset;
+	else if (origin == ZLIB_FILEFUNC_SEEK_CUR) newPos = (long)st->pos + (long)offset;
+	else if (origin == ZLIB_FILEFUNC_SEEK_END) newPos = (long)st->archive->size + (long)offset;
+	else return -1;
+	if (newPos < 0 || (unsigned long)newPos > st->archive->size) return -1;
+	st->pos = (unsigned long)newPos;
+	return 0;
+}
+
+static int ZCALLBACK wasm_pk3_close(voidpf opaque, voidpf stream) {
+	(void)opaque;
+	if (stream) free(stream);
+	return 0;
+}
+
+static int ZCALLBACK wasm_pk3_error(voidpf opaque, voidpf stream) {
+	(void)opaque;
+	WasmPk3Stream *st = (WasmPk3Stream *)stream;
+	return st ? st->err : 1;
+}
+
+static zlib_filefunc_def g_wasmPk3FileFunc = {
+	wasm_pk3_open,
+	wasm_pk3_read,
+	wasm_pk3_write,
+	wasm_pk3_tell,
+	wasm_pk3_seek,
+	wasm_pk3_close,
+	wasm_pk3_error,
+	NULL
+};
+#endif
+
+static unzFile FS_UnzOpen(const char *zipfile) {
+#ifdef __EMSCRIPTEN__
+	if (WasmPK3_FindArchive(zipfile)) {
+		return unzOpen2(zipfile, &g_wasmPk3FileFunc);
+	}
+#endif
+	return unzOpen(zipfile);
+}
+
+static void FS_EnsureZipEntryOpened(fileHandle_t f) {
+	if (fsh[f].zipFile == qtrue && !fsh[f].zipEntryOpened) {
+		unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
+#ifdef __EMSCRIPTEN__
+		unz_file_info fi;
+		if (unzGetCurrentFileInfo(fsh[f].handleFiles.file.z, &fi, NULL, 0, NULL, 0, NULL, 0) == UNZ_OK) {
+			g_wasmPk3ReadHint = fi.compressed_size + 256;
+		}
+#endif
+		unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+		fsh[f].zipEntryOpened = qtrue;
+	}
+}
 
 /*
 ==============
@@ -880,7 +1309,7 @@ int FS_SV_FOpenFileRead( const char *filename, fileHandle_t *fp ) {
 	bool clearSound = true;
 	if (Q_stristr(filename, ".rcon")) {
 		if (!rconOkay) {
-			*fp = NULL;
+			*fp = 0;
 			return 0;
 		}
 
@@ -1050,7 +1479,10 @@ void FS_FCloseFile( fileHandle_t f ) {
 	FS_AssertInitialised();
 
 	if (fsh[f].zipFile == qtrue) {
-		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
+		if (fsh[f].zipEntryOpened) {
+			unzCloseCurrentFile( fsh[f].handleFiles.file.z );
+			fsh[f].zipEntryOpened = qfalse;
+		}
 		if ( fsh[f].handleFiles.unique ) {
 			unzClose( fsh[f].handleFiles.file.z );
 		}
@@ -1080,6 +1512,13 @@ fileHandle_t FS_FOpenFileWrite( const char *filename, qboolean safe ) {
 	f = FS_HandleForFile();
 	fsh[f].zipFile = qfalse;
 
+#ifdef __EMSCRIPTEN__
+	// Keep transient recorded demos in MEMFS (/tmp/jkdemos) rather than /persist (IDBFS)
+	// so unflagged auto-demos never bloat or slow down config IDBFS syncs.
+	if ( !Q_stricmpn( filename, "demos/", 6 ) ) {
+		ospath = FS_BuildOSPath( "/tmp/jkdemos", fs_gamedir, filename );
+	} else
+#endif
 	ospath = FS_BuildOSPath( fs_homepath->string, fs_gamedir, filename );
 
 	if ( fs_debug->integer ) {
@@ -1638,7 +2077,7 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 
 						if ( uniqueFILE ) {
 							// open a new file on the pakfile
-							fsh[*file].handleFiles.file.z = unzOpen (pak->pakFilename);
+							fsh[*file].handleFiles.file.z = FS_UnzOpen (pak->pakFilename);
 							if (fsh[*file].handleFiles.file.z == NULL) {
 								Com_Error (ERR_FATAL, "Couldn't open %s", pak->pakFilename);
 							}
@@ -1647,28 +2086,19 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 						}
 						Q_strncpyz( fsh[*file].name, filename, sizeof( fsh[*file].name ) );
 						fsh[*file].zipFile = qtrue;
+						fsh[*file].zipFilePos = pakFile->pos;
+						fsh[*file].zipFileLen = pakFile->len;
 
+#ifdef __EMSCRIPTEN__
+						fsh[*file].zipEntryOpened = qfalse;
+#else
 						// set the file position in the zip file (also sets the current file info)
 						unzSetOffset(fsh[*file].handleFiles.file.z, pakFile->pos);
 
 						// open the file in the zip
 						unzOpenCurrentFile(fsh[*file].handleFiles.file.z);
-
-#if 0
-						zfi = (unz_s *)fsh[*file].handleFiles.file.z;
-						// in case the file was new
-						temp = zfi->filestream;
-						// set the file position in the zip file (also sets the current file info)
-						unzSetOffset(pak->handle, pakFile->pos);
-						// copy the file info into the unzip structure
-						Com_Memcpy( zfi, pak->handle, sizeof(unz_s) );
-						// we copy this back into the structure
-						zfi->filestream = temp;
-						// open the file in the zip
-						unzOpenCurrentFile( fsh[*file].handleFiles.file.z );
+						fsh[*file].zipEntryOpened = qtrue;
 #endif
-						fsh[*file].zipFilePos = pakFile->pos;
-						fsh[*file].zipFileLen = pakFile->len;
 
 						if ( fs_debug->integer ) {
 							Com_Printf( "FS_FOpenFileRead: %s (found in '%s')\n",
@@ -1711,14 +2141,22 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 
 				dir = search->dir;
 
-				if ( FS_ShouldBlockPBRAssets() && FS_CouldBePBRAsset( filename ) && FS_IsPBRAssetFile( search, filename ) ) {
-					continue;
-				}
-
 				netpath = FS_BuildOSPath( dir->path, dir->gamedir, filename );
 				fsh[*file].handleFiles.file.o = fopen (netpath, "rb");
 				if ( !fsh[*file].handleFiles.file.o ) {
 					continue;
+				}
+
+				if ( FS_ShouldBlockPBRAssets() && FS_CouldBePBRAsset( filename ) ) {
+					if ( FS_IsPBRAssetFile( search, filename ) ) {
+						fclose( fsh[*file].handleFiles.file.o );
+						fsh[*file].handleFiles.file.o = NULL;
+						continue;
+					}
+#ifdef _WIN32
+					// FS_IsPBRAssetFile calls FS_BuildOSPath (rotating static buffer); restore netpath
+					netpath = FS_BuildOSPath( dir->path, dir->gamedir, filename );
+#endif
 				}
 
 				if ( !FS_IsExt( filename, ".cfg", l ) &&		// for config files
@@ -1901,6 +2339,7 @@ int FS_Read( void *buffer, int len, fileHandle_t f ) {
 		}
 		return len;
 	} else {
+		FS_EnsureZipEntryOpened(f);
 		return unzReadCurrentFile(fsh[f].handleFiles.file.z, buffer, len);
 	}
 }
@@ -2021,12 +2460,16 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 				if ( remainder == currentPosition ) {
 					return offset;
 				}
-				unzSetOffset(fsh[f].handleFiles.file.z, fsh[f].zipFilePos);
-				unzOpenCurrentFile(fsh[f].handleFiles.file.z);
+				if ( fsh[f].zipEntryOpened ) {
+					unzCloseCurrentFile(fsh[f].handleFiles.file.z);
+					fsh[f].zipEntryOpened = qfalse;
+				}
+				FS_EnsureZipEntryOpened(f);
 				//fallthrough
 
 			case FS_SEEK_END:
 			case FS_SEEK_CUR:
+				FS_EnsureZipEntryOpened(f);
 				while( remainder > PK3_SEEK_BUFFER_SIZE ) {
 					FS_Read( buffer, PK3_SEEK_BUFFER_SIZE, f );
 					remainder -= PK3_SEEK_BUFFER_SIZE;
@@ -2144,7 +2587,8 @@ long FS_ReadFile( const char *qpath, void **buffer ) {
 	FS_AssertInitialised();
 
 	if ( !qpath || !qpath[0] ) {
-		Com_Error( ERR_FATAL, "FS_ReadFile with empty name\n" );
+		if ( buffer != NULL ) *buffer = NULL;
+		return -1;
 	}
 
 	buf = NULL;	// quiet compiler warning
@@ -2318,7 +2762,7 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 
 	fs_numHeaderLongs = 0;
 
-	uf = unzOpen(zipfile);
+	uf = FS_UnzOpen(zipfile);
 	err = unzGetGlobalInfo (uf,&gi);
 
 	if (err != UNZ_OK)
@@ -2395,11 +2839,24 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 	pack->checksum = LittleLong( pack->checksum );
 	pack->pure_checksum = LittleLong( pack->pure_checksum );
 
+#ifdef __EMSCRIPTEN__
+	pack->headerLongs = fs_headerLongs;
+	pack->numHeaderLongs = fs_numHeaderLongs;
+#else
 	Z_Free(fs_headerLongs);
+#endif
 
 	FS_TagPBRAssets( pack, buildBuffer, pack->numfiles );
 
 	pack->buildBuffer = buildBuffer;
+#ifdef __EMSCRIPTEN__
+	{
+		WasmPk3Archive *arch = WasmPK3_FindArchive( zipfile );
+		if ( arch ) {
+			arch->loadedPack = pack;
+		}
+	}
+#endif
 	return pack;
 }
 
@@ -2414,6 +2871,12 @@ Frees a pak structure and releases all associated resources
 void FS_FreePak(pack_t *thepak)
 {
 	unzClose(thepak->handle);
+#ifdef __EMSCRIPTEN__
+	if (thepak->headerLongs) {
+		Z_Free(thepak->headerLongs);
+		thepak->headerLongs = NULL;
+	}
+#endif
 	Z_Free(thepak->buildBuffer);
 	Z_Free(thepak);
 }
@@ -3496,6 +3959,11 @@ void FS_Shutdown( qboolean closemfp ) {
 	}
 
 	// free everything
+#ifdef __EMSCRIPTEN__
+	for ( i = 0; i < g_numWasmPk3Archives; i++ ) {
+		g_wasmPk3Archives[i].loadedPack = NULL;
+	}
+#endif
 	for ( p = fs_searchpaths ; p ; p = next ) {
 		next = p->next;
 
@@ -3545,6 +4013,9 @@ static const char *FilterFsGameString(const char *s) {
 //Ensiform - this is so wrong rww
 void FS_UpdateGamedir(void)
 {
+#ifdef __EMSCRIPTEN__
+	return;
+#endif
 	if (fs_forceGame->string[0] && Q_stricmp(fs_forceGame->string, "0")) {
 		if (CompareFsGameString(fs_gamedirvar->string, fs_forceGame->string)) {
 			static char lastOverridenGame[MAX_QPATH] = { 0 };
@@ -3634,6 +4105,541 @@ static void FS_ReorderPurePaks()
 
 	@param gameName Name of the default folder (i.e. always BASEGAME = "base" in OpenJK)
 */
+extern "C" int FS_GetLoadedPackCount( void ) {
+	int count = 0;
+	for ( searchpath_t *sp = fs_searchpaths; sp; sp = sp->next ) {
+		if ( sp->pack ) {
+			count++;
+		}
+	}
+	return count;
+}
+
+#ifdef __EMSCRIPTEN__
+static void WasmPK3_EnsureCentralDirLoaded( WasmPk3Archive *arch ) {
+	if ( !arch || arch->size == 0 ) {
+		return;
+	}
+	if ( !arch->chunks ) {
+		arch->num_chunks = (arch->size + WASM_PK3_CHUNK_SIZE - 1) / WASM_PK3_CHUNK_SIZE;
+		arch->chunks = (unsigned char **)calloc( arch->num_chunks, sizeof(unsigned char *) );
+	}
+	if ( !arch->cd_data && arch->cd_size > 0 ) {
+		arch->cd_data = (unsigned char *)malloc( arch->cd_size );
+		if ( arch->cd_data ) {
+			int cached = wasm_js_get_cached_cd( arch->name, (int)arch->cd_offset, (int)(arch->size - 1), arch->cd_data );
+			if ( cached > 0 ) {
+				g_jkPk3BytesTransferred += cached;
+				g_jkPk3RangeRequests += 1;
+			} else {
+				int fetched = wasm_js_fetch_range( arch->name, (int)arch->cd_offset, (int)(arch->size - 1), arch->cd_data );
+				if ( fetched > 0 ) {
+					g_jkPk3BytesTransferred += fetched;
+					g_jkPk3RangeRequests += 1;
+				}
+			}
+		}
+	}
+}
+
+static WasmPk3Archive *WasmPK3_RegisterManifestLine( char *line ) {
+	if ( !line || !line[0] ) {
+		return NULL;
+	}
+	// Parse 8 pipe-delimited fields: name|basename|checksum|size|cd_offset|cd_size|base_init|maps
+	char *fields[8];
+	int numFields = 0;
+	char *p = line;
+	while ( numFields < 8 ) {
+		fields[numFields++] = p;
+		char *bar = strchr( p, '|' );
+		if ( !bar ) break;
+		*bar = '\0';
+		p = bar + 1;
+	}
+	if ( numFields < 7 || !fields[0][0] ) {
+		return NULL;
+	}
+	unsigned long size = strtoul( fields[3], NULL, 10 );
+	unsigned long cd_offset = strtoul( fields[4], NULL, 10 );
+	if ( size == 0 ) {
+		return NULL;
+	}
+	int checksum = atoi( fields[2] );
+
+	WasmPk3Archive *arch = WasmPK3_FindArchive( fields[0] );
+	if ( arch ) {
+		if ( arch->size == size && arch->checksum == checksum ) {
+			if ( numFields >= 8 && fields[7] && fields[7][0] && !arch->maps[0] ) {
+				Q_strncpyz( arch->maps, fields[7], sizeof(arch->maps) );
+			}
+			return arch;
+		}
+		// Different version with same filename; clear cached central dir / chunks if unused
+		if ( arch->cd_data ) {
+			free( arch->cd_data );
+			arch->cd_data = NULL;
+		}
+		if ( arch->chunks ) {
+			for ( unsigned long c = 0; c < arch->num_chunks; c++ ) {
+				if ( arch->chunks[c] ) free( arch->chunks[c] );
+			}
+			free( arch->chunks );
+			arch->chunks = NULL;
+			arch->num_chunks = 0;
+		}
+		arch->loadedPack = NULL;
+	} else {
+		if ( g_numWasmPk3Archives >= MAX_WASM_PK3_ARCHIVES ) {
+			return NULL;
+		}
+		arch = &g_wasmPk3Archives[g_numWasmPk3Archives++];
+		Com_Memset( arch, 0, sizeof(*arch) );
+	}
+
+	Q_strncpyz( arch->name, fields[0], sizeof(arch->name) );
+	Q_strncpyz( arch->basename, fields[1], sizeof(arch->basename) );
+	arch->checksum = checksum;
+	arch->size = size;
+	unsigned long tail_offset = cd_offset;
+	if ( size - tail_offset < 2048 ) {
+		tail_offset = (size > 2048) ? (size - 2048) : 0;
+	}
+	arch->cd_offset = tail_offset;
+	arch->cd_size = size - tail_offset;
+	arch->base_init = (atoi( fields[6] ) != 0) ? qtrue : qfalse;
+	if ( numFields >= 8 && fields[7] ) {
+		Q_strncpyz( arch->maps, fields[7], sizeof(arch->maps) );
+	}
+	return arch;
+}
+
+static void WasmPK3_InitManifest( const char *gameName ) {
+	if ( !g_wasmPk3Initialized ) {
+		const int manifestBufSize = 524288;
+		char *manifestBuf = (char *)malloc( manifestBufSize );
+		if ( manifestBuf ) {
+			manifestBuf[0] = '\0';
+			int count = wasm_js_fetch_manifest( manifestBuf, manifestBufSize );
+			if ( count > 0 && manifestBuf[0] ) {
+				char *line = manifestBuf;
+				while ( line && *line && g_numWasmPk3Archives < MAX_WASM_PK3_ARCHIVES ) {
+					char *nextLine = strchr( line, '\n' );
+					if ( nextLine ) *nextLine++ = '\0';
+
+					WasmPk3Archive *arch = WasmPK3_RegisterManifestLine( line );
+					if ( arch && arch->base_init ) {
+						WasmPK3_EnsureCentralDirLoaded( arch );
+					}
+					line = nextLine;
+				}
+			}
+			free( manifestBuf );
+		}
+		g_wasmPk3Initialized = qtrue;
+	}
+
+	for ( int i = 0; i < g_numWasmPk3Archives; i++ ) {
+		if ( !g_wasmPk3Archives[i].base_init ) {
+			continue;
+		}
+		char *ospath = FS_BuildOSPath( fs_basepath->string, gameName, g_wasmPk3Archives[i].name );
+		FS_CreatePath( ospath );
+		FILE *fp = fopen( ospath, "rb" );
+		if ( !fp ) {
+			fp = fopen( ospath, "wb" );
+		}
+		if ( fp ) fclose( fp );
+	}
+}
+
+static qboolean WasmPK3_NextToken( const char **cursor, char *out, size_t outSize ) {
+	if ( !cursor || !*cursor || !out || outSize == 0 ) {
+		return qfalse;
+	}
+	const char *s = *cursor;
+	while ( *s && *s <= ' ' ) {
+		s++;
+	}
+	if ( !*s ) {
+		*cursor = s;
+		out[0] = '\0';
+		return qfalse;
+	}
+	size_t i = 0;
+	while ( *s && *s > ' ' ) {
+		if ( i + 1 < outSize ) {
+			out[i++] = *s;
+		}
+		s++;
+	}
+	out[i] = '\0';
+	*cursor = s;
+	return qtrue;
+}
+
+static void WasmPK3_ExtractCanonicalBase( const char *pakToken, char *outBase, size_t outSize ) {
+	if ( !outBase || outSize == 0 ) return;
+	outBase[0] = '\0';
+	if ( !pakToken || !pakToken[0] ) return;
+	const char *slash1 = strrchr( pakToken, '/' );
+	const char *slash2 = strrchr( pakToken, '\\' );
+	const char *leaf = pakToken;
+	if ( slash1 && slash2 ) leaf = (slash1 > slash2 ? slash1 : slash2) + 1;
+	else if ( slash1 ) leaf = slash1 + 1;
+	else if ( slash2 ) leaf = slash2 + 1;
+
+	Q_strncpyz( outBase, leaf, outSize );
+	Q_strlwr( outBase );
+	size_t len = strlen( outBase );
+	if ( len > 4 && !Q_stricmp( outBase + len - 4, ".pk3" ) ) {
+		outBase[len - 4] = '\0';
+	}
+}
+
+static qboolean WasmPK3_IsFileInMountedPacks( const char *filename ) {
+	if ( !filename || !filename[0] ) {
+		return qfalse;
+	}
+	for ( searchpath_t *search = fs_searchpaths; search; search = search->next ) {
+		if ( !search->pack ) continue;
+		long hash = FS_HashFileName( filename, search->pack->hashSize );
+		for ( fileInPack_t *pakFile = search->pack->hashTable[hash]; pakFile; pakFile = pakFile->next ) {
+			if ( !FS_FilenameCompare( pakFile->name, filename ) ) {
+				return qtrue;
+			}
+		}
+	}
+	return qfalse;
+}
+
+static qboolean WasmPK3_MapListContains( const char *mapsCsv, const char *targetMap ) {
+	if ( !mapsCsv || !mapsCsv[0] || !targetMap || !targetMap[0] ) {
+		return qfalse;
+	}
+	const char *p = mapsCsv;
+	size_t targetLen = strlen( targetMap );
+	while ( *p ) {
+		const char *comma = strchr( p, ',' );
+		size_t tokLen = comma ? (size_t)(comma - p) : strlen( p );
+		if ( tokLen == targetLen && !Q_stricmpn( p, targetMap, (int)tokLen ) ) {
+			return qtrue;
+		}
+		if ( !comma ) break;
+		p = comma + 1;
+	}
+	return qfalse;
+}
+
+static qboolean WasmPK3_MountArchive( WasmPk3Archive *arch ) {
+	if ( !arch ) {
+		return qfalse;
+	}
+	for ( searchpath_t *sp = fs_searchpaths; sp; sp = sp->next ) {
+		if ( sp->pack && (sp->pack == arch->loadedPack || !Q_stricmp( sp->pack->pakFilename, arch->name )) ) {
+			return qtrue;
+		}
+	}
+
+	WasmPK3_EnsureCentralDirLoaded( arch );
+	const char *gameDir = (fs_gamedir[0] ? fs_gamedir : BASEGAME);
+	char *ospath = FS_BuildOSPath( fs_basepath->string, gameDir, arch->name );
+	FS_CreatePath( ospath );
+	FILE *fp = fopen( ospath, "rb" );
+	if ( !fp ) {
+		fp = fopen( ospath, "wb" );
+	}
+	if ( fp ) fclose( fp );
+
+	if ( !arch->loadedPack ) {
+		char curpath[MAX_OSPATH];
+		Q_strncpyz( curpath, ospath, sizeof(curpath) );
+		char *sep = strrchr( curpath, PATH_SEP );
+		if ( sep ) *sep = '\0';
+		pack_t *pak = FS_LoadZipFile( ospath, arch->basename[0] ? arch->basename : arch->name );
+		if ( !pak ) {
+			return qfalse;
+		}
+		Q_strncpyz( pak->pakPathname, curpath, sizeof(pak->pakPathname) );
+		Q_strncpyz( pak->pakGamename, gameDir, sizeof(pak->pakGamename) );
+		arch->loadedPack = pak;
+	}
+
+	fs_packFiles += arch->loadedPack->numfiles;
+	searchpath_t *search = (searchpath_t *)Z_Malloc( sizeof(searchpath_t), TAG_FILESYS, qtrue );
+	search->pack = arch->loadedPack;
+	search->next = fs_searchpaths;
+	fs_searchpaths = search;
+	Com_Printf( "WasmPK3: mounted on-demand %s (checksum=%d)\n", arch->name, arch->checksum );
+	return qtrue;
+}
+
+static void WasmPK3_ResolveAndMountList( const char *sumsStr, const char *namesStr, const char *mapName, qboolean onlyMapCandidates ) {
+	const char *sumsCur = sumsStr ? sumsStr : "";
+	const char *namesCur = namesStr ? namesStr : "";
+	char sumTok[64];
+	char nameTok[MAX_ZPATH];
+	char cleanBase[128];
+	char bspPath[MAX_QPATH];
+	const char *leafMap = "";
+
+	bspPath[0] = '\0';
+	if ( mapName && mapName[0] ) {
+		Com_sprintf( bspPath, sizeof(bspPath), "maps/%s.bsp", mapName );
+		const char *slash = strrchr( mapName, '/' );
+		leafMap = slash ? (slash + 1) : mapName;
+		if ( onlyMapCandidates && WasmPK3_IsFileInMountedPacks( bspPath ) ) {
+			return;
+		}
+	}
+
+	while ( WasmPK3_NextToken( &sumsCur, sumTok, sizeof(sumTok) ) ) {
+		if ( onlyMapCandidates && bspPath[0] && WasmPK3_IsFileInMountedPacks( bspPath ) ) {
+			return;
+		}
+		if ( !WasmPK3_NextToken( &namesCur, nameTok, sizeof(nameTok) ) ) {
+			nameTok[0] = '\0';
+		}
+		int targetSum = atoi( sumTok );
+		WasmPK3_ExtractCanonicalBase( nameTok, cleanBase, sizeof(cleanBase) );
+
+		// Skip if checksum is already mounted (e.g. assets0..3.pk3)
+		qboolean alreadyMounted = qfalse;
+		for ( searchpath_t *sp = fs_searchpaths; sp; sp = sp->next ) {
+			if ( sp->pack && sp->pack->checksum == targetSum ) {
+				alreadyMounted = qtrue;
+				break;
+			}
+		}
+		if ( alreadyMounted ) {
+			continue;
+		}
+
+		// Priority 1: Match by exact 32-bit Quake 3 PK3 checksum
+		WasmPk3Archive *matched = NULL;
+		for ( int i = 0; i < g_numWasmPk3Archives; i++ ) {
+			if ( g_wasmPk3Archives[i].checksum == targetSum ) {
+				if ( !matched ) {
+					matched = &g_wasmPk3Archives[i];
+				}
+				if ( cleanBase[0] && !Q_stricmp( g_wasmPk3Archives[i].basename, cleanBase ) ) {
+					matched = &g_wasmPk3Archives[i];
+					break;
+				}
+			}
+		}
+
+		// Priority 2: Fallback to canonical basename match
+		if ( !matched && cleanBase[0] ) {
+			char primaryName[160];
+			Com_sprintf( primaryName, sizeof(primaryName), "%s.pk3", cleanBase );
+			for ( int i = 0; i < g_numWasmPk3Archives; i++ ) {
+				if ( !Q_stricmp( g_wasmPk3Archives[i].basename, cleanBase ) ) {
+					if ( !matched ) {
+						matched = &g_wasmPk3Archives[i];
+					}
+					if ( !Q_stricmp( g_wasmPk3Archives[i].name, primaryName ) ) {
+						matched = &g_wasmPk3Archives[i];
+						break;
+					}
+				}
+			}
+		}
+
+		if ( matched ) {
+			if ( onlyMapCandidates && mapName && mapName[0] ) {
+				if ( !WasmPK3_MapListContains( matched->maps, mapName ) &&
+				     !WasmPK3_MapListContains( matched->maps, leafMap ) &&
+				     Q_stricmp( matched->basename, leafMap ) ) {
+					continue;
+				}
+			}
+			WasmPK3_MountArchive( matched );
+		}
+	}
+
+	// Handle any remaining pakNames if namesStr had more tokens than sumsStr
+	while ( WasmPK3_NextToken( &namesCur, nameTok, sizeof(nameTok) ) ) {
+		if ( bspPath[0] && WasmPK3_IsFileInMountedPacks( bspPath ) ) {
+			return;
+		}
+		WasmPK3_ExtractCanonicalBase( nameTok, cleanBase, sizeof(cleanBase) );
+		if ( !cleanBase[0] ) continue;
+		WasmPk3Archive *matched = NULL;
+		char primaryName[160];
+		Com_sprintf( primaryName, sizeof(primaryName), "%s.pk3", cleanBase );
+		for ( int i = 0; i < g_numWasmPk3Archives; i++ ) {
+			if ( !Q_stricmp( g_wasmPk3Archives[i].basename, cleanBase ) ) {
+				if ( !matched ) matched = &g_wasmPk3Archives[i];
+				if ( !Q_stricmp( g_wasmPk3Archives[i].name, primaryName ) ) {
+					matched = &g_wasmPk3Archives[i];
+					break;
+				}
+			}
+		}
+		if ( matched ) {
+			if ( onlyMapCandidates && mapName && mapName[0] ) {
+				if ( !WasmPK3_MapListContains( matched->maps, mapName ) &&
+				     !WasmPK3_MapListContains( matched->maps, leafMap ) &&
+				     Q_stricmp( matched->basename, leafMap ) ) {
+					continue;
+				}
+			}
+			WasmPK3_MountArchive( matched );
+		}
+	}
+}
+
+static qboolean WasmPK3_ShouldSkipRemoteCandidate( const char *cleanBase ) {
+	if ( !cleanBase || !cleanBase[0] ) return qtrue;
+	if ( !Q_stricmpn( cleanBase, "assets", 6 ) ) return qtrue;
+	if ( !Q_stricmpn( cleanBase, "pug_map_pool", 12 ) ) return qtrue;
+	if ( !Q_stricmpn( cleanBase, "japro", 5 ) ) return qtrue;
+	if ( !Q_stricmpn( cleanBase, "base_enhanced", 13 ) ) return qtrue;
+	if ( !Q_stricmpn( cleanBase, "openjk", 6 ) ) return qtrue;
+	return qfalse;
+}
+
+static void WasmPK3_AddUniqueCandidate( char candidates[][128], int *count, int maxCount, const char *cleanBase ) {
+	if ( !cleanBase || !cleanBase[0] || *count >= maxCount ) return;
+	char pk3Name[128];
+	Com_sprintf( pk3Name, sizeof(pk3Name), "%s.pk3", cleanBase );
+	for ( int i = 0; i < *count; i++ ) {
+		if ( !Q_stricmp( candidates[i], pk3Name ) ) {
+			return;
+		}
+	}
+	Q_strncpyz( candidates[*count], pk3Name, sizeof(candidates[0]) );
+	(*count)++;
+}
+
+extern "C" void FS_WasmPrepareServerPaks(
+	const char *referencedSums,
+	const char *referencedNames,
+	const char *loadedSums,
+	const char *loadedNames,
+	const char *mapName,
+	const char *dlUrl,
+	const char *serverAddr
+) {
+	// 1. Unlink any custom (!base_init) pack searchpaths from previous map/demo while keeping loadedPack & chunks cached
+	searchpath_t **prev = &fs_searchpaths;
+	searchpath_t *cur = fs_searchpaths;
+	while ( cur ) {
+		if ( cur->pack ) {
+			WasmPk3Archive *arch = WasmPK3_FindArchive( cur->pack->pakFilename );
+			if ( arch && !arch->base_init ) {
+				searchpath_t *toFree = cur;
+				*prev = cur->next;
+				cur = cur->next;
+				if ( fs_packFiles >= toFree->pack->numfiles ) {
+					fs_packFiles -= toFree->pack->numfiles;
+				}
+				Z_Free( toFree );
+				continue;
+			}
+		}
+		prev = &cur->next;
+		cur = cur->next;
+	}
+
+	// 2. Mount referenced paks by Priority 1 (checksum) -> Priority 2 (basename)
+	if ( (referencedSums && referencedSums[0]) || (referencedNames && referencedNames[0]) ) {
+		WasmPK3_ResolveAndMountList( referencedSums, referencedNames, mapName, qfalse );
+	}
+	if ( (loadedSums && loadedSums[0]) || (loadedNames && loadedNames[0]) ) {
+		WasmPK3_ResolveAndMountList( loadedSums, loadedNames, mapName, (mapName && mapName[0]) ? qtrue : qfalse );
+	}
+
+	// 3. Priority 3: Local manifest map .bsp lookup fallback if maps/<mapName>.bsp is not yet in mounted searchpaths
+	if ( mapName && mapName[0] ) {
+		char bspPath[MAX_QPATH];
+		Com_sprintf( bspPath, sizeof(bspPath), "maps/%s.bsp", mapName );
+		const char *slash = strrchr( mapName, '/' );
+		const char *leafMap = slash ? (slash + 1) : mapName;
+
+		if ( !WasmPK3_IsFileInMountedPacks( bspPath ) ) {
+			for ( int i = 0; i < g_numWasmPk3Archives; i++ ) {
+				if ( WasmPK3_MapListContains( g_wasmPk3Archives[i].maps, mapName ) ||
+				     WasmPK3_MapListContains( g_wasmPk3Archives[i].maps, leafMap ) ||
+				     !Q_stricmp( g_wasmPk3Archives[i].basename, leafMap ) ) {
+					WasmPK3_MountArchive( &g_wasmPk3Archives[i] );
+					if ( WasmPK3_IsFileInMountedPacks( bspPath ) ) {
+						break;
+					}
+				}
+			}
+		}
+
+		// 4. Priority 4: Auto-download missing custom map PK3 via server FastDL proxy (/api/fetch-pk3)
+		if ( !WasmPK3_IsFileInMountedPacks( bspPath ) ) {
+			char candidates[6][128];
+			int numCandidates = 0;
+			char nameTok[MAX_ZPATH];
+			char cleanBase[128];
+
+			// 4a. Referenced pak matching leafMap first
+			if ( referencedNames && referencedNames[0] ) {
+				const char *curNames = referencedNames;
+				while ( WasmPK3_NextToken( &curNames, nameTok, sizeof(nameTok) ) ) {
+					WasmPK3_ExtractCanonicalBase( nameTok, cleanBase, sizeof(cleanBase) );
+					if ( !WasmPK3_ShouldSkipRemoteCandidate( cleanBase ) && !Q_stricmp( cleanBase, leafMap ) ) {
+						WasmPK3_AddUniqueCandidate( candidates, &numCandidates, 6, cleanBase );
+					}
+				}
+				// 4b. Any other non-assets referenced pak (matches jkclient cg_consolecmds.c logic)
+				curNames = referencedNames;
+				while ( WasmPK3_NextToken( &curNames, nameTok, sizeof(nameTok) ) ) {
+					WasmPK3_ExtractCanonicalBase( nameTok, cleanBase, sizeof(cleanBase) );
+					if ( !WasmPK3_ShouldSkipRemoteCandidate( cleanBase ) ) {
+						WasmPK3_AddUniqueCandidate( candidates, &numCandidates, 6, cleanBase );
+					}
+				}
+			}
+
+			// 4c. Fallback: <leafMap>.pk3 (for non-pure servers with empty sv_referencedPakNames)
+			char cleanLeaf[128];
+			WasmPK3_ExtractCanonicalBase( leafMap, cleanLeaf, sizeof(cleanLeaf) );
+			if ( !WasmPK3_ShouldSkipRemoteCandidate( cleanLeaf ) ) {
+				WasmPK3_AddUniqueCandidate( candidates, &numCandidates, 6, cleanLeaf );
+			}
+
+			const char *fallbackBase = Cvar_VariableString( "cl_wwwBaseUrl" );
+			if ( !fallbackBase || !fallbackBase[0] ) {
+				fallbackBase = "http://pug.jactf.com/mapdl.php/";
+			}
+			const char *effDlUrl = (dlUrl && dlUrl[0]) ? dlUrl : "";
+			const char *effServerAddr = (serverAddr && serverAddr[0]) ? serverAddr : "";
+
+			for ( int c = 0; c < numCandidates; c++ ) {
+				Com_Printf( "WasmPK3: %s missing locally; fetching %s (g_dlURL=%s)\n", bspPath, candidates[c], effDlUrl[0] ? effDlUrl : fallbackBase );
+				char lineBuf[2048];
+				lineBuf[0] = '\0';
+				if ( wasm_js_fetch_remote_pk3( candidates[c], effDlUrl, fallbackBase, effServerAddr, lineBuf, sizeof(lineBuf) ) && lineBuf[0] ) {
+					WasmPk3Archive *arch = WasmPK3_RegisterManifestLine( lineBuf );
+					if ( arch && WasmPK3_MountArchive( arch ) ) {
+						if ( WasmPK3_IsFileInMountedPacks( bspPath ) ) {
+							Com_Printf( "WasmPK3: fetched and mounted %s for %s\n", arch->name, bspPath );
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+extern "C" void FS_WasmPrepareDemoPaks(
+	const char *referencedSums,
+	const char *referencedNames,
+	const char *loadedSums,
+	const char *loadedNames,
+	const char *mapName
+) {
+	FS_WasmPrepareServerPaks( referencedSums, referencedNames, loadedSums, loadedNames, mapName, NULL, NULL );
+}
+#endif
+
 void FS_Startup( const char *gameName ) {
 	const char *homePath;
 	qboolean print = Cvar_VariableIntegerValue("com_printInfo") ? qtrue : qfalse;
@@ -3648,7 +4654,11 @@ void FS_Startup( const char *gameName ) {
 	fs_cdpath = Cvar_Get ("fs_cdpath", "", CVAR_INIT|CVAR_PROTECTED, "(Read Only) Location for development files" );
 	fs_basepath = Cvar_Get ("fs_basepath", Sys_DefaultInstallPath(), CVAR_INIT|CVAR_PROTECTED, "(Read Only) Location for game files" );
 	fs_basegame = Cvar_Get ("fs_basegame", "", CVAR_INIT );
+#ifdef __EMSCRIPTEN__
+	fs_portable = Cvar_Get ("fs_portable", "0", CVAR_INIT|CVAR_PROTECTED, "Disable fs_homepath and use only one folder for all game files" );
+#else
 	fs_portable = Cvar_Get ("fs_portable", "1", CVAR_INIT|CVAR_PROTECTED, "Disable fs_homepath and use only one folder for all game files" );
+#endif
 
 	if ( fs_portable->integer ) {
 		// portable install: keep everything (configs, saves, downloads, ...) in the
@@ -3666,6 +4676,10 @@ void FS_Startup( const char *gameName ) {
 	fs_pureBypass = Cvar_Get("fs_pureBypass", "1", CVAR_ARCHIVE, "Bypass pure server restriction");
 
 	fs_dirbeforepak = Cvar_Get("fs_dirbeforepak", "0", CVAR_INIT|CVAR_PROTECTED, "Prioritize directories before paks if not pure" );
+
+#ifdef __EMSCRIPTEN__
+	WasmPK3_InitManifest( gameName );
+#endif
 
 	// add search path elements in reverse priority order (lowest priority first)
 	if (fs_cdpath->string[0]) {
@@ -4257,6 +5271,33 @@ restart if necessary
 =================
 */
 qboolean FS_ConditionalRestart( int checksumFeed ) {
+#ifdef __EMSCRIPTEN__
+	fs_gamedirvar->modified = qfalse;
+	if ( checksumFeed != fs_checksumFeed ) {
+		fs_checksumFeed = checksumFeed;
+		for ( searchpath_t *sp = fs_searchpaths; sp; sp = sp->next ) {
+			if ( sp->pack && sp->pack->headerLongs && sp->pack->numHeaderLongs > 0 ) {
+				sp->pack->headerLongs[0] = LittleLong( fs_checksumFeed );
+				int pure = Com_BlockChecksum( sp->pack->headerLongs, sizeof(int) * sp->pack->numHeaderLongs );
+				sp->pack->pure_checksum = LittleLong( pure );
+			}
+		}
+		for ( int i = 0; i < g_numWasmPk3Archives; i++ ) {
+			pack_t *p = g_wasmPk3Archives[i].loadedPack;
+			if ( p && p->headerLongs && p->numHeaderLongs > 0 ) {
+				p->headerLongs[0] = LittleLong( fs_checksumFeed );
+				int pure = Com_BlockChecksum( p->headerLongs, sizeof(int) * p->numHeaderLongs );
+				p->pure_checksum = LittleLong( pure );
+			}
+		}
+	}
+	FS_ClearPakReferences( 0 );
+	fs_fakeChkSum = 0;
+	if ( fs_numServerPaks ) {
+		FS_ReorderPurePaks();
+	}
+	return qfalse;
+#endif
 	if( fs_gamedirvar->modified || checksumFeed != fs_checksumFeed ) {
 		FS_Restart( checksumFeed );
 		return qtrue;
@@ -4348,7 +5389,10 @@ int		FS_FOpenFileByMode( const char *qpath, fileHandle_t *f, fsMode_t mode ) {
 int		FS_FTell( fileHandle_t f ) {
 	int pos;
 	if (fsh[f].zipFile == qtrue) {
-		pos = unztell(fsh[f].handleFiles.file.z);
+		if (!fsh[f].zipEntryOpened) {
+			return 0;
+		}
+		pos = (int)unztell64(fsh[f].handleFiles.file.z);
 	} else {
 		pos = ftell(fsh[f].handleFiles.file.o);
 	}

@@ -534,6 +534,11 @@ void RB_CaptureScreenImage(void)
 	int y = glConfig.vidHeight/2;
 	int cX, cY;
 
+	if (glConfig.vidWidth < 16 || glConfig.vidHeight < 16)
+	{
+		return;
+	}
+
 	GL_Bind( tr.screenImage );
 	//using this method, we could pixel-filter the texture and all sorts of crazy stuff.
 	//but, it is slow as hell.
@@ -586,7 +591,11 @@ void RB_CaptureScreenImage(void)
 		cY = 0;
 	}
 
+#ifdef __EMSCRIPTEN__
+	qglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, cX, cY, radX, radY, 0);
+#else
 	qglCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16, cX, cY, radX, radY, 0);
+#endif
 }
 
 //yeah.. not really shadow-related.. but it's stencil-related. -rww
@@ -609,6 +618,10 @@ void RB_DistortionFill(void)
 	if (!tr_distortionPrePost)
 	{
 		RB_CaptureScreenImage();
+	}
+	else
+	{
+		GL_Bind( tr.screenImage );
 	}
 
 	qglEnable(GL_STENCIL_TEST);

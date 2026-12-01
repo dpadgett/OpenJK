@@ -178,3 +178,11 @@ build64rel
 
 # fetched ffmpeg (tools/ffmpeg/FetchFfmpeg.cmake)
 tools/ffmpeg/out/
+
+#############
+## Wasm / Build Dirs
+#############
+[Bb]uild*/
+cmake-build-*
+compile_commands.json
+__pycache__/
