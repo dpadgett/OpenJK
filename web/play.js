@@ -46,6 +46,10 @@
       lastSign: 0,
       triggeredCount: 0,
     },
+    keyboard: {
+      gameplayKeysOnly: false,
+      repeatDropped: 0,
+    },
     macDeaccel: {
       enabled: false, // initialized to detectMacPlatform() in loadInitialConfig unless overridden in prefs
       trackingNotch: 6, // 1..10 matching macOS System Settings -> Mouse (6 = 1.0 default)
@@ -371,6 +375,21 @@
     return false;
   }
 
+  function syncGameplayKeysOnly(activeLiveHint) {
+    if (!state.engineReady || state.uiMenuOpen || isModalOrConsoleOpen() || activeLiveHint === false) {
+      state.keyboard.gameplayKeysOnly = false;
+      return false;
+    }
+    const mod = window.Module;
+    if (!mod || typeof mod._JK_IsPointerLockWanted !== 'function') {
+      state.keyboard.gameplayKeysOnly = false;
+      return false;
+    }
+    const wanted = mod._JK_IsPointerLockWanted() === 1;
+    state.keyboard.gameplayKeysOnly = wanted;
+    return wanted;
+  }
+
   function shouldBlockSDLInput(ev) {
     if (!ev) return false;
     const type = ev.type || '';
@@ -502,17 +521,42 @@
           if (shouldBlockSDLInput(ev)) {
             return;
           }
-          if (state.pointerLocked && type === 'keydown') {
+          if (type === 'keydown') {
             const k = ev.code || '';
-            // Never preventDefault() on Space during keydown: browsers suppress
-            // keypress (which Emscripten SDL2 uses for SDL_TEXTINPUT -> SE_CHAR),
-            // breaking spaces in the in-game console and chat.
-            if (
-              k === 'Tab' ||
-              k.startsWith('Arrow') ||
-              /^F([1-9]|1[0-2])$/.test(k)
-            ) {
-              ev.preventDefault();
+            const inGameplay =
+              state.pointerLocked &&
+              state.keyboard.gameplayKeysOnly &&
+              !state.uiMenuOpen &&
+              !isModalOrConsoleOpen();
+            if (inGameplay) {
+              // Strictly in gameplay (keyCatcher == 0): drop OS key repeats in JS
+              // with zero Wasm re-entry while calling preventDefault() to suppress
+              // macOS Press-and-Hold and browser shortcuts on both NewMod & vanilla builds.
+              if (ev.repeat) {
+                ev.preventDefault();
+                state.keyboard.repeatDropped++;
+                return;
+              }
+              // Keys that can open in-game console, chat, or UI immediately clear
+              // the cached gameplay-only flag until the next rAF re-verifies keyCatcher == 0.
+              if (k === 'Backquote' || k === 'Escape' || k === 'KeyT' || k === 'KeyY' || k === 'Enter') {
+                state.keyboard.gameplayKeysOnly = false;
+              }
+              // Suppress macOS Press-and-Hold / browser defaults on gameplay keys
+              // (including Space/WASD) without affecting console or chat text entry.
+              if (k !== 'Backquote' && k !== 'Escape') {
+                ev.preventDefault();
+              }
+            } else if (state.pointerLocked) {
+              // Console/chat/UI is active (keyCatcher != 0): never preventDefault() on
+              // Space or printable keys so browsers still fire keypress -> SDL_TEXTINPUT -> SE_CHAR.
+              if (
+                k === 'Tab' ||
+                k.startsWith('Arrow') ||
+                /^F([1-9]|1[0-2])$/.test(k)
+              ) {
+                ev.preventDefault();
+              }
             }
           } else if (state.pointerLocked && type === 'keyup' && ev.code === 'Space') {
             // Prevent Space keyup from activating any focused button without affecting keypress.
@@ -967,6 +1011,9 @@
       state.pendingCommands.push(cmd);
       return;
     }
+    if (/\b(toggleconsole2?|messagemode\d?|togglemenu)\b/i.test(cmd)) {
+      state.keyboard.gameplayKeysOnly = false;
+    }
     callWasm('JK_DemoExecCommand', 'number', ['string'], [cmd]);
   }
 
@@ -1194,6 +1241,7 @@
     }
     simSched.lastRafOrigin = rafOrigin;
     simSched.activeLive = Boolean(activeLive);
+    syncGameplayKeysOnly(simSched.activeLive);
     const maxFps = Number.isFinite(targetMaxFps)
       ? Math.max(0, Math.min(333, Math.round(targetMaxFps)))
       : 0;
@@ -2415,9 +2463,11 @@
     document.body.classList.toggle('pointer-locked', locked);
     callWasm('JK_DemoSetInteractive', 'number', ['number'], [locked ? 1 : 0]);
     if (!locked) {
+      state.keyboard.gameplayKeysOnly = false;
       callWasm('JK_ClearKeyStates', null, [], []);
       updateHud();
     } else {
+      syncGameplayKeysOnly(true);
       updateResumeBanner();
     }
   }
@@ -2530,6 +2580,7 @@
     exitPointerLockSafe();
     const res = callWasm('JK_ToggleInGameMenu', 'number', [], []);
     updateHud();
+    syncGameplayKeysOnly();
     return res ? 1 : 0;
   }
 
@@ -2537,6 +2588,7 @@
     if (!state.engineReady || !state.uiMenuOpen) return 0;
     const res = callWasm('JK_UISendEscape', 'number', [], []);
     updateHud();
+    syncGameplayKeysOnly();
     return res ? 1 : 0;
   }
 
@@ -5901,7 +5953,7 @@
       noInitialRun: false,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-5' : '?v=live-mvp-12');
+        return '/' + path + (useNewmod ? '?v=live-newmod-6' : '?v=live-mvp-12');
       },
       preRun: [
         function () {
@@ -6014,7 +6066,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-5' : '/openjk.js?v=live-mvp-12';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-6' : '/openjk.js?v=live-mvp-12';
     script.async = true;
     document.body.appendChild(script);
   }
@@ -6069,6 +6121,7 @@
         frameMs: state.macDeaccel.frameMs,
       },
     }, state.desktopMouse),
+    getKeyboardStats: () => Object.assign({}, state.keyboard),
     setMacDeaccel: (opts) => {
       if (opts && typeof opts.enabled === 'boolean') state.macDeaccel.enabled = opts.enabled;
       if (opts && typeof opts.trackingNotch === 'number') {
