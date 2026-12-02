@@ -66,6 +66,7 @@ int				g_jkCamSimTicks = 0;
 extern "C" int JK_DemoSeekToMs( int targetOffsetMs );
 extern "C" const char *JK_DemoGetMapName( void );
 extern int com_frameTime;
+cvar_t *cl_wasmInstantKeys = NULL;
 
 #ifdef __EMSCRIPTEN__
 #ifdef OPENJK_WASM_NEWMOD
@@ -3492,9 +3493,11 @@ void CL_Init( void ) {
 	cl_wasmInterpMargin = Cvar_Get ("cl_wasmInterpMargin", "12", CVAR_ARCHIVE_ND, "Snapshot interpolation cushion in ms for WebTransport jitter (0-40)" );
 	cl_wasmSimHz = Cvar_Get ("cl_wasmSimHz", "0", CVAR_TEMP, "Measured decoupled simulation tick rate in Hz" );
 	cl_wasmSkipRenderCGame = Cvar_Get ("cl_wasmSkipRenderCGame", "1", CVAR_ARCHIVE, "Run CG_DRAW_ACTIVE_FRAME on non-VSync sim ticks while skipping WebGL rendering" );
+	cl_wasmInstantKeys = Cvar_Get ("cl_wasmInstantKeys", "1", CVAR_ARCHIVE, "Apply digital 1st-tick movement key response without sub-frame attenuation/carry-over" );
 #else
 	cl_skipMenu = Cvar_Get ("cl_skipMenu", "0", CVAR_ARCHIVE_ND, "Skip main menu load and boot directly into demo" );
 	ui_bypassMainMenuLoad = Cvar_Get ("ui_bypassMainMenuLoad", "0", CVAR_INTERNAL, "Bypass main menu UI load" );
+	cl_wasmInstantKeys = Cvar_Get ("cl_wasmInstantKeys", "0", CVAR_ARCHIVE, "Apply digital 1st-tick movement key response without sub-frame attenuation/carry-over" );
 #endif
 	cl_activeAction = Cvar_Get( "activeAction", "", CVAR_TEMP );
 	cl_keycatchLock = Cvar_Get( "cl_keycatchLock", "", CVAR_ROM | CVAR_INTERNAL );
@@ -5029,7 +5032,7 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetInputDebugJSON( void ) {
 		sizeof( s_inDebug ),
 		"{\"yaw\":%.5f,\"pitch\":%.5f,\"sens\":%.3f,\"mYaw\":%.5f,\"mPitch\":%.5f,"
 		"\"mFilter\":%d,\"cgameSens\":%.4f,\"cmdNum\":%d,\"frameMsec\":%u,"
-		"\"forward\":%d,\"right\":%d,\"up\":%d,\"buttons\":%d,\"cmdYaw\":%d}",
+		"\"forward\":%d,\"right\":%d,\"up\":%d,\"buttons\":%d,\"cmdYaw\":%d,\"instantKeys\":%d}",
 		cl.viewangles[YAW],
 		cl.viewangles[PITCH],
 		cl_sensitivity ? cl_sensitivity->value : 0.0f,
@@ -5043,7 +5046,8 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetInputDebugJSON( void ) {
 		(int)lastCmd.rightmove,
 		(int)lastCmd.upmove,
 		(int)lastCmd.buttons,
-		(int)lastCmd.angles[YAW]
+		(int)lastCmd.angles[YAW],
+		( cl_wasmInstantKeys && cl_wasmInstantKeys->integer ) ? 1 : 0
 	);
 	return s_inDebug;
 }
@@ -5332,6 +5336,7 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 	unsigned long long cgameRenderTicks = (unsigned long long)g_jkCGameRenderTicks;
 	double avgSkipCgameUs = g_jkAvgSkipCGameUs;
 	int skipRenderCGame = ( cl_wasmSkipRenderCGame && cl_wasmSkipRenderCGame->integer ) ? 1 : 0;
+	int instantKeys = ( cl_wasmInstantKeys && cl_wasmInstantKeys->integer ) ? 1 : 0;
 	int interpMargin = cl_wasmInterpMargin ? Com_Clampi( 0, 40, cl_wasmInterpMargin->integer ) : 12;
 	int demoRecId = clc.demorecording ? g_jkActiveDemoId : 0;
 	const char *demoRecNameSrc = clc.demorecording ? ( g_jkActiveDemoName[0] ? g_jkActiveDemoName : clc.demoName ) : "";
@@ -5346,6 +5351,7 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 	unsigned long long cgameRenderTicks = 0;
 	double avgSkipCgameUs = 0.0;
 	int skipRenderCGame = 0;
+	int instantKeys = ( cl_wasmInstantKeys && cl_wasmInstantKeys->integer ) ? 1 : 0;
 	int interpMargin = 12;
 	int demoRecId = 0;
 	const char *demoRecNameSrc = clc.demorecording ? clc.demoName : "";
@@ -5367,7 +5373,7 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 		"\"ping\":%d,\"serverPing\":%d,\"clientNum\":%d,\"serverTime\":%d,\"snapValid\":%d,"
 		"\"snapServerTime\":%d,\"serverTimeDelta\":%d,\"extrapolatedCount\":%d,\"cmdDupCount\":%d,"
 		"\"simHz\":%d,\"renderFps\":%d,\"renderHz\":%d,\"cgameHz\":%d,"
-		"\"cgameSkipTicks\":%llu,\"cgameRenderTicks\":%llu,\"avgSkipCgameUs\":%.1f,\"skipRenderCGame\":%d,"
+		"\"cgameSkipTicks\":%llu,\"cgameRenderTicks\":%llu,\"avgSkipCgameUs\":%.1f,\"skipRenderCGame\":%d,\"instantKeys\":%d,"
 		"\"comMaxfps\":%d,\"interpMargin\":%d,\"camSimTicks\":%d,"
 		"\"pure\":%d,\"keyCatcher\":%d,\"connectPacketCount\":%d,"
 		"\"serverMessage\":\"%s\",\"errorMessage\":\"%s\",\"frameCount\":%d,"
@@ -5395,6 +5401,7 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 		cgameRenderTicks,
 		avgSkipCgameUs,
 		skipRenderCGame,
+		instantKeys,
 		com_maxfps ? com_maxfps->integer : 125,
 		interpMargin,
 		g_jkCamSimTicks,

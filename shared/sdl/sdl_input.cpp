@@ -909,6 +909,13 @@ static void IN_ProcessEvents( void )
 		switch( e.type )
 		{
 			case SDL_KEYDOWN:
+#ifdef __EMSCRIPTEN__
+				// Drop OS key repeats during gameplay (keyCatcher == 0) while preserving
+				// repeats inside console, chat, and UI menus (e.g. holding Backspace/Arrows).
+				if ( e.key.repeat && Key_GetCatcher() == 0 ) {
+					break;
+				}
+#endif
 				key = IN_TranslateSDLToJKKey( &e.key.keysym, qtrue );
 				if ( key != A_NULL ) {
 #ifdef __EMSCRIPTEN__

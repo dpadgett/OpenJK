@@ -614,6 +614,7 @@ int  CL_DemoScan_WaitJob( int jobId, demoScanResultHeader_t *out, int tries );
 extern float cl_demoFxTimeFrac;
 void CL_DemoNoteGamestateParsed( void );
 void CL_ReadDemoMessage( void );
+extern	cvar_t	*cl_wasmInstantKeys;
 #ifdef __EMSCRIPTEN__
 void CL_StopRecordWithReason( const char *reason );
 void CL_WasmMouseDelta( float dx, float dy );
