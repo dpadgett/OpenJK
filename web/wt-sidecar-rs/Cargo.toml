@@ -1,0 +1,40 @@
+[package]
+name = "wt-sidecar-rs"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Rust WebTransport sidecar for OpenJK (drop-in replacement for web/wt_sidecar.py)"
+license = "GPL-2.0-only"
+
+[[bin]]
+name = "wt-sidecar-rs"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+dashmap = "6"
+hex = "0.4"
+ipnet = "2"
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+socket2 = { version = "0.6", features = ["all"] }
+time = { version = "0.3", features = ["formatting", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "fs"] }
+wtransport = { version = "0.7.2", default-features = false, features = ["quinn", "self-signed", "ring"] }
+x509-parser = "0.18"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

@@ -1,0 +1,6 @@
+/target/
+/wt-sidecar-rs
+.wt-dev-cert.pem
+.wt-dev-key.pem
+.wt-dev-cert-hash.json
+*.tmp.*
