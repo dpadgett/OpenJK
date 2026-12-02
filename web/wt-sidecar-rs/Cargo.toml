@@ -9,6 +9,11 @@ license = "GPL-2.0-only"
 name = "wt-sidecar-rs"
 path = "src/main.rs"
 
+[lib]
+name = "openjk_wt"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -16,8 +21,10 @@ clap = { version = "4", features = ["derive"] }
 dashmap = "6"
 hex = "0.4"
 ipnet = "2"
+libc = "0.2"
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "ring"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = { version = "1", features = ["std"] }
 serde = { version = "1", features = ["derive"] }
@@ -36,5 +43,4 @@ tempfile = "3"
 opt-level = 3
 lto = "thin"
 codegen-units = 1
-strip = true
-panic = "abort"
+strip = "debuginfo"

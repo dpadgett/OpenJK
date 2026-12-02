@@ -777,13 +777,14 @@ int main ( int argc, char* argv[] )
 	// Concatenate the command line for passing to Com_Init
 	for( i = 1; i < argc; i++ )
 	{
-		const bool containsSpaces = (strchr(argv[i], ' ') != NULL);
-		if (containsSpaces)
+		const bool needsQuotes = (strchr(argv[i], '"') == NULL) &&
+			(strchr(argv[i], ' ') != NULL || strstr(argv[i], "//") != NULL || strchr(argv[i], ';') != NULL);
+		if (needsQuotes)
 			Q_strcat( commandLine, sizeof( commandLine ), "\"" );
 
 		Q_strcat( commandLine, sizeof( commandLine ), argv[ i ] );
 
-		if (containsSpaces)
+		if (needsQuotes)
 			Q_strcat( commandLine, sizeof( commandLine ), "\"" );
 
 		Q_strcat( commandLine, sizeof( commandLine ), " " );

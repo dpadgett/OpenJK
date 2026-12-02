@@ -6,6 +6,16 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
+/// Check whether an optional HTTP `Origin` header matches an allowlist.
+/// Empty allowlist permits any origin (including missing Origin).
+pub fn is_origin_in_allowlist(allowed_origins: &[String], origin: Option<&str>) -> bool {
+    if allowed_origins.is_empty() {
+        return true;
+    }
+    let orig = origin.unwrap_or("");
+    allowed_origins.iter().any(|allowed| allowed == orig)
+}
+
 /// Convert IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to plain IPv4.
 #[inline]
 pub fn unwrap_ipv4_mapped(ip: IpAddr) -> IpAddr {
@@ -265,11 +275,7 @@ impl RoutingPolicy {
     }
 
     pub fn is_origin_allowed(&self, origin: Option<&str>) -> bool {
-        if self.allowed_origins.is_empty() {
-            return true;
-        }
-        let orig = origin.unwrap_or("");
-        self.allowed_origins.iter().any(|allowed| allowed == orig)
+        is_origin_in_allowlist(&self.allowed_origins, origin)
     }
 
     pub fn is_lan_client(&self, peer_ip: IpAddr) -> bool {

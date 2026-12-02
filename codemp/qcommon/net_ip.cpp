@@ -28,6 +28,10 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include <emscripten.h>
 #endif
 
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+#include "openjk_wt.h"
+#endif
+
 #ifdef _WIN32
 	#include <winsock.h>
 
@@ -100,6 +104,55 @@ static cvar_t	*net_ip;
 static cvar_t	*net_port;
 #ifndef __EMSCRIPTEN__
 static cvar_t	*net_wtProxyPort;
+#endif
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+static cvar_t	*net_wtEnable;
+static cvar_t	*net_wtCert;
+static cvar_t	*net_wtKey;
+static cvar_t	*net_wtDevCert;
+static cvar_t	*net_wtDevKey;
+static cvar_t	*net_wtDevHashFile;
+static cvar_t	*net_wtSanIps;
+static cvar_t	*net_wtSanDns;
+static cvar_t	*net_wtAllowOrigins;
+static cvar_t	*net_wtMaxSessions;
+
+static OpenJkWtHandle	*wt_handle = NULL;
+static SOCKET			wt_wake_fd = INVALID_SOCKET;
+
+static void NET_WTStatus_f( void ) {
+	if ( !wt_handle ) {
+		Com_Printf( "wt_status: disabled (net_wtEnable=%i)\n", net_wtEnable ? net_wtEnable->integer : 0 );
+		return;
+	}
+	OpenJkWtStats st;
+	memset( &st, 0, sizeof( st ) );
+	if ( openjk_wt_get_stats( wt_handle, &st ) != 0 ) {
+		Com_Printf( "wt_status: failed to query embedded WebTransport stats\n" );
+		return;
+	}
+	Com_Printf(
+		"wt_status: enabled single_socket=1 port=%u sessions=%u/%u max_dgram=%u cert_sha256=%s\n"
+		"  demux: oob=%llu jka=%llu quic=%llu\n"
+		"  wt: rx=%llu tx=%llu streams_in=%llu streams_out=%llu\n"
+		"  udp: tx=%llu dropped=%llu errors=%llu\n",
+		(unsigned)st.bound_port,
+		(unsigned)st.active_sessions,
+		(unsigned)st.max_sessions,
+		(unsigned)st.max_dgram,
+		st.cert_sha256_b64,
+		(unsigned long long)st.demux_oob,
+		(unsigned long long)st.demux_jka,
+		(unsigned long long)st.demux_quic,
+		(unsigned long long)st.wt_rx,
+		(unsigned long long)st.wt_tx,
+		(unsigned long long)st.wt_streams_in,
+		(unsigned long long)st.wt_streams_out,
+		(unsigned long long)st.udp_tx,
+		(unsigned long long)st.rx_dropped,
+		(unsigned long long)st.errors
+	);
+}
 #endif
 
 static cvar_t	*net_dropsim;
@@ -520,6 +573,23 @@ qboolean NET_GetPacket( netadr_t *net_from, msg_t *net_message, fd_set *fdr ) {
 	socklen_t fromlen;
 	struct sockaddr_in from;
 
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+	if ( wt_handle != NULL && wt_wake_fd != INVALID_SOCKET && FD_ISSET( wt_wake_fd, fdr ) ) {
+		uint8_t ip[4];
+		uint16_t hostPort = 0;
+		int n = openjk_wt_recv( wt_handle, ip, &hostPort, (uint8_t *)net_message->data, (size_t)net_message->maxsize );
+		if ( n > 0 ) {
+			memset( net_from, 0, sizeof( *net_from ) );
+			net_from->type = NA_IP;
+			memcpy( net_from->ip, ip, 4 );
+			net_from->port = htons( hostPort );
+			net_message->readcount = 0;
+			net_message->cursize = n;
+			return qtrue;
+		}
+	}
+#endif
+
 	if ( ip_socket != INVALID_SOCKET && FD_ISSET(ip_socket, fdr) ) {
 		fromlen = sizeof( from );
 #ifdef _DEBUG
@@ -639,6 +709,27 @@ void Sys_SendPacket( int length, const void *data, const netadr_t *to ) {
 		Com_Error( ERR_FATAL, "Sys_SendPacket: bad address type" );
 		return;
 	}
+
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+	if ( wt_handle != NULL ) {
+		if ( length <= 0 || !data ) {
+			return;
+		}
+		uint8_t destIp[4];
+		if ( to->type == NA_BROADCAST ) {
+			destIp[0] = 255;
+			destIp[1] = 255;
+			destIp[2] = 255;
+			destIp[3] = 255;
+		} else {
+			memcpy( destIp, to->ip, 4 );
+		}
+		if ( openjk_wt_send( wt_handle, destIp, ntohs( to->port ), (const uint8_t *)data, (size_t)length ) < 0 ) {
+			Com_Printf( "NET_SendPacket(embeddedWT): send failed\n" );
+		}
+		return;
+	}
+#endif
 
 	if ( wt_proxy_socket != INVALID_SOCKET && to->type == NA_IP ) {
 		wtPeer_t *peer = WT_FindPeer( to->ip, to->port );
@@ -1176,22 +1267,77 @@ void NET_OpenIP( void )
 	// a different net_port for each one
 
 	if ( net_enabled->integer & NET_ENABLEV4 ) {
-		for ( int i=0 ; i < 10 ; i++ ) {
-			ip_socket = NET_IPSocket( net_ip->string, port + i, &err );
-			if ( ip_socket != INVALID_SOCKET ) {
-				Cvar_SetValue( "net_port", port + i );
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+		if ( net_wtEnable && net_wtEnable->integer ) {
+			const char *bindIp = "0.0.0.0";
+			if ( net_ip && net_ip->string && net_ip->string[0] && Q_stricmp( net_ip->string, "localhost" ) ) {
+				bindIp = net_ip->string;
+			}
+			for ( int i = 0; i < 10; i++ ) {
+				int tryPort = ( port == PORT_ANY ) ? 0 : ( port + i );
+				OpenJkWtConfig cfg;
+				memset( &cfg, 0, sizeof( cfg ) );
+				cfg.bind_ip = bindIp;
+				cfg.port = (uint16_t)tryPort;
+				cfg.cert_path = net_wtCert ? net_wtCert->string : "";
+				cfg.key_path = net_wtKey ? net_wtKey->string : "";
+				cfg.dev_cert_path = net_wtDevCert ? net_wtDevCert->string : "";
+				cfg.dev_key_path = net_wtDevKey ? net_wtDevKey->string : "";
+				cfg.dev_hash_file = net_wtDevHashFile ? net_wtDevHashFile->string : "";
+				cfg.san_ips = net_wtSanIps ? net_wtSanIps->string : "";
+				cfg.san_dns = net_wtSanDns ? net_wtSanDns->string : "";
+				cfg.allow_origins = net_wtAllowOrigins ? net_wtAllowOrigins->string : "";
+				cfg.max_sessions = ( net_wtMaxSessions && net_wtMaxSessions->integer > 0 )
+					? (uint32_t)net_wtMaxSessions->integer
+					: 128u;
 
-				if ( net_socksEnabled->integer )
-					NET_OpenSocks( port + i );
-				break;
-			}
-			else {
-				if ( err == EAFNOSUPPORT )
+				char errBuf[512];
+				errBuf[0] = '\0';
+				Com_Printf( "Opening single-socket UDP + WebTransport server: %s:%i\n", bindIp, tryPort );
+				wt_handle = openjk_wt_start( &cfg, errBuf, sizeof( errBuf ) );
+				if ( wt_handle != NULL ) {
+					wt_wake_fd = openjk_wt_wake_fd( wt_handle );
+					OpenJkWtStats st;
+					memset( &st, 0, sizeof( st ) );
+					openjk_wt_get_stats( wt_handle, &st );
+					Cvar_SetValue( "net_port", st.bound_port );
+					Com_Printf(
+						"Embedded WebTransport active on %s:%u (single UDP socket, max_sessions=%u, cert_sha256=%s)\n",
+						bindIp,
+						(unsigned)st.bound_port,
+						(unsigned)st.max_sessions,
+						st.cert_sha256_b64
+					);
 					break;
+				}
+				Com_Printf( "WARNING: openjk_wt_start(%s:%i) failed: %s\n", bindIp, tryPort, errBuf );
+				if ( port == PORT_ANY || !strstr( errBuf, "in use" ) ) {
+					break;
+				}
 			}
+			if ( wt_handle == NULL ) {
+				Com_Printf( "WARNING: Couldn't start embedded single-socket WebTransport server.\n" );
+			}
+		} else
+#endif
+		{
+			for ( int i=0 ; i < 10 ; i++ ) {
+				ip_socket = NET_IPSocket( net_ip->string, port + i, &err );
+				if ( ip_socket != INVALID_SOCKET ) {
+					Cvar_SetValue( "net_port", port + i );
+
+					if ( net_socksEnabled->integer )
+						NET_OpenSocks( port + i );
+					break;
+				}
+				else {
+					if ( err == EAFNOSUPPORT )
+						break;
+				}
+			}
+			if ( ip_socket == INVALID_SOCKET )
+				Com_Printf( "WARNING: Couldn't bind to a v4 ip address.\n");
 		}
-		if ( ip_socket == INVALID_SOCKET )
-			Com_Printf( "WARNING: Couldn't bind to a v4 ip address.\n");
 	}
 
 	if ( net_wtProxyPort && net_wtProxyPort->integer > 0 && net_wtProxyPort->integer <= 65535 ) {
@@ -1230,6 +1376,47 @@ static qboolean NET_GetCvars( void ) {
 	net_wtProxyPort = Cvar_Get( "net_wtProxyPort", "0", CVAR_LATCH | CVAR_ARCHIVE_ND );
 	modified += net_wtProxyPort->modified;
 	net_wtProxyPort->modified = qfalse;
+#endif
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+	net_wtEnable = Cvar_Get( "net_wtEnable", "0", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtEnable->modified;
+	net_wtEnable->modified = qfalse;
+
+	net_wtCert = Cvar_Get( "net_wtCert", "", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtCert->modified;
+	net_wtCert->modified = qfalse;
+
+	net_wtKey = Cvar_Get( "net_wtKey", "", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtKey->modified;
+	net_wtKey->modified = qfalse;
+
+	net_wtDevCert = Cvar_Get( "net_wtDevCert", ".wt-dev-cert.pem", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtDevCert->modified;
+	net_wtDevCert->modified = qfalse;
+
+	net_wtDevKey = Cvar_Get( "net_wtDevKey", ".wt-dev-key.pem", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtDevKey->modified;
+	net_wtDevKey->modified = qfalse;
+
+	net_wtDevHashFile = Cvar_Get( "net_wtDevHashFile", ".wt-dev-cert-hash.json", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtDevHashFile->modified;
+	net_wtDevHashFile->modified = qfalse;
+
+	net_wtSanIps = Cvar_Get( "net_wtSanIps", "", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtSanIps->modified;
+	net_wtSanIps->modified = qfalse;
+
+	net_wtSanDns = Cvar_Get( "net_wtSanDns", "", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtSanDns->modified;
+	net_wtSanDns->modified = qfalse;
+
+	net_wtAllowOrigins = Cvar_Get( "net_wtAllowOrigins", "", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtAllowOrigins->modified;
+	net_wtAllowOrigins->modified = qfalse;
+
+	net_wtMaxSessions = Cvar_Get( "net_wtMaxSessions", "128", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtMaxSessions->modified;
+	net_wtMaxSessions->modified = qfalse;
 #endif
 
 	net_socksEnabled = Cvar_Get( "net_socksEnabled", "0", CVAR_LATCH | CVAR_ARCHIVE_ND );
@@ -1316,6 +1503,13 @@ void NET_Config( qboolean enableNetworking ) {
 		}
 		memset( wtPeers, 0, sizeof( wtPeers ) );
 #endif
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+		if ( wt_handle != NULL ) {
+			openjk_wt_stop( wt_handle );
+			wt_handle = NULL;
+			wt_wake_fd = INVALID_SOCKET;
+		}
+#endif
 	}
 
 	if ( start ) {
@@ -1344,6 +1538,9 @@ void NET_Init( void ) {
 	NET_Config( qtrue );
 
 	Cmd_AddCommand ("net_restart", NET_Restart_f, "Restart the networking sub-system" );
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+	Cmd_AddCommand ("wt_status", NET_WTStatus_f, "Show embedded single-socket WebTransport status and counters" );
+#endif
 }
 
 /*
@@ -1429,6 +1626,14 @@ void NET_Sleep( int msec ) {
 		}
 	}
 #endif
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+	if (wt_handle != NULL && wt_wake_fd != INVALID_SOCKET && wt_wake_fd < FD_SETSIZE) {
+		FD_SET(wt_wake_fd, &fdset);
+		if (wt_wake_fd > highestfd) {
+			highestfd = wt_wake_fd;
+		}
+	}
+#endif
 
 #ifdef _WIN32
 	if(highestfd == INVALID_SOCKET)
@@ -1445,10 +1650,19 @@ void NET_Sleep( int msec ) {
 
 	retval = select(highestfd + 1, &fdset, NULL, NULL, &timeout);
 
-	if(retval == SOCKET_ERROR)
-		Com_Printf("Warning: select() syscall failed: %s\n", NET_ErrorString());
-	else if(retval > 0)
+	if(retval == SOCKET_ERROR) {
+		if (socketError != EINTR) {
+			Com_Printf("Warning: select() syscall failed: %s\n", NET_ErrorString());
+		}
+	}
+	else if(retval > 0) {
+#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
+		if (wt_handle != NULL && wt_wake_fd != INVALID_SOCKET && FD_ISSET(wt_wake_fd, &fdset)) {
+			openjk_wt_clear_wake(wt_handle);
+		}
+#endif
 		NET_Event(&fdset);
+	}
 }
 
 /*

@@ -52,6 +52,7 @@ option(BuildJK2SPGame "Whether to create projects for the jk2 sp gamecode mod (j
 option(BuildJK2SPRdVanilla "Whether to create projects for the jk2 sp renderer (rdjosp-vanilla_x86.dll)" OFF)
 
 option(BuildTests "Whether to build automatic unit tests (requires Boost)" OFF)
+option(BuildDedWebTransport "Embed Rust single-socket WebTransport into openjkded" OFF)
 option(BuildWasmNewMod "Include statically recompiled NewMod cgamex86 legacy VM in Emscripten build" OFF)
 set(NEWMOD_RECOMP_DIR "/home/dan/OpenJK/newmod-recomp" CACHE PATH "Path to newmod-recomp directory containing recomp/full and shim/build/wasm")
 option(UseAddressSanitizer "Whether to enable runtime address sanitizer" OFF)

@@ -1,5 +1,6 @@
 /target/
 /wt-sidecar-rs
+/libopenjk_wt.a
 .wt-dev-cert.pem
 .wt-dev-key.pem
 .wt-dev-cert-hash.json

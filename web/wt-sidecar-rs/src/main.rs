@@ -1,19 +1,13 @@
-mod backend;
-mod cert;
-mod config;
-mod policy;
-mod session;
-
 use anyhow::{Context, Result};
-use backend::{create_tuned_std_udp_socket, DynamicSessionLimiter, EnvelopeBackend};
-use cert::{
+use clap::Parser;
+use openjk_wt::backend::{create_tuned_std_udp_socket, DynamicSessionLimiter, EnvelopeBackend};
+use openjk_wt::cert::{
     ensure_self_signed_ecdsa_cert, file_stat_sig, format_iso_utc, load_tls_server_config_from_pem,
 };
-use clap::Parser;
-use config::{parse_route_spec, parse_target_spec, CliArgs};
-use policy::{parse_lan_cidrs, RoutingPolicy};
+use openjk_wt::config::{parse_route_spec, parse_target_spec, CliArgs};
+use openjk_wt::policy::{parse_lan_cidrs, RoutingPolicy};
+use openjk_wt::session::{handle_incoming_session, SidecarState};
 use rustls::ServerConfig as TlsServerConfig;
-use session::{handle_incoming_session, SidecarState};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;

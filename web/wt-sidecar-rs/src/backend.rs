@@ -23,6 +23,13 @@ pub struct BrowserSink {
     pub streams_out: AtomicU64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserSendOutcome {
+    Datagram,
+    UniStream,
+    Dropped,
+}
+
 impl BrowserSink {
     pub fn new(conn: Arc<Connection>, uni_tx: mpsc::Sender<Vec<u8>>) -> Self {
         Self {
@@ -37,9 +44,9 @@ impl BrowserSink {
     /// - Attempts zero-alloc non-blocking QUIC datagram send when payload fits `max_datagram_size()`.
     /// - Cleanly falls back to a WebTransport unidirectional stream for oversized payloads.
     #[inline]
-    pub fn send_to_browser(&self, payload: &[u8]) {
+    pub fn send_to_browser(&self, payload: &[u8]) -> BrowserSendOutcome {
         if payload.is_empty() {
-            return;
+            return BrowserSendOutcome::Dropped;
         }
         self.packets_out.fetch_add(1, Ordering::Relaxed);
 
@@ -50,13 +57,13 @@ impl BrowserSink {
 
         if fits_dgram {
             match self.conn.send_datagram(payload) {
-                Ok(()) => return,
+                Ok(()) => return BrowserSendOutcome::Datagram,
                 Err(SendDatagramError::TooLarge | SendDatagramError::UnsupportedByPeer) => {
                     // Fall through to unidirectional stream fallback (e.g. PMTUD shrink race)
                 }
                 Err(_) => {
                     // Connection already closed or error
-                    return;
+                    return BrowserSendOutcome::Dropped;
                 }
             }
         }
@@ -65,6 +72,9 @@ impl BrowserSink {
         // enqueue to per-session unidirectional stream sender without blocking UDP RX loop.
         if self.uni_tx.try_send(payload.to_vec()).is_ok() {
             self.streams_out.fetch_add(1, Ordering::Relaxed);
+            BrowserSendOutcome::UniStream
+        } else {
+            BrowserSendOutcome::Dropped
         }
     }
 }

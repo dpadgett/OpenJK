@@ -352,6 +352,18 @@ pub fn load_tls_server_config_from_pem(cert_path: &Path, key_path: &Path) -> Res
     build_tls_server_config_from_der(certs, key)
 }
 
+/// Compute the DER SHA-256 base64 hash of the first (leaf) certificate in a PEM file.
+pub fn cert_sha256_base64_from_pem(cert_path: &Path) -> Result<String> {
+    let cert_bytes = fs::read(cert_path)
+        .with_context(|| format!("read cert file {}", cert_path.display()))?;
+    let leaf = CertificateDer::pem_slice_iter(&cert_bytes)
+        .next()
+        .ok_or_else(|| anyhow!("No PEM certificates found in {}", cert_path.display()))?
+        .with_context(|| format!("parse PEM certificate in {}", cert_path.display()))?;
+    let digest = Sha256::digest(leaf.as_ref());
+    Ok(BASE64.encode(digest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
