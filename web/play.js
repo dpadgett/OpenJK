@@ -6364,7 +6364,10 @@
     }
 
     try {
-      const resp = await fetch('/api/wt-config', { cache: 'no-store' });
+      const lanParam = (params.get('lan') || '').trim().toLowerCase();
+      const wtConfigPath =
+        lanParam === '1' || lanParam === 'true' ? '/api/wt-config?lan=1' : '/api/wt-config';
+      const resp = await fetch(wtConfigPath, { cache: 'no-store' });
       if (resp.ok) {
         const cfg = await resp.json();
         if (cfg.wtUrl) state.defaultWtConfig.wtUrl = cfg.wtUrl;

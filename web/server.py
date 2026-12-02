@@ -745,9 +745,24 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             public_wt_url = getattr(self.server, "wt_url", "https://127.0.0.1:4433/jk/29070")
             wt_lan_url = getattr(self.server, "wt_lan_url", "")
             wt_lan_net = getattr(self.server, "wt_lan_net", None)
+            wt_lan_explicit = bool(getattr(self.server, "wt_lan_explicit", False))
+            qs = urllib.parse.parse_qs(parsed.query)
+            lan_opt_in = (qs.get("lan", ["0"])[0] or "0").strip().lower() in ("1", "true", "yes")
+            req_host_raw = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").strip()
+            req_host_only = req_host_raw.split(",", 1)[0].strip()
+            if req_host_only.startswith("["):
+                req_host_only = req_host_only.split("]", 1)[0] + "]"
+            elif ":" in req_host_only:
+                req_host_only = req_host_only.rsplit(":", 1)[0]
+            host_is_private = _is_rfc1918_ipv4(_parse_ip_addr(req_host_only))
             client_ip = self._extract_verified_client_ip()
+            # Public origins (e.g. https://live.jactf.com) trigger Chrome's Local Network
+            # Access (LNA) block when opening WebTransport to an RFC1918 IP unless explicitly
+            # opted in (?lan=1 / --wt-lan-url) or served from a private LAN Host.
+            lan_allowed_for_origin = wt_lan_explicit or lan_opt_in or host_is_private
             use_lan_bypass = (
-                bool(wt_lan_url)
+                lan_allowed_for_origin
+                and bool(wt_lan_url)
                 and wt_lan_net is not None
                 and client_ip is not None
                 and _is_rfc1918_ipv4(client_ip)
@@ -1394,6 +1409,7 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         wt_url="https://127.0.0.1:4433/jk/29070",
         wt_lan_url="",
         wt_lan_net=None,
+        wt_lan_explicit=False,
         wt_server="127.0.0.1:29070",
         wt_hash_file="",
         wt_prober=None,
@@ -1407,6 +1423,7 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         self.wt_url = wt_url
         self.wt_lan_url = wt_lan_url
         self.wt_lan_net = wt_lan_net
+        self.wt_lan_explicit = bool(wt_lan_explicit)
         self.wt_server = wt_server
         self.wt_hash_file = wt_hash_file
         self.wt_prober = wt_prober
@@ -1678,6 +1695,7 @@ def main():
         wt_url=args.wt_url,
         wt_lan_url=wt_lan_url,
         wt_lan_net=wt_lan_net,
+        wt_lan_explicit=bool((args.wt_lan_url or "").strip()),
         wt_server=args.wt_server,
         wt_hash_file=args.wt_hash_file,
         wt_prober=wt_prober,
