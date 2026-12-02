@@ -39,6 +39,79 @@ CORE_PK3_NAMES = ["assets0.pk3", "assets1.pk3", "assets2.pk3", "assets3.pk3", "c
 OPTIONAL_MOD_PK3_NAMES = ["newmod.pk3", "assetsNewmod.pk3"]
 NEWMOD_INIT_NAMES = {"newmod.pk3", "assetsnewmod.pk3"}
 
+_RFC1918_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_DOCKER_BRIDGE_NET = ipaddress.ip_network("172.16.0.0/12")
+
+
+def _parse_ip_addr(raw: str):
+    s = (raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    try:
+        ip_obj = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
+def _is_rfc1918_ipv4(ip_obj) -> bool:
+    return isinstance(ip_obj, ipaddress.IPv4Address) and any(ip_obj in net for net in _RFC1918_NETS)
+
+
+def _is_trusted_reverse_proxy(ip_obj) -> bool:
+    if ip_obj is None:
+        return False
+    if ip_obj.is_loopback:
+        return True
+    return isinstance(ip_obj, ipaddress.IPv4Address) and (ip_obj in _DOCKER_BRIDGE_NET)
+
+
+def _replace_url_host(url: str, new_host: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    port = parsed.port
+    host_fmt = f"[{new_host}]" if (":" in new_host and not new_host.startswith("[")) else new_host
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+
+
+def _derive_wt_lan_config(
+    wt_url: str, explicit_wt_lan_url: str = "", extra_allow: Optional[List[str]] = None
+) -> Tuple[str, Optional[ipaddress.IPv4Network]]:
+    """Derive a safe RFC1918 LAN WebTransport URL + /24 match subnet for hairpin bypass."""
+    explicit = (explicit_wt_lan_url or "").strip()
+    if explicit:
+        parsed = urllib.parse.urlsplit(explicit)
+        host_ip = _parse_ip_addr(parsed.hostname or "")
+        if _is_rfc1918_ipv4(host_ip):
+            return explicit, ipaddress.ip_network(f"{host_ip}/24", strict=False)
+        return "", None
+
+    if not wt_url:
+        return "", None
+    base_parsed = urllib.parse.urlsplit(wt_url)
+    base_host = (base_parsed.hostname or "").strip().lower()
+    if not base_host or base_host == "localhost":
+        return "", None
+    base_ip = _parse_ip_addr(base_host)
+    if base_ip is not None and (base_ip.is_loopback or _is_rfc1918_ipv4(base_ip)):
+        return "", None
+
+    for candidate in extra_allow or ():
+        cand_ip = _parse_ip_addr(candidate)
+        if _is_rfc1918_ipv4(cand_ip):
+            lan_url = _replace_url_host(wt_url, str(cand_ip))
+            lan_net = ipaddress.ip_network(f"{cand_ip}/24", strict=False)
+            return lan_url, lan_net
+    return "", None
+
 
 class MetricsStore:
     def __init__(self):
@@ -553,6 +626,36 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
+    def _extract_verified_client_ip(self):
+        """Return verified client IP, failing closed on spoofed/ambiguous forwarded headers."""
+        peer_raw = self.client_address[0] if self.client_address else ""
+        peer_ip = _parse_ip_addr(peer_raw)
+        if peer_ip is None:
+            return None
+
+        xff_raw = (self.headers.get("X-Forwarded-For") or "").strip()
+        xri_raw = (self.headers.get("X-Real-IP") or "").strip()
+        if _is_trusted_reverse_proxy(peer_ip) and (xff_raw or xri_raw):
+            xff_ip = None
+            if xff_raw:
+                # Reverse proxy appends $remote_addr to the RIGHT end; never trust leftmost client values.
+                parts = [p.strip() for p in xff_raw.split(",") if p.strip()]
+                if not parts:
+                    return None
+                xff_ip = _parse_ip_addr(parts[-1])
+                if xff_ip is None:
+                    return None
+            xri_ip = None
+            if xri_raw:
+                xri_ip = _parse_ip_addr(xri_raw)
+                if xri_ip is None:
+                    return None
+            if xff_ip is not None and xri_ip is not None and xff_ip != xri_ip:
+                return None
+            return xff_ip if xff_ip is not None else xri_ip
+
+        return peer_ip
+
     def _send_cors_and_common_headers(self):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
@@ -639,16 +742,28 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
                         cert_hash = json.load(hf).get("sha256_base64", "")
                 except Exception:
                     cert_hash = ""
-            self._send_json(
-                200,
-                {
-                    "wtUrl": getattr(self.server, "wt_url", "https://127.0.0.1:4433/jk/29070"),
-                    "serverAddr": getattr(self.server, "wt_server", "127.0.0.1:29070"),
-                    "certHashBase64": cert_hash,
-                    "probeAvailable": getattr(self.server, "wt_prober", None) is not None,
-                },
-                head_only=head_only,
+            public_wt_url = getattr(self.server, "wt_url", "https://127.0.0.1:4433/jk/29070")
+            wt_lan_url = getattr(self.server, "wt_lan_url", "")
+            wt_lan_net = getattr(self.server, "wt_lan_net", None)
+            client_ip = self._extract_verified_client_ip()
+            use_lan_bypass = (
+                bool(wt_lan_url)
+                and wt_lan_net is not None
+                and client_ip is not None
+                and _is_rfc1918_ipv4(client_ip)
+                and (client_ip in wt_lan_net)
+                and wt_lan_url != public_wt_url
             )
+            payload = {
+                "wtUrl": wt_lan_url if use_lan_bypass else public_wt_url,
+                "serverAddr": getattr(self.server, "wt_server", "127.0.0.1:29070"),
+                "certHashBase64": cert_hash,
+                "probeAvailable": getattr(self.server, "wt_prober", None) is not None,
+            }
+            if use_lan_bypass:
+                payload["wtUrlFallback"] = public_wt_url
+                payload["lanBypass"] = True
+            self._send_json(200, payload, head_only=head_only)
             return
 
         if path == "/api/servers":
@@ -811,6 +926,7 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             "/play": ("play.html", "text/html; charset=utf-8"),
             "/play.html": ("play.html", "text/html; charset=utf-8"),
             "/play.js": ("play.js", "application/javascript; charset=utf-8"),
+            "/wt_worker.js": ("wt_worker.js", "application/javascript; charset=utf-8"),
             "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
             "/player.js": ("player.js", "application/javascript; charset=utf-8"),
             "/openjk.js": ("openjk.js", "application/javascript; charset=utf-8"),
@@ -1276,6 +1392,8 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         pk3_dirs,
         demo_dirs,
         wt_url="https://127.0.0.1:4433/jk/29070",
+        wt_lan_url="",
+        wt_lan_net=None,
         wt_server="127.0.0.1:29070",
         wt_hash_file="",
         wt_prober=None,
@@ -1287,6 +1405,8 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         self.pk3_dirs = list(pk3_dirs)
         self.demo_dirs = demo_dirs
         self.wt_url = wt_url
+        self.wt_lan_url = wt_lan_url
+        self.wt_lan_net = wt_lan_net
         self.wt_server = wt_server
         self.wt_hash_file = wt_hash_file
         self.wt_prober = wt_prober
@@ -1480,6 +1600,11 @@ def main():
     )
     parser.add_argument("--demos-dir", default="", help="Additional .dm_26 directory")
     parser.add_argument("--wt-url", default="https://127.0.0.1:4433/jk/29070", help="Default WebTransport URL")
+    parser.add_argument(
+        "--wt-lan-url",
+        default="",
+        help="Optional RFC1918 LAN WebTransport URL returned to verified LAN clients (auto-derived from --wt-probe-also-allow if omitted)",
+    )
     parser.add_argument("--wt-server", default="127.0.0.1:29070", help="Default target JKA server address")
     parser.add_argument(
         "--wt-hash-file",
@@ -1538,6 +1663,12 @@ def main():
             timeout=args.wt_probe_timeout,
         )
 
+    wt_lan_url, wt_lan_net = _derive_wt_lan_config(
+        args.wt_url,
+        explicit_wt_lan_url=args.wt_lan_url,
+        extra_allow=args.wt_probe_also_allow or [],
+    )
+
     httpd = OpenJKHTTPServer(
         (args.host, args.port),
         OpenJKRequestHandler,
@@ -1545,6 +1676,8 @@ def main():
         pk3_dirs=pk3_dirs,
         demo_dirs=demo_dirs,
         wt_url=args.wt_url,
+        wt_lan_url=wt_lan_url,
+        wt_lan_net=wt_lan_net,
         wt_server=args.wt_server,
         wt_hash_file=args.wt_hash_file,
         wt_prober=wt_prober,

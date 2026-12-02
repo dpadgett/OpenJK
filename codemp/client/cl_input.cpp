@@ -26,6 +26,9 @@ along with this program; if not, see <http://www.gnu.org/licenses/>.
 #include "client.h"
 #include "cl_cgameapi.h"
 #include "cl_uiapi.h"
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #ifndef _WIN32
 #include <cmath>
 #endif
@@ -1543,8 +1546,10 @@ getting more delta compression will reduce total bandwidth.
 =================
 */
 qboolean CL_ReadyToSendPacket( void ) {
+#ifndef __EMSCRIPTEN__
 	int		oldPacketNum;
 	int		delta;
+#endif
 
 	// don't send anything if playing back a demo
 	if ( clc.demoplaying || cls.state == CA_CINEMATIC ) {
@@ -1583,27 +1588,55 @@ qboolean CL_ReadyToSendPacket( void ) {
 	else if ( cl_maxpackets->integer > 1000 ) {
 		Cvar_Set( "cl_maxpackets", "1000" );
 	}
-	oldPacketNum = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
-	delta = cls.realtime -  cl.outPackets[ oldPacketNum ].p_realtime;
-	{
-		int minDelta = 1000 / cl_maxpackets->integer;
 #ifdef __EMSCRIPTEN__
-		// Allow 1ms browser timer quantization tolerance so 120-125Hz sub-ticks
-		// at ~7.8-8.3ms never skip a packet and drop cl_maxpackets 125 to 60pps.
-		if ( minDelta >= 4 ) {
-			minDelta -= 1;
+	{
+		// Fractional leaky-bucket pacer so cl_maxpackets 100/125 delivers true
+		// ~100/125 pps at 120 Hz ProMotion / 125 Hz sim-ticks instead of
+		// integer-aliasing down to 60-75 pps, while strictly staying <= cl_maxpackets.
+		static double s_lastPaceMs = 0.0;
+		static double s_pktCredit = 1.0;
+		static int s_lastMaxPackets = 0;
+		static connstate_t s_lastPaceState = CA_UNINITIALIZED;
+		const int maxPkt = cl_maxpackets->integer;
+		const double nowMs = emscripten_get_now();
+
+		if ( s_lastPaceMs <= 0.0 || nowMs < s_lastPaceMs ||
+		     ( nowMs - s_lastPaceMs ) > 250.0 ||
+		     maxPkt != s_lastMaxPackets ||
+		     cls.state != s_lastPaceState ) {
+			s_lastPaceMs = nowMs;
+			s_pktCredit = 1.0;
+			s_lastMaxPackets = maxPkt;
+			s_lastPaceState = cls.state;
+		} else {
+			const double dtMs = nowMs - s_lastPaceMs;
+			s_lastPaceMs = nowMs;
+			s_pktCredit += dtMs * ( (double)maxPkt / 1000.0 );
 		}
-#endif
-		if ( delta < minDelta ) {
+
+		if ( s_pktCredit < 1.0 - 1e-6 ) {
 			// the accumulated commands will go out in the next packet
 			return qfalse;
 		}
+		s_pktCredit -= 1.0;
+		if ( s_pktCredit > 2.0 ) {
+			s_pktCredit = 2.0;
+		} else if ( s_pktCredit < 0.0 ) {
+			s_pktCredit = 0.0;
+		}
+		g_jkHasFreshInput = qfalse;
+		return qtrue;
 	}
-#ifdef __EMSCRIPTEN__
-	g_jkHasFreshInput = qfalse;
-#endif
+#else
+	oldPacketNum = (clc.netchan.outgoingSequence - 1) & PACKET_MASK;
+	delta = cls.realtime -  cl.outPackets[ oldPacketNum ].p_realtime;
+	if ( delta < 1000 / cl_maxpackets->integer ) {
+		// the accumulated commands will go out in the next packet
+		return qfalse;
+	}
 
 	return qtrue;
+#endif
 }
 
 /*

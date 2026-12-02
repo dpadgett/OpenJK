@@ -62,6 +62,8 @@
     },
     defaultWtConfig: {
       wtUrl: 'https://127.0.0.1:4433/jk/29070',
+      wtUrlFallback: '',
+      lanBypass: false,
       serverAddr: '127.0.0.1:29070',
     },
     lastConnState: 0,
@@ -126,6 +128,14 @@
     },
     net: {
       transport: null,
+      worker: null,
+      workerSessionId: 0,
+      usingWorker: false,
+      workerUnsupported: false,
+      maxDatagramSize: 1150,
+      hwmApplied: false,
+      lanBypassActive: false,
+      lanFallbackUsed: false,
       ready: false,
       connecting: false,
       wtUrl: '',
@@ -1036,6 +1046,9 @@
         ptr,
         len
       );
+      if (ok) {
+        onInboundPacketPushed(performance.now());
+      }
       return Boolean(ok);
     } finally {
       mod._free(ptr);
@@ -1046,7 +1059,9 @@
     const raw = callWasm('JK_GetLiveStatusJSON', 'string', [], []);
     if (raw) {
       try {
-        return JSON.parse(raw);
+        const parsed = JSON.parse(raw);
+        parsed.wtWorker = Boolean(state.net.usingWorker);
+        return parsed;
       } catch (_) {}
     }
     return {
@@ -1064,6 +1079,7 @@
       serverMessage: '',
       errorMessage: '',
       frameCount: 0,
+      wtWorker: Boolean(state.net.usingWorker),
     };
   }
 
@@ -1106,16 +1122,54 @@
     return { host, port, ipTuple, canonical: `${host}:${port}` };
   }
 
+  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-1';
+
+  function applyDatagramTuning(tr) {
+    let hwmApplied = false;
+    const dg = tr && tr.datagrams;
+    if (!dg) return false;
+    try {
+      dg.outgoingHighWaterMark = 32;
+      hwmApplied = true;
+    } catch (_) {}
+    try {
+      dg.incomingHighWaterMark = 32;
+    } catch (_) {}
+    try {
+      dg.outgoingMaxAge = 100;
+    } catch (_) {}
+    try {
+      dg.incomingMaxAge = 100;
+    } catch (_) {}
+    return hwmApplied;
+  }
+
   async function closeTransport() {
     cancelSimSubTicks();
     simSched.activeLive = false;
     simSched.subdivisions = 1;
+    simSched.rxPacketsSinceTick = 0;
+    simSched.firstPendingRxTs = 0;
     const tr = state.net.transport;
+    const worker = state.net.worker;
+    const prevSid = state.net.workerSessionId;
+    state.net.workerSessionId = prevSid + 1;
     state.net.transport = null;
+    state.net.worker = null;
+    state.net.usingWorker = false;
+    state.net.hwmApplied = false;
     state.net.ready = false;
     state.net.connecting = false;
     state.net.writer = null;
     state.net.outboundQueue = [];
+    if (worker) {
+      try {
+        worker.postMessage({ type: 'close', id: prevSid });
+      } catch (_) {}
+      try {
+        worker.terminate();
+      } catch (_) {}
+    }
     if (tr) {
       try {
         tr.close();
@@ -1124,14 +1178,36 @@
   }
 
   function sendPayloadOverTransport(bytes) {
-    const tr = state.net.transport;
-    if (!tr || !state.net.ready) {
+    if (!bytes || bytes.byteLength === 0) return;
+    if (!state.net.ready || (!state.net.usingWorker && !state.net.transport)) {
       if (state.net.connecting && state.net.outboundQueue.length < 64) {
         state.net.outboundQueue.push(bytes);
       }
       return;
     }
-    const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
+    if (state.net.usingWorker && state.net.worker) {
+      const len = bytes.byteLength;
+      const maxDgram = state.net.maxDatagramSize || 1150;
+      if (len <= maxDgram) {
+        state.net.packetsSent++;
+        state.net.bytesSent += len;
+      }
+      const ab =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? bytes.buffer
+          : bytes.slice().buffer;
+      try {
+        state.net.worker.postMessage(
+          { type: 'send', id: state.net.workerSessionId, buf: ab },
+          [ab]
+        );
+      } catch (err) {
+        state.net.lastError = String(err && err.message ? err.message : err);
+      }
+      return;
+    }
+    const tr = state.net.transport;
+    const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || state.net.maxDatagramSize || 1150;
     if (bytes.byteLength <= maxDgram && state.net.writer) {
       try {
         // Call writer.write synchronously so Chromium hands the datagram to the
@@ -1173,6 +1249,14 @@
     mcGen: 0,
     mcCallback: null,
     lastRafOrigin: 0,
+    lastTickTs: 0,
+    nextRafTs: 0,
+    stepDeadlineTs: 0,
+    minGuardMs: 3,
+    isVsyncLocked: true,
+    curSkipCount: 0,
+    nextStepIdx: 0,
+    resumeScheduleFn: null,
     rafDtRing: [],
     rafDtIdx: 0,
     rafPeriodMs: 16.67,
@@ -1184,6 +1268,13 @@
     ticksRun: 0,
     ticksSkipped: 0,
     ticksCpuCapped: 0,
+    rxEarlyEnabled: true,
+    rxEarlyPending: false,
+    rxEarlyTicks: 0,
+    rxPacketsSinceTick: 0,
+    firstPendingRxTs: 0,
+    rxDwellMs: 0,
+    rxDwellSamples: 0,
   };
 
   let simImmediateChannel = null;
@@ -1197,12 +1288,114 @@
     };
   }
 
+  function recordRxDwell(tickStartTs) {
+    if (simSched.rxPacketsSinceTick > 0 && simSched.firstPendingRxTs > 0) {
+      const dwell = Math.max(0, tickStartTs - simSched.firstPendingRxTs);
+      simSched.rxDwellMs =
+        simSched.rxDwellSamples === 0 ? dwell : simSched.rxDwellMs * 0.85 + dwell * 0.15;
+      simSched.rxDwellSamples++;
+    }
+    simSched.rxPacketsSinceTick = 0;
+    simSched.firstPendingRxTs = 0;
+  }
+
   function cancelSimSubTicks() {
     simSched.mcGen++;
     simSched.mcCallback = null;
+    simSched.rxEarlyPending = false;
+    simSched.resumeScheduleFn = null;
     if (simSched.timerId !== null) {
       clearTimeout(simSched.timerId);
       simSched.timerId = null;
+    }
+  }
+
+  function onInboundPacketPushed(pushTs) {
+    if (simSched.rxPacketsSinceTick === 0) {
+      simSched.firstPendingRxTs = pushTs;
+    }
+    simSched.rxPacketsSinceTick++;
+    maybeScheduleEarlyRxTick(pushTs);
+  }
+
+  function maybeScheduleEarlyRxTick(pushTs) {
+    if (
+      !simSched.rxEarlyEnabled ||
+      !simSched.activeLive ||
+      document.hidden ||
+      simSched.rxEarlyPending ||
+      simSched.targetMaxFps <= 0
+    ) {
+      return;
+    }
+    const mod = window.Module;
+    if (!mod || !state.engineReady || typeof mod._JK_RunSimTick !== 'function') {
+      return;
+    }
+    if (mod.Asyncify && mod.Asyncify.state !== 0) {
+      return;
+    }
+    const elapsed = pushTs - simSched.lastTickTs;
+    const minElapsed = Math.max(3.0, simSched.minGuardMs + 0.2);
+    if (elapsed < minElapsed) {
+      return;
+    }
+    if (simSched.isVsyncLocked && simSched.stepDeadlineTs > 0 && pushTs >= simSched.stepDeadlineTs) {
+      return;
+    }
+    // Only wake early when a skip-render tick is owed in this VSync window and CPU budget allows
+    if (simSched.tickDebt < 0.45 || simSched.avgSkipMs >= 6.0) {
+      return;
+    }
+
+    // Cancel any pending delayed sub-tick timer and coalesce onto a single MessageChannel hop
+    if (simSched.timerId !== null) {
+      clearTimeout(simSched.timerId);
+      simSched.timerId = null;
+    }
+    simSched.rxEarlyPending = true;
+    const runEarly = () => {
+      simSched.rxEarlyPending = false;
+      if (!simSched.activeLive || document.hidden) return;
+      const curNow = performance.now();
+      if (simSched.isVsyncLocked && simSched.stepDeadlineTs > 0 && curNow >= simSched.stepDeadlineTs) {
+        return;
+      }
+      if (mod.Asyncify && mod.Asyncify.state !== 0) {
+        return;
+      }
+      try {
+        const t0 = performance.now();
+        const ran = mod._JK_RunSimTick(3);
+        const dtSkip = performance.now() - t0;
+        if (ran) {
+          recordRxDwell(t0);
+          simSched.lastTickTs = t0;
+          simSched.ticksRun++;
+          simSched.rxEarlyTicks++;
+          simSched.tickDebt = Math.max(-1.0, simSched.tickDebt - 1.0);
+          simSched.nextStepIdx++;
+          if (Number.isFinite(dtSkip) && dtSkip >= 0) {
+            const clampedDt = Math.min(5.0, dtSkip);
+            simSched.avgSkipMs = simSched.avgSkipMs * 0.8 + clampedDt * 0.2;
+          }
+        }
+      } catch (_) {}
+      if (
+        simSched.resumeScheduleFn &&
+        simSched.nextStepIdx < simSched.curSkipCount &&
+        simSched.tickDebt >= 0.999
+      ) {
+        simSched.resumeScheduleFn(simSched.nextStepIdx, false);
+      }
+    };
+
+    if (simImmediateChannel) {
+      const gen = ++simSched.mcGen;
+      simSched.mcCallback = runEarly;
+      simImmediateChannel.port2.postMessage(gen);
+    } else {
+      simSched.timerId = setTimeout(runEarly, 0);
     }
   }
 
@@ -1221,6 +1414,7 @@
         ? Math.max(0, Math.min(200, frameElapsedMs))
         : 0;
     const rafOrigin = now - renderMs;
+    recordRxDwell(rafOrigin);
     if (simSched.lastRafOrigin > 0) {
       const dt = rafOrigin - simSched.lastRafOrigin;
       if (dt >= 3.0 && dt <= 500.0) {
@@ -1240,6 +1434,7 @@
       }
     }
     simSched.lastRafOrigin = rafOrigin;
+    simSched.lastTickTs = rafOrigin;
     simSched.activeLive = Boolean(activeLive);
     syncGameplayKeysOnly(simSched.activeLive);
     const maxFps = Number.isFinite(targetMaxFps)
@@ -1253,12 +1448,16 @@
     if (!simSched.activeLive || maxFps <= 0 || document.hidden) {
       simSched.subdivisions = 1;
       simSched.tickDebt = 0;
+      simSched.curSkipCount = 0;
+      simSched.nextStepIdx = 0;
       return;
     }
     const mod = window.Module;
     if (!mod || !state.engineReady || typeof mod._JK_RunSimTick !== 'function') {
       simSched.subdivisions = 1;
       simSched.tickDebt = 0;
+      simSched.curSkipCount = 0;
+      simSched.nextStepIdx = 0;
       return;
     }
 
@@ -1267,6 +1466,8 @@
     if (period <= targetPeriodMs * 1.005 && renderMs < targetPeriodMs) {
       simSched.subdivisions = 1;
       simSched.tickDebt = 0;
+      simSched.curSkipCount = 0;
+      simSched.nextStepIdx = 0;
       return;
     }
 
@@ -1279,6 +1480,13 @@
     const vsyncSlots = isVsyncLocked ? Math.max(1, Math.ceil(renderMs / period)) : 1;
     const windowMs = vsyncSlots * period;
     const nextRafTs = rafOrigin + windowMs;
+    const preRafGuardMs = isVsyncLocked
+      ? Math.min(2.5, Math.max(1.2, targetPeriodMs * 0.25))
+      : 0.5;
+    simSched.isVsyncLocked = isVsyncLocked;
+    simSched.nextRafTs = nextRafTs;
+    simSched.stepDeadlineTs = nextRafTs - preRafGuardMs;
+
     const exactSkipNeeded = Math.max(0, windowMs / targetPeriodMs - 1.0);
     const debtCap = Math.max(3.5, Math.min(10.0, exactSkipNeeded + 1.5));
     simSched.tickDebt = Math.min(debtCap, Math.max(-1.0, simSched.tickDebt + exactSkipNeeded));
@@ -1286,16 +1494,17 @@
     let skipCount = Math.floor(simSched.tickDebt + 1e-6);
     if (skipCount <= 0) {
       simSched.subdivisions = 1;
+      simSched.curSkipCount = 0;
+      simSched.nextStepIdx = 0;
       return;
     }
 
-    const preRafGuardMs = isVsyncLocked
-      ? Math.min(2.5, Math.max(1.2, targetPeriodMs * 0.25))
-      : 0.5;
     const deadlineTs = nextRafTs - preRafGuardMs;
     const availMs = Math.max(0, deadlineTs - now);
     if (isVsyncLocked && availMs <= 0.25) {
       simSched.subdivisions = 1;
+      simSched.curSkipCount = 0;
+      simSched.nextStepIdx = 0;
       return;
     }
 
@@ -1322,6 +1531,8 @@
 
     if (skipCount <= 0) {
       simSched.subdivisions = 1;
+      simSched.curSkipCount = 0;
+      simSched.nextStepIdx = 0;
       return;
     }
 
@@ -1332,6 +1543,7 @@
       ? Math.min(preRafGuardMs, Math.max(1.0, stepMs * 0.35))
       : 0.25;
     const stepDeadlineTs = nextRafTs - stepPreRafGuardMs;
+    simSched.stepDeadlineTs = stepDeadlineTs;
 
     // Place skip-render sub-ticks uniformly across the VSync window when renderMs <= stepMs
     // (the normal 60/120/144 Hz GPU case); if a heavy render overshot ideal slot 1, pack the
@@ -1355,7 +1567,9 @@
       2,
       Math.min(4, Math.floor(Math.min(effectiveSpacingMs, targetPeriodMs) * 0.55))
     );
-    let lastTickTs = rafOrigin;
+    simSched.minGuardMs = minGuardMs;
+    simSched.curSkipCount = skipCount;
+    simSched.nextStepIdx = 0;
 
     const scheduleStep = (idx, fromAsync) => {
       if (idx >= skipCount || !simSched.activeLive || document.hidden) {
@@ -1363,7 +1577,7 @@
         return;
       }
       const curCheck = performance.now();
-      const floorTs = idx > 0 ? lastTickTs + minGuardMs + 0.6 : rafOrigin + minGuardMs + 0.5;
+      const floorTs = idx > 0 ? simSched.lastTickTs + minGuardMs + 0.6 : rafOrigin + minGuardMs + 0.5;
       const targetTs = Math.max(slotTimes[idx], floorTs);
       const remainingMs = targetTs - curCheck;
 
@@ -1384,8 +1598,10 @@
           const ran = mod._JK_RunSimTick(minGuardMs);
           const dtSkip = performance.now() - t0;
           if (ran) {
-            lastTickTs = t0;
+            recordRxDwell(t0);
+            simSched.lastTickTs = t0;
             simSched.ticksRun++;
+            simSched.nextStepIdx = idx + 1;
             simSched.tickDebt = Math.max(-1.0, simSched.tickDebt - 1.0);
             if (Number.isFinite(dtSkip) && dtSkip >= 0) {
               const clampedDt = Math.min(5.0, dtSkip);
@@ -1425,6 +1641,7 @@
         simSched.timerId = setTimeout(runStep, delay);
       }
     };
+    simSched.resumeScheduleFn = scheduleStep;
 
     // Defer initial scheduling past Blink's post-rAF WebGL commit via a single zero-cost
     // MessageChannel hop so slot timing sees the true post-commit clock instead of racing
@@ -1586,7 +1803,23 @@
     const effectiveServerAddr = srvInput || deriveServerAddrFromWtUrl(baseWtUrl);
     const parsedServer = parseServerAddress(effectiveServerAddr);
 
+    let defaultWtOrigin = '';
+    let fallbackWtOrigin = '';
+    let fallbackWtHost = '';
+    try {
+      if (state.defaultWtConfig.wtUrl) {
+        defaultWtOrigin = new URL(normalizeWtUrl(state.defaultWtConfig.wtUrl, 29070)).origin;
+      }
+      if (state.defaultWtConfig.wtUrlFallback) {
+        const fbU = new URL(normalizeWtUrl(state.defaultWtConfig.wtUrlFallback, 29070));
+        fallbackWtOrigin = fbU.origin;
+        fallbackWtHost = fbU.hostname.replace(/^\[|\]$/g, '').toLowerCase();
+      }
+    } catch (_) {}
+
     let finalWtUrl = baseWtUrl;
+    let fallbackWtUrl = '';
+    let lanBypass = false;
     let viaProxy = false;
     try {
       const u = new URL(baseWtUrl);
@@ -1596,8 +1829,11 @@
       const routeMatch = u.pathname.match(/^\/jk\/(\d{2,5})\/?$/);
       const routePort = routeMatch ? parseInt(routeMatch[1], 10) : 29070;
       const isLocalLoopback = srvHost === '127.0.0.1' || srvHost === 'localhost';
+      const usingDefaultLanGateway =
+        Boolean(fallbackWtOrigin) && u.origin === defaultWtOrigin && u.origin !== fallbackWtOrigin;
       const matchesSidecarLocal =
         srvHost === wtHost ||
+        (usingDefaultLanGateway && fallbackWtHost && srvHost === fallbackWtHost) ||
         (isLocalLoopback && (wtHost === '127.0.0.1' || wtHost === 'localhost'));
 
       if (!isAlreadyProxy && (!matchesSidecarLocal || parsedServer.port !== routePort)) {
@@ -1609,9 +1845,19 @@
         finalWtUrl = u.toString();
         viaProxy = true;
       }
+
+      if (usingDefaultLanGateway) {
+        lanBypass = true;
+        const fbUrlObj = new URL(finalWtUrl);
+        const fbBaseObj = new URL(fallbackWtOrigin);
+        fbUrlObj.protocol = fbBaseObj.protocol;
+        fbUrlObj.hostname = fbBaseObj.hostname;
+        fbUrlObj.port = fbBaseObj.port;
+        fallbackWtUrl = fbUrlObj.toString();
+      }
     } catch (_) {}
 
-    return { wtUrl: finalWtUrl, parsedServer, viaProxy };
+    return { wtUrl: finalWtUrl, fallbackWtUrl, lanBypass, parsedServer, viaProxy };
   }
 
   async function probeWtCertificate(wtUrl, { refresh = false } = {}) {
@@ -1649,10 +1895,180 @@
     return wtOptions;
   }
 
-  async function openWebTransportSession(wtUrl, certHashBase64) {
+  function openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      let worker;
+      try {
+        worker = new Worker(WT_WORKER_URL);
+      } catch (err) {
+        state.net.workerUnsupported = true;
+        reject({ workerUnsupported: true, error: err });
+        return;
+      }
+
+      const sid = ++state.net.workerSessionId;
+      state.net.worker = worker;
+      state.net.transport = null;
+      state.net.usingWorker = true;
+
+      let settled = false;
+      let timer = null;
+      const cleanupTimer = () => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          if (state.net.worker === worker && state.net.workerSessionId === sid) {
+            state.net.worker = null;
+            state.net.usingWorker = false;
+          }
+          try {
+            worker.postMessage({ type: 'close', id: sid });
+          } catch (_) {}
+          try {
+            worker.terminate();
+          } catch (_) {}
+          reject(new Error(`WebTransport connect timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
+
+      worker.onerror = (ev) => {
+        const msg = (ev && ev.message) || 'Worker script error';
+        if (!settled) {
+          settled = true;
+          cleanupTimer();
+          state.net.workerUnsupported = true;
+          if (state.net.worker === worker && state.net.workerSessionId === sid) {
+            state.net.worker = null;
+            state.net.usingWorker = false;
+          }
+          try {
+            worker.terminate();
+          } catch (_) {}
+          reject({ workerUnsupported: true, error: new Error(msg) });
+        } else if (state.net.worker === worker && state.net.workerSessionId === sid) {
+          state.net.ready = false;
+          state.net.connecting = false;
+          state.net.lastError = msg;
+          appendConsole(`[WT] Worker error: ${msg}`);
+        }
+      };
+
+      worker.onmessage = (ev) => {
+        const msg = ev && ev.data;
+        if (!msg || msg.id !== sid) return;
+        if (msg.type === 'rx') {
+          if (state.net.worker !== worker || state.net.workerSessionId !== sid) return;
+          const u8 = new Uint8Array(msg.buf);
+          if (u8.byteLength > 0) {
+            if (msg.viaStream) {
+              state.net.streamsRecv++;
+            } else {
+              state.net.packetsRecv++;
+            }
+            state.net.bytesRecv += u8.byteLength;
+            pushPacketToWasm(ipTuple, port, u8);
+          }
+          return;
+        }
+        if (msg.type === 'txStream') {
+          if (state.net.worker === worker && state.net.workerSessionId === sid) {
+            state.net.streamsSent++;
+            state.net.bytesSent += msg.byteLength || 0;
+          }
+          return;
+        }
+        if (msg.type === 'ready') {
+          if (settled) return;
+          settled = true;
+          cleanupTimer();
+          if (state.net.worker !== worker || state.net.workerSessionId !== sid) {
+            try {
+              worker.terminate();
+            } catch (_) {}
+            reject(new Error('WebTransport session superseded'));
+            return;
+          }
+          const maxDgram = msg.maxDatagramSize || 1150;
+          state.net.maxDatagramSize = maxDgram;
+          state.net.hwmApplied = Boolean(msg.hwmApplied);
+          resolve({
+            handle: worker,
+            sid,
+            maxDatagramSize: maxDgram,
+            usingWorker: true,
+            hwmApplied: Boolean(msg.hwmApplied),
+          });
+          return;
+        }
+        if (msg.type === 'unsupported') {
+          if (settled) return;
+          settled = true;
+          cleanupTimer();
+          state.net.workerUnsupported = true;
+          if (state.net.worker === worker && state.net.workerSessionId === sid) {
+            state.net.worker = null;
+            state.net.usingWorker = false;
+          }
+          try {
+            worker.terminate();
+          } catch (_) {}
+          reject({ workerUnsupported: true, error: new Error(msg.message || 'Worker WebTransport unsupported') });
+          return;
+        }
+        if (msg.type === 'closed') {
+          if (state.net.worker === worker && state.net.workerSessionId === sid) {
+            state.net.ready = false;
+            state.net.connecting = false;
+            appendConsole('[WT] WebTransport session closed.');
+          }
+          return;
+        }
+        if (msg.type === 'error') {
+          if (!settled && msg.phase === 'connect') {
+            settled = true;
+            cleanupTimer();
+            if (state.net.worker === worker && state.net.workerSessionId === sid) {
+              state.net.worker = null;
+              state.net.usingWorker = false;
+            }
+            try {
+              worker.terminate();
+            } catch (_) {}
+            reject(new Error(msg.message || 'WebTransport connection failed'));
+          } else if (state.net.worker === worker && state.net.workerSessionId === sid) {
+            state.net.lastError = String(msg.message || 'WebTransport error');
+            if (msg.phase === 'session') {
+              state.net.ready = false;
+              state.net.connecting = false;
+              appendConsole(`[WT] WebTransport error: ${state.net.lastError}`);
+            }
+          }
+        }
+      };
+
+      const hashBytes = decodeBase64Bytes(certHashBase64);
+      const transfer = [];
+      let hashPayload = null;
+      if (hashBytes && hashBytes.byteLength === 32) {
+        hashPayload = hashBytes.buffer;
+        transfer.push(hashPayload);
+      }
+      worker.postMessage({ type: 'connect', id: sid, wtUrl, hashBytes: hashPayload }, transfer);
+    });
+  }
+
+  async function openMainWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs) {
     const wtOptions = buildWebTransportOptions(certHashBase64);
     const tr = new WebTransport(wtUrl, wtOptions);
     state.net.transport = tr;
+    state.net.usingWorker = false;
 
     tr.closed
       .then(() => {
@@ -1673,46 +2089,77 @@
         }
       });
 
-    await tr.ready;
-    return tr;
-  }
-
-  async function connectToServer(opts) {
-    const merged = Object.assign({}, state.wtConfig, opts || {});
-    if (typeof WebTransport === 'undefined') {
-      throw new Error('This browser does not support WebTransport.');
+    if (timeoutMs > 0) {
+      let timer = null;
+      try {
+        await Promise.race([
+          tr.ready,
+          new Promise((_, rej) => {
+            timer = setTimeout(() => rej(new Error(`WebTransport connect timed out after ${timeoutMs}ms`)), timeoutMs);
+          }),
+        ]);
+      } catch (err) {
+        if (timer !== null) clearTimeout(timer);
+        if (state.net.transport === tr) {
+          state.net.transport = null;
+        }
+        try {
+          tr.close();
+        } catch (_) {}
+        throw err;
+      }
+      if (timer !== null) clearTimeout(timer);
+    } else {
+      await tr.ready;
     }
 
-    await closeTransport();
+    if (state.net.transport !== tr) {
+      try {
+        tr.close();
+      } catch (_) {}
+      throw new Error('WebTransport session superseded');
+    }
 
-    const plan = resolveConnectionPlan(merged.wtUrl, merged.serverAddr);
-    const wtUrl = plan.wtUrl;
-    const parsed = plan.parsedServer;
-    const manualHash = (opts && typeof opts.certHashBase64 === 'string')
-      ? opts.certHashBase64.trim()
-      : (state.wtConfig.certHashBase64 || '').trim();
-    const playerName = merged.playerName;
+    const hwmApplied = applyDatagramTuning(tr);
+    const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
+    state.net.maxDatagramSize = maxDgram;
+    state.net.hwmApplied = hwmApplied;
+    state.net.writer = tr.datagrams.writable.getWriter();
 
-    state.net.wtUrl = wtUrl;
-    state.net.targetAddr = parsed.canonical;
-    state.net.targetIp = parsed.ipTuple;
-    state.net.targetPort = parsed.port;
-    state.net.viaProxy = plan.viaProxy;
-    state.net.packetsSent = 0;
-    state.net.packetsRecv = 0;
-    state.net.streamsSent = 0;
-    state.net.streamsRecv = 0;
-    state.net.bytesSent = 0;
-    state.net.bytesRecv = 0;
-    state.net.lastError = '';
-    state.net.lastProbe = null;
-    state.net.connecting = true;
+    readDatagramsLoop(tr, ipTuple, port);
+    readIncomingUniStreamsLoop(tr, ipTuple, port);
 
+    return {
+      handle: tr,
+      sid: 0,
+      maxDatagramSize: maxDgram,
+      usingWorker: false,
+      hwmApplied,
+    };
+  }
+
+  async function openWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs = 0) {
+    const wantWorker = typeof Worker === 'function' && !state.net.workerUnsupported;
+    if (wantWorker) {
+      try {
+        return await openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs);
+      } catch (err) {
+        if (err && err.workerUnsupported) {
+          appendConsole('[WT] Dedicated WebTransport worker unavailable; falling back to main thread.');
+        } else {
+          throw err;
+        }
+      }
+    }
+    return openMainWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs);
+  }
+
+  async function openTransportWithProbe(targetWtUrl, manualHash, parsed, viaProxy, timeoutMs) {
     let effectiveHash = manualHash;
     let probeResult = null;
     if (!manualHash) {
-      appendConsole(`[WT] Probing TLS certificate for ${wtUrl}...`);
-      probeResult = await probeWtCertificate(wtUrl, { refresh: false });
+      appendConsole(`[WT] Probing TLS certificate for ${targetWtUrl}...`);
+      probeResult = await probeWtCertificate(targetWtUrl, { refresh: false });
       if (probeResult && !probeResult.unavailable) {
         state.net.lastProbe = probeResult;
         if (probeResult.warning) {
@@ -1728,58 +2175,142 @@
           effectiveHash = '';
           appendConsole(`[WT] Remote sidecar uses CA-signed/standard TLS (${probeResult.keyType}); skipping cert hash pinning.`);
         }
-      } else if (state.wtConfig.fallbackCertHashBase64 && wtUrl === normalizeWtUrl(state.wtConfig.wtUrl)) {
+      } else if (
+        state.wtConfig.fallbackCertHashBase64 &&
+        (targetWtUrl === normalizeWtUrl(state.wtConfig.wtUrl) ||
+          (state.defaultWtConfig.wtUrlFallback &&
+            targetWtUrl.startsWith(new URL(normalizeWtUrl(state.defaultWtConfig.wtUrlFallback, 29070)).origin)))
+      ) {
         effectiveHash = state.wtConfig.fallbackCertHashBase64;
       }
     }
 
-    appendConsole(`[WT] Opening WebTransport session to ${wtUrl}...`);
-    let tr;
+    appendConsole(`[WT] Opening WebTransport session to ${targetWtUrl}...`);
     try {
-      tr = await openWebTransportSession(wtUrl, effectiveHash);
+      return await openWebTransportSession(
+        targetWtUrl,
+        effectiveHash,
+        parsed.ipTuple,
+        parsed.port,
+        timeoutMs
+      );
     } catch (firstErr) {
       // If a cached probed hash just went stale due to sidecar cert rotation, re-probe once.
-      let finalErr = firstErr;
-      let recovered = false;
       if (!manualHash && probeResult && !probeResult.unavailable && probeResult.cached) {
         appendConsole('[WT] Cached cert hash rejected; refreshing on-demand probe...');
-        const freshProbe = await probeWtCertificate(wtUrl, { refresh: true });
+        const freshProbe = await probeWtCertificate(targetWtUrl, { refresh: true });
         if (freshProbe && !freshProbe.unavailable) {
           state.net.lastProbe = freshProbe;
           const freshHash = freshProbe.requiresHash ? (freshProbe.certHashBase64 || '') : '';
           if (freshHash !== effectiveHash) {
             appendConsole('[WT] Detected rotated remote certificate; retrying WebTransport...');
             effectiveHash = freshHash;
-            tr = await openWebTransportSession(wtUrl, effectiveHash);
-            recovered = true;
+            return await openWebTransportSession(
+              targetWtUrl,
+              effectiveHash,
+              parsed.ipTuple,
+              parsed.port,
+              timeoutMs
+            );
           }
         }
       }
-      if (!recovered) {
-        if (plan.viaProxy) {
-          throw new Error(
-            'Gateway rejected remote server proxy (remote-to-remote proxying is LAN-only; connect to a local server or use that server\'s own WebTransport sidecar URL).'
-          );
-        }
-        throw finalErr;
+      if (viaProxy) {
+        const err = new Error(
+          'Gateway rejected remote server proxy (remote-to-remote proxying is LAN-only; connect to a local server or use that server\'s own WebTransport sidecar URL).'
+        );
+        err.cause = firstErr;
+        throw err;
+      }
+      throw firstErr;
+    }
+  }
+
+  async function connectToServer(opts) {
+    const merged = Object.assign({}, state.wtConfig, opts || {});
+    if (typeof WebTransport === 'undefined') {
+      throw new Error('This browser does not support WebTransport.');
+    }
+
+    await closeTransport();
+
+    const plan = resolveConnectionPlan(merged.wtUrl, merged.serverAddr);
+    let activeWtUrl = plan.wtUrl;
+    const parsed = plan.parsedServer;
+    const manualHash = (opts && typeof opts.certHashBase64 === 'string')
+      ? opts.certHashBase64.trim()
+      : (state.wtConfig.certHashBase64 || '').trim();
+    const playerName = merged.playerName;
+
+    state.net.wtUrl = activeWtUrl;
+    state.net.targetAddr = parsed.canonical;
+    state.net.targetIp = parsed.ipTuple;
+    state.net.targetPort = parsed.port;
+    state.net.viaProxy = plan.viaProxy;
+    state.net.lanBypassActive = Boolean(plan.lanBypass);
+    state.net.lanFallbackUsed = false;
+    state.net.packetsSent = 0;
+    state.net.packetsRecv = 0;
+    state.net.streamsSent = 0;
+    state.net.streamsRecv = 0;
+    state.net.bytesSent = 0;
+    state.net.bytesRecv = 0;
+    state.net.lastError = '';
+    state.net.lastProbe = null;
+    state.net.connecting = true;
+
+    let session;
+    const hasFallback = Boolean(plan.fallbackWtUrl && plan.fallbackWtUrl !== activeWtUrl);
+    try {
+      session = await openTransportWithProbe(
+        activeWtUrl,
+        manualHash,
+        parsed,
+        plan.viaProxy,
+        hasFallback ? 3500 : 0
+      );
+    } catch (primaryErr) {
+      if (!hasFallback) {
+        state.net.connecting = false;
+        throw primaryErr;
+      }
+      const reason = primaryErr && primaryErr.message ? primaryErr.message : String(primaryErr);
+      appendConsole(`[WT] LAN gateway unreachable (${activeWtUrl}: ${reason}); falling back to ${plan.fallbackWtUrl}...`);
+      await closeTransport();
+      activeWtUrl = plan.fallbackWtUrl;
+      state.net.wtUrl = activeWtUrl;
+      state.net.lanBypassActive = false;
+      state.net.lanFallbackUsed = true;
+      state.net.connecting = true;
+      try {
+        session = await openTransportWithProbe(
+          activeWtUrl,
+          manualHash,
+          parsed,
+          plan.viaProxy,
+          0
+        );
+      } catch (fallbackErr) {
+        state.net.connecting = false;
+        throw fallbackErr;
       }
     }
 
-    if (state.net.transport !== tr) {
+    const stillCurrent = session.usingWorker
+      ? state.net.worker === session.handle && state.net.workerSessionId === session.sid
+      : state.net.transport === session.handle;
+    if (!stillCurrent) {
       return;
     }
 
     state.net.ready = true;
     state.net.connecting = false;
     state.net.sessionStartedAt = Date.now();
-    state.net.writer = tr.datagrams.writable.getWriter();
 
-    const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 0;
-    appendConsole(`[WT] Session ready (maxDatagramSize=${maxDgram}B). Connecting OpenJK to ${parsed.canonical}...`);
-
-    // Start receive loops before sending OpenJK connect packet
-    readDatagramsLoop(tr, parsed.ipTuple, parsed.port);
-    readIncomingUniStreamsLoop(tr, parsed.ipTuple, parsed.port);
+    const modeTag = session.usingWorker ? 'worker' : 'main-thread';
+    appendConsole(
+      `[WT] Session ready (${modeTag}, maxDatagramSize=${session.maxDatagramSize}B, hwm=${session.hwmApplied ? '32' : 'default'}). Connecting OpenJK to ${parsed.canonical}...`
+    );
 
     // Flush any queued packets
     const queued = state.net.outboundQueue.splice(0);
@@ -5837,6 +6368,8 @@
       if (resp.ok) {
         const cfg = await resp.json();
         if (cfg.wtUrl) state.defaultWtConfig.wtUrl = cfg.wtUrl;
+        state.defaultWtConfig.wtUrlFallback = cfg.wtUrlFallback || '';
+        state.defaultWtConfig.lanBypass = Boolean(cfg.lanBypass);
         if (cfg.serverAddr) state.defaultWtConfig.serverAddr = cfg.serverAddr;
         if (cfg.wtUrl && !params.get('wt') && !params.get('host')) state.wtConfig.wtUrl = cfg.wtUrl;
         if (cfg.serverAddr && !params.get('server') && !params.get('host')) state.wtConfig.serverAddr = cfg.serverAddr;
@@ -5849,6 +6382,13 @@
         }
       }
     } catch (_) {}
+
+    if (params.get('wtworker') === '0') {
+      state.net.workerUnsupported = true;
+    }
+    if (params.get('earlyrx') === '0') {
+      simSched.rxEarlyEnabled = false;
+    }
 
     // Support direct-IP URL shorthand: ?host=203.0.113.10&wtport=4433&port=29070
     if (params.get('host')) {
@@ -5953,7 +6493,7 @@
       noInitialRun: false,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-6' : '?v=live-mvp-12');
+        return '/' + path + (useNewmod ? '?v=live-newmod-6' : '?v=live-mvp-13');
       },
       preRun: [
         function () {
@@ -6066,7 +6606,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-6' : '/openjk.js?v=live-mvp-12';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-6' : '/openjk.js?v=live-mvp-13';
     script.async = true;
     document.body.appendChild(script);
   }
@@ -6098,7 +6638,13 @@
       ticksRun: simSched.ticksRun,
       ticksSkipped: simSched.ticksSkipped,
       ticksCpuCapped: simSched.ticksCpuCapped,
+      rxEarlyEnabled: Boolean(simSched.rxEarlyEnabled),
+      rxEarlyTicks: simSched.rxEarlyTicks,
+      rxDwellMs: Number(simSched.rxDwellMs.toFixed(3)),
     }),
+    setRxEarlyEnabled: (enabled) => {
+      simSched.rxEarlyEnabled = Boolean(enabled);
+    },
     getInputDebug: () => {
       const raw = callWasm('JK_GetInputDebugJSON', 'string', [], []);
       if (raw) {
@@ -6141,6 +6687,12 @@
     getNetStats: () => ({
       ready: state.net.ready,
       connecting: state.net.connecting,
+      wtWorker: Boolean(state.net.usingWorker),
+      maxDatagramSize: state.net.maxDatagramSize,
+      hwmApplied: Boolean(state.net.hwmApplied),
+      lanBypassActive: Boolean(state.net.lanBypassActive),
+      lanFallbackUsed: Boolean(state.net.lanFallbackUsed),
+      wtUrlFallback: state.defaultWtConfig.wtUrlFallback || '',
       wtUrl: state.net.wtUrl,
       targetAddr: state.net.targetAddr,
       packetsSent: state.net.packetsSent,
