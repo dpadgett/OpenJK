@@ -2165,6 +2165,8 @@ extern "C" void R_UpdateVideoSize( int width, int height ) {
 	if ( glConfig.vidWidth > 0 ) {
 		glConfig.vidWidth = width;
 		glConfig.vidHeight = height;
+		window.drawableWidth = width;
+		window.drawableHeight = height;
 		if ( cl_ratioFix ) {
 			R_Set2DRatio();
 		}

@@ -65,6 +65,32 @@ static const uint32_t NEWMOD_UI_THUNK_BASE    = 0xF0010000u;
  * 0 = jamp2003, 1 = jamp, 2 = jaMME, 3 = NewJK, 4 = OpenJK */
 static const uint32_t NEWMOD_CGAME_CLIENTTYPE_RVA = 0x018c0bc0u;
 
+/* Verified v1.12.4 guest RVAs (preferred ImageBase = 0x10000000) for syncing
+ * cached glconfig_t & aspect globals on dynamic Wasm canvas resize/rotation.
+ * Both DLLs are SHA-256 verified before load, and every RVA is bounds-checked
+ * against rt->image_size before access. Note: JKA glconfig_t (76 B) has NO
+ * windowAspect field (+0x40 is displayFrequency, left untouched). */
+static const uint32_t NEWMOD_CGAME_GLCONFIG_VIDWIDTH_RVA  = 0x018de32cu; /* cgs.glconfig.vidWidth */
+static const uint32_t NEWMOD_CGAME_GLCONFIG_VIDHEIGHT_RVA = 0x018de330u; /* cgs.glconfig.vidHeight */
+static const uint32_t NEWMOD_CGAME_SCREENXSCALE_RVA       = 0x018de340u; /* cgs.screenXScale */
+static const uint32_t NEWMOD_CGAME_SCREENYSCALE_RVA       = 0x018de344u; /* cgs.screenYScale */
+static const uint32_t NEWMOD_CGAME_WIDTHRATIOCOEF_RVA     = 0x0194feb4u; /* cgs.widthRatioCoef */
+static const uint32_t NEWMOD_CGAME_UW_HUD_CVAR_INT_RVA    = 0x0167cc4cu; /* cg_ultrawideCenteredHUD.integer */
+static const uint32_t NEWMOD_CGAME_UW_HUD_OFFSET_RVA      = 0x018c0c08u; /* ultrawide HUD X offset (82 or 0) */
+static const uint32_t NEWMOD_CGAME_LAZY_RATIO_RVAS[4] = {
+	0x003dc6f4u, /* lazy ratio cache @ 0x10027b6d */
+	0x003dc6f8u, /* lazy ratio cache @ 0x10027c67 */
+	0x00408be8u, /* lazy ratio cache @ 0x1006ac62 */
+	0x004076e4u  /* lazy ratio cache @ 0x1006b088 */
+};
+
+static const uint32_t NEWMOD_UI_GLCONFIG_VIDWIDTH_RVA  = 0x01cf54a4u; /* uiInfo.uiDC.glconfig.vidWidth */
+static const uint32_t NEWMOD_UI_GLCONFIG_VIDHEIGHT_RVA = 0x01cf54a8u; /* uiInfo.uiDC.glconfig.vidHeight */
+static const uint32_t NEWMOD_UI_YSCALE_RVA             = 0x01cf5344u; /* uiInfo.uiDC.yscale */
+static const uint32_t NEWMOD_UI_XSCALE_RVA             = 0x01cf5348u; /* uiInfo.uiDC.xscale */
+static const uint32_t NEWMOD_UI_BIAS_RVA               = 0x01cf534cu; /* uiInfo.uiDC.bias */
+static const uint32_t NEWMOD_UI_WIDTHRATIOCOEF_RVA     = 0x0593e53cu; /* ui_widthRatioCoef */
+
 /* =========================================================================
  * Self-contained RFC 6234 SHA-256 (for verifying DLLs in newmod.pk3)
  * ========================================================================= */
@@ -332,6 +358,104 @@ static int32_t NewMod_ReadCGameClientType( const ShimRuntime *rt ) {
 	uint32_t va = rt->image_base + NEWMOD_CGAME_CLIENTTYPE_RVA;
 	memcpy( &clientType, (const void *)(uintptr_t)va, sizeof( clientType ) );
 	return clientType;
+}
+
+static inline bool NewMod_ReadGuestI32( const ShimRuntime *rt, uint32_t rva, int32_t *out ) {
+	if ( !rt || !out || rt->image_base == 0 || rva > rt->image_size ||
+	     rt->image_size - rva < sizeof( int32_t ) ) {
+		return false;
+	}
+	uint32_t va = rt->image_base + rva;
+	memcpy( out, (const void *)(uintptr_t)va, sizeof( int32_t ) );
+	return true;
+}
+
+static inline void NewMod_WriteGuestI32( const ShimRuntime *rt, uint32_t rva, int32_t val ) {
+	if ( !rt || rt->image_base == 0 || rva > rt->image_size ||
+	     rt->image_size - rva < sizeof( int32_t ) ) {
+		return;
+	}
+	uint32_t va = rt->image_base + rva;
+	memcpy( (void *)(uintptr_t)va, &val, sizeof( int32_t ) );
+}
+
+static inline void NewMod_WriteGuestF32( const ShimRuntime *rt, uint32_t rva, float val ) {
+	if ( !rt || rt->image_base == 0 || rva > rt->image_size ||
+	     rt->image_size - rva < sizeof( float ) ) {
+		return;
+	}
+	uint32_t va = rt->image_base + rva;
+	memcpy( (void *)(uintptr_t)va, &val, sizeof( float ) );
+}
+
+static void NewMod_SyncCGameViewport( int width, int height ) {
+	if ( !g_cgame_rt || g_cgame_rt->exited || width <= 0 || height <= 0 ) {
+		return;
+	}
+	int32_t curW = 0, curH = 0;
+	if ( !NewMod_ReadGuestI32( g_cgame_rt, NEWMOD_CGAME_GLCONFIG_VIDWIDTH_RVA, &curW ) ||
+	     !NewMod_ReadGuestI32( g_cgame_rt, NEWMOD_CGAME_GLCONFIG_VIDHEIGHT_RVA, &curH ) ) {
+		return;
+	}
+	/* Skip before CG_Init has populated cgs.glconfig, and no-op when already in sync. */
+	if ( curW <= 0 || curH <= 0 || ( curW == width && curH == height ) ) {
+		return;
+	}
+
+	const float screenXScale   = (float)( (double)width / 640.0 );
+	const float screenYScale   = (float)( (double)height / 480.0 );
+	/* Unclamped to match CG_Init (0x2e718..0x2e73f): compensates 640x480 virtual
+	 * stretching in both widescreen (<1) and mobile portrait (>1, e.g. 2.885f at 390x844). */
+	const float widthRatioCoef = (float)( (int64_t)width > 0
+		? ( (double)( (int64_t)height * 640 ) / (double)( (int64_t)width * 480 ) )
+		: 1.0 );
+
+	NewMod_WriteGuestI32( g_cgame_rt, NEWMOD_CGAME_GLCONFIG_VIDWIDTH_RVA,  (int32_t)width );
+	NewMod_WriteGuestI32( g_cgame_rt, NEWMOD_CGAME_GLCONFIG_VIDHEIGHT_RVA, (int32_t)height );
+	NewMod_WriteGuestF32( g_cgame_rt, NEWMOD_CGAME_SCREENXSCALE_RVA,       screenXScale );
+	NewMod_WriteGuestF32( g_cgame_rt, NEWMOD_CGAME_SCREENYSCALE_RVA,       screenYScale );
+	NewMod_WriteGuestF32( g_cgame_rt, NEWMOD_CGAME_WIDTHRATIOCOEF_RVA,     widthRatioCoef );
+
+	/* Invalidate all 4 lazy-cached ratio globals (each re-queries when == 0.0f). */
+	for ( size_t i = 0; i < sizeof( NEWMOD_CGAME_LAZY_RATIO_RVAS ) / sizeof( NEWMOD_CGAME_LAZY_RATIO_RVAS[0] ); ++i ) {
+		NewMod_WriteGuestF32( g_cgame_rt, NEWMOD_CGAME_LAZY_RATIO_RVAS[i], 0.0f );
+	}
+
+	/* Resync cg_ultrawideCenteredHUD derived X offset (82 iff enabled && ratio <= 0.6). */
+	int32_t uwHudInt = 0;
+	if ( NewMod_ReadGuestI32( g_cgame_rt, NEWMOD_CGAME_UW_HUD_CVAR_INT_RVA, &uwHudInt ) ) {
+		const int32_t uwOffset = ( uwHudInt != 0 && (double)widthRatioCoef <= 0.6 ) ? 82 : 0;
+		NewMod_WriteGuestI32( g_cgame_rt, NEWMOD_CGAME_UW_HUD_OFFSET_RVA, uwOffset );
+	}
+}
+
+static void NewMod_SyncUIViewport( int width, int height ) {
+	if ( !g_ui_rt || g_ui_rt->exited || width <= 0 || height <= 0 ) {
+		return;
+	}
+	int32_t curW = 0, curH = 0;
+	if ( !NewMod_ReadGuestI32( g_ui_rt, NEWMOD_UI_GLCONFIG_VIDWIDTH_RVA, &curW ) ||
+	     !NewMod_ReadGuestI32( g_ui_rt, NEWMOD_UI_GLCONFIG_VIDHEIGHT_RVA, &curH ) ) {
+		return;
+	}
+	/* Skip before UI_Init has populated uiInfo.uiDC.glconfig, and no-op when already in sync. */
+	if ( curW <= 0 || curH <= 0 || ( curW == width && curH == height ) ) {
+		return;
+	}
+
+	const float yscale = (float)( (double)height * ( 1.0 / 480.0 ) );
+	const float xscale = (float)( (double)width  * ( 1.0 / 640.0 ) );
+	const float bias   = ( (int64_t)width * 480 > (int64_t)height * 640 )
+		? (float)( 0.5 * ( (double)width - (double)height * ( 4.0 / 3.0 ) ) )
+		: 0.0f;
+	const float widthRatioCoef = (float)( (double)( (int64_t)height * 640 ) / (double)( (int64_t)width * 480 ) );
+
+	NewMod_WriteGuestI32( g_ui_rt, NEWMOD_UI_GLCONFIG_VIDWIDTH_RVA,  (int32_t)width );
+	NewMod_WriteGuestI32( g_ui_rt, NEWMOD_UI_GLCONFIG_VIDHEIGHT_RVA, (int32_t)height );
+	NewMod_WriteGuestF32( g_ui_rt, NEWMOD_UI_YSCALE_RVA,             yscale );
+	NewMod_WriteGuestF32( g_ui_rt, NEWMOD_UI_XSCALE_RVA,             xscale );
+	NewMod_WriteGuestF32( g_ui_rt, NEWMOD_UI_BIAS_RVA,               bias );
+	NewMod_WriteGuestF32( g_ui_rt, NEWMOD_UI_WIDTHRATIOCOEF_RVA,     widthRatioCoef );
 }
 
 static void NewMod_ResolveVfsRoot( void ) {
@@ -605,6 +729,10 @@ static intptr_t QDECL NewMod_CGameVMMainTrampoline(
 		return 0;
 	}
 
+	if ( callnum == CG_DRAW_ACTIVE_FRAME && cls.glconfig.vidWidth > 0 && cls.glconfig.vidHeight > 0 ) {
+		NewMod_SyncCGameViewport( cls.glconfig.vidWidth, cls.glconfig.vidHeight );
+	}
+
 	NewModCallGuard guard;
 	int32_t res = nm_recomp_call_vmmain(
 		g_cgame_rt,
@@ -641,6 +769,11 @@ static intptr_t QDECL NewMod_UIVMMainTrampoline(
 {
 	if ( !g_ui_rt || g_ui_rt->exited ) {
 		return 0;
+	}
+
+	if ( ( callnum == UI_REFRESH || callnum == UI_MOUSE_EVENT || callnum == UI_DRAW_CONNECT_SCREEN ) &&
+	     cls.glconfig.vidWidth > 0 && cls.glconfig.vidHeight > 0 ) {
+		NewMod_SyncUIViewport( cls.glconfig.vidWidth, cls.glconfig.vidHeight );
 	}
 
 	NewModCallGuard guard;
@@ -742,6 +875,14 @@ qboolean NewMod_IsUIActive( void ) {
 
 qboolean NewMod_IsAnyLegacyActive( void ) {
 	return ( NewMod_IsCGameActive() || NewMod_IsUIActive() ) ? qtrue : qfalse;
+}
+
+void NewMod_OnViewportResize( int width, int height ) {
+	if ( width <= 0 || height <= 0 ) {
+		return;
+	}
+	NewMod_SyncCGameViewport( width, height );
+	NewMod_SyncUIViewport( width, height );
 }
 
 qboolean NewMod_ShouldUseLegacyCGame( void ) {

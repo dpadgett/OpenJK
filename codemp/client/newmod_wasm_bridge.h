@@ -23,4 +23,6 @@ qboolean NewMod_IsAnyLegacyActive( void );
 void    *NewMod_CreateUIVM( VMMainProc **entryPoint, intptr_t ( *systemCalls )( intptr_t * ) );
 void     NewMod_DestroyUIVM( void *dllHandle );
 
+void     NewMod_OnViewportResize( int width, int height );
+
 #endif /* defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD) */

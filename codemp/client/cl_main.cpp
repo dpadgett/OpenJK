@@ -4812,20 +4812,36 @@ EMSCRIPTEN_KEEPALIVE int JK_DemoResizeViewport( int width, int height ) {
 	if ( width > 8192 ) width = 8192;
 	if ( height > 8192 ) height = 8192;
 
-	if ( cls.glconfig.vidWidth > 0 ) {
-		cls.glconfig.vidWidth = width;
-		cls.glconfig.vidHeight = height;
-		cls.realVidWidth = width;
-		cls.realVidHeight = height;
-		cls.widthRatioCoef = (float)(SCREEN_WIDTH * height) / (float)(SCREEN_HEIGHT * width);
+	// Keep r_customwidth/r_customheight/r_mode in sync silently (without latch
+	// spam or triggering unnecessary config writes) so a subsequent vid_restart
+	// after mobile rotation or virtual-keyboard resize preserves current dims.
+	{
+		const uint32_t savedModifiedFlags = cvar_modifiedFlags;
+		Cvar_Set2( "r_mode", "-1", 0, qtrue );
+		Cvar_Set2( "r_customwidth", va( "%d", width ), 0, qtrue );
+		Cvar_Set2( "r_customheight", va( "%d", height ), 0, qtrue );
+		cvar_modifiedFlags = savedModifiedFlags;
+	}
+
+	if ( cls.glconfig.vidWidth <= 0 ) {
+		return 0;
+	}
+
+	cls.glconfig.vidWidth = width;
+	cls.glconfig.vidHeight = height;
+	cls.realVidWidth = width;
+	cls.realVidHeight = height;
+	cls.widthRatioCoef = (float)(SCREEN_WIDTH * height) / (float)(SCREEN_HEIGHT * width);
 
 #ifdef __EMSCRIPTEN__
-		WIN_Resize( width, height );
-		R_UpdateVideoSize( width, height );
+	WIN_Resize( width, height );
+	R_UpdateVideoSize( width, height );
+#ifdef OPENJK_WASM_NEWMOD
+	NewMod_OnViewportResize( width, height );
+#endif
 #endif
 
-		Con_CheckResize();
-	}
+	Con_CheckResize();
 	return 1;
 }
 
