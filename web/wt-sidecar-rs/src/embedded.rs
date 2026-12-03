@@ -3,15 +3,18 @@ use crate::cert::{
     cert_sha256_base64_from_pem, ensure_self_signed_ecdsa_cert, file_stat_sig, format_iso_utc,
     load_tls_server_config_from_pem,
 };
-use crate::demux::{DemuxState, DemuxUdpSocket, InboundPacket, TrackingCidGenerator};
+use crate::demux::{
+    DemuxState, DemuxUdpSocket, InboundPacket, TrackingCidGenerator, SERVER_CID_LEN,
+};
 use crate::policy::{is_origin_in_allowlist, peer_ip_to_ipv4_bytes, unwrap_ipv4_mapped};
 use anyhow::{anyhow, Context, Result};
 use dashmap::DashMap;
 use rustls::ServerConfig as TlsServerConfig;
+use sha2::{Digest, Sha256};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::RawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -25,6 +28,8 @@ const MAX_CONCURRENT_INBOUND_UNI: usize = 64;
 const MAX_QUEUED_OUTBOUND_UNI: usize = 128;
 const FALLBACK_PORT_MIN: u16 = 10000;
 const FALLBACK_PORT_MAX: u16 = 60000;
+pub const MIGRATE_CLOSE_CODE: u32 = 0x4D4947;
+pub const MIGRATE_CLOSE_REASON: &[u8] = b"MIGRATE";
 
 #[derive(Debug, Clone)]
 pub struct EmbeddedWtConfig {
@@ -39,6 +44,7 @@ pub struct EmbeddedWtConfig {
     pub san_dns: Vec<String>,
     pub allow_origins: Vec<String>,
     pub max_sessions: usize,
+    pub stateless_reset_key: Option<String>,
 }
 
 impl Default for EmbeddedWtConfig {
@@ -55,6 +61,7 @@ impl Default for EmbeddedWtConfig {
             san_dns: Vec::new(),
             allow_origins: Vec::new(),
             max_sessions: DEFAULT_MAX_SESSIONS,
+            stateless_reset_key: None,
         }
     }
 }
@@ -131,6 +138,29 @@ struct EmbeddedRuntimeState {
     allow_origins: Arc<Vec<String>>,
     stats: Arc<EmbeddedStats>,
     next_fallback_port: AtomicU16,
+    migrate_frozen: Arc<AtomicBool>,
+}
+
+/// Derive a deterministic 32-byte QUIC stateless reset HMAC key from a shared secret string.
+/// Returns `None` if empty/whitespace (caller falls back to random ephemeral key).
+pub fn derive_stateless_reset_key_bytes(secret: &str) -> Option<[u8; 32]> {
+    let trimmed = secret.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Some(out)
+}
+
+fn build_endpoint_config(stateless_reset_key: Option<&str>) -> (quinn::EndpointConfig, bool) {
+    if let Some(key_bytes) = stateless_reset_key.and_then(derive_stateless_reset_key_bytes) {
+        let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key_bytes);
+        (quinn::EndpointConfig::new(Arc::new(hmac_key)), true)
+    } else {
+        (quinn::EndpointConfig::default(), false)
+    }
 }
 
 /// Split a comma/semicolon/whitespace-separated cvar list into trimmed non-empty strings.
@@ -290,6 +320,14 @@ async fn handle_embedded_incoming(
         return;
     }
 
+    // 2b. Reject new WebTransport sessions while source host is migration-frozen so
+    //     re-dialing browsers never re-stick to the frozen source server.
+    if rt_state.migrate_frozen.load(Ordering::Acquire) {
+        println!("[WT-DED] Rejected session (migrate frozen): client={peer_ip} path={path}");
+        request.not_found().await;
+        return;
+    }
+
     // 3. Enforce max_sessions limit atomically (429 when full)
     let Some(_slot_guard) = SessionSlotGuard::try_acquire(&rt_state.stats) else {
         println!(
@@ -305,6 +343,15 @@ async fn handle_embedded_incoming(
         Ok(c) => Arc::new(c),
         Err(_) => return,
     };
+
+    // Guard against freeze racing with request.accept().await
+    if rt_state.migrate_frozen.load(Ordering::Acquire) {
+        conn.close(
+            wtransport::VarInt::from_u32(MIGRATE_CLOSE_CODE),
+            MIGRATE_CLOSE_REASON,
+        );
+        return;
+    }
 
     let client_ipv4 = peer_ip_to_ipv4_bytes(peer_ip);
     let Some(session_port) = allocate_session_port(
@@ -450,6 +497,7 @@ pub struct EmbeddedWtServer {
     demux_state: Arc<DemuxState>,
     sessions: Arc<DashMap<([u8; 4], u16), Arc<EmbeddedSession>>>,
     stats: Arc<EmbeddedStats>,
+    migrate_frozen: Arc<AtomicBool>,
 }
 
 impl EmbeddedWtServer {
@@ -527,13 +575,23 @@ impl EmbeddedWtServer {
             cfg.max_sessions
         };
         let sessions = Arc::new(DashMap::new());
+        let migrate_frozen = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let (demux_socket, quinn_endpoint, stats) = runtime.block_on(async {
             let demux_socket = DemuxUdpSocket::bind(bind_addr, Arc::clone(&demux_state))?;
             let bound_port = demux_socket.bound_addr().port();
 
-            let mut endpoint_cfg = quinn::EndpointConfig::default();
+            let (mut endpoint_cfg, reset_key_configured) =
+                build_endpoint_config(cfg.stateless_reset_key.as_deref());
+            println!(
+                "[WT-DED] QUIC stateless reset key: {}",
+                if reset_key_configured {
+                    "configured"
+                } else {
+                    "ephemeral"
+                }
+            );
             let cid_state = Arc::clone(&demux_state);
             endpoint_cfg
                 .cid_generator(move || Box::new(TrackingCidGenerator::new(Arc::clone(&cid_state))))
@@ -565,6 +623,7 @@ impl EmbeddedWtServer {
                 allow_origins: Arc::new(cfg.allow_origins.clone()),
                 stats: Arc::clone(&stats),
                 next_fallback_port: AtomicU16::new(FALLBACK_PORT_MIN),
+                migrate_frozen: Arc::clone(&migrate_frozen),
             });
 
             // Accept loop task
@@ -723,7 +782,39 @@ impl EmbeddedWtServer {
             demux_state,
             sessions,
             stats,
+            migrate_frozen,
         })
+    }
+
+    pub fn export_active_dcids(&self) -> Vec<[u8; SERVER_CID_LEN]> {
+        self.demux_state.export_active_dcids()
+    }
+
+    pub fn import_reset_dcids(&self, dcids: &[[u8; SERVER_CID_LEN]]) {
+        self.demux_state.import_reset_dcids(dcids);
+    }
+
+    pub fn set_migrate_frozen(&self, frozen: bool) {
+        self.migrate_frozen.store(frozen, Ordering::Release);
+        if frozen {
+            let conns: Vec<Arc<Connection>> = self
+                .sessions
+                .iter()
+                .map(|entry| Arc::clone(&entry.value().sink.conn))
+                .collect();
+            let n = conns.len();
+            for conn in conns {
+                conn.close(
+                    wtransport::VarInt::from_u32(MIGRATE_CLOSE_CODE),
+                    MIGRATE_CLOSE_REASON,
+                );
+            }
+            println!(
+                "[WT-DED] Migration freeze enabled (closed {n} active WebTransport session(s) with MIGRATE)"
+            );
+        } else {
+            println!("[WT-DED] Migration freeze cleared (accepting WebTransport sessions)");
+        }
     }
 
     #[inline]
@@ -1034,6 +1125,87 @@ mod tests {
             assert_eq!(snap.rx_dropped, 0);
 
             conn.close(0u32.into(), b"done");
+        });
+
+        srv.stop();
+    }
+
+    #[test]
+    fn test_stateless_reset_key_derivation_and_migrate_freeze_lifecycle() {
+        // 1. Key derivation determinism & empty fallback
+        assert!(derive_stateless_reset_key_bytes("").is_none());
+        assert!(derive_stateless_reset_key_bytes("   ").is_none());
+        let k1 = derive_stateless_reset_key_bytes("shared-cluster-secret").unwrap();
+        let k2 = derive_stateless_reset_key_bytes("  shared-cluster-secret  ").unwrap();
+        let k3 = derive_stateless_reset_key_bytes("different-secret").unwrap();
+        assert_eq!(k1, k2);
+        assert_ne!(k1, k3);
+        let (_, cfg_none) = build_endpoint_config(None);
+        let (_, cfg_empty) = build_endpoint_config(Some("   "));
+        let (_, cfg_set) = build_endpoint_config(Some("shared-cluster-secret"));
+        assert!(!cfg_none);
+        assert!(!cfg_empty);
+        assert!(cfg_set);
+
+        // 2. End-to-end migrate_frozen close + reject + unfreeze re-accept + DCID export/import
+        let dir = tempdir().unwrap();
+        let cfg = EmbeddedWtConfig {
+            bind_ip: "127.0.0.1".to_string(),
+            port: 0,
+            dev_cert_path: dir.path().join("cert.pem").to_string_lossy().into_owned(),
+            dev_key_path: dir.path().join("key.pem").to_string_lossy().into_owned(),
+            dev_hash_file: dir.path().join("hash.json").to_string_lossy().into_owned(),
+            allow_origins: vec!["http://127.0.0.1:9999".to_string()],
+            max_sessions: 16,
+            stateless_reset_key: Some("shared-cluster-secret".to_string()),
+            ..Default::default()
+        };
+        let srv = EmbeddedWtServer::start(cfg).unwrap();
+        let snap = srv.snapshot_stats();
+        let port = snap.bound_port;
+        let hash_bytes = BASE64.decode(&snap.cert_sha256_b64).unwrap();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&hash_bytes);
+
+        let client_rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        client_rt.block_on(async {
+            let client_cfg = ClientConfig::builder()
+                .with_bind_default()
+                .with_server_certificate_hashes([Sha256Digest::new(digest)])
+                .build();
+            let ep = Endpoint::client(client_cfg).unwrap();
+            let opts = wtransport::endpoint::ConnectOptions::builder(format!(
+                "https://127.0.0.1:{port}/jk/{port}"
+            ))
+            .add_header("origin", "http://127.0.0.1:9999")
+            .build();
+            let conn = ep.connect(opts.clone()).await.unwrap();
+
+            // Active DCIDs must be non-empty once connected
+            let exported = srv.export_active_dcids();
+            assert!(!exported.is_empty());
+
+            // Enable migrate freeze -> active session must close promptly with MIGRATE
+            srv.set_migrate_frozen(true);
+            let close_err = tokio::time::timeout(Duration::from_secs(2), conn.closed())
+                .await
+                .expect("active WT session should close immediately on migrate freeze");
+            let err_str = format!("{close_err:?}");
+            assert!(
+                err_str.contains("MIGRATE") || err_str.contains("5065031") || err_str.contains("ApplicationClosed"),
+                "unexpected close error: {err_str}"
+            );
+
+            // New connects while frozen must be rejected
+            assert!(ep.connect(opts.clone()).await.is_err());
+
+            // Unfreeze -> new connects immediately succeed again
+            srv.set_migrate_frozen(false);
+            let conn2 = ep.connect(opts).await.unwrap();
+            conn2.close(0u32.into(), b"done");
         });
 
         srv.stop();

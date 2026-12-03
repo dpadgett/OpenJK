@@ -39,6 +39,9 @@ const MAX_NATIVE_BURST_PER_POLL: usize = 256;
 /// Stale handshake-only QUIC peer timeout (peers whose Initial never became an accepted conn).
 const STALE_HANDSHAKE_PEER_TTL: Duration = Duration::from_secs(15);
 
+/// TTL for imported migrated DCIDs routed to Quinn for 1-RTT RFC 9000 Stateless Reset.
+const MIGRATED_RESET_DCID_TTL: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DemuxKind {
     NativeOob,
@@ -182,6 +185,7 @@ struct QuicPeerEntry {
 pub struct DemuxState {
     active_quic_peers: DashMap<SocketAddr, QuicPeerEntry>,
     active_dcids: DashMap<[u8; SERVER_CID_LEN], Instant>,
+    migrated_reset_dcids: DashMap<[u8; SERVER_CID_LEN], Instant>,
     native_v6_peers: DashMap<([u8; 4], u16), SocketAddr>,
     pub rx_queue: RxQueue,
     pub counters: DemuxCounters,
@@ -218,6 +222,7 @@ impl DemuxState {
         Ok(Arc::new(Self {
             active_quic_peers: DashMap::new(),
             active_dcids: DashMap::new(),
+            migrated_reset_dcids: DashMap::new(),
             native_v6_peers: DashMap::new(),
             rx_queue: RxQueue::new()?,
             counters: DemuxCounters::default(),
@@ -232,6 +237,20 @@ impl DemuxState {
 
     pub fn has_dcid(&self, dcid: &[u8; SERVER_CID_LEN]) -> bool {
         self.active_dcids.contains_key(dcid)
+    }
+
+    /// Export all currently tracked 8-byte server-issued DCIDs for live migration handoff.
+    pub fn export_active_dcids(&self) -> Vec<[u8; SERVER_CID_LEN]> {
+        self.active_dcids.iter().map(|e| *e.key()).collect()
+    }
+
+    /// Import 8-byte DCIDs exported from a source migration host so incoming 1-RTT Short
+    /// Header packets are routed to Quinn to emit an RFC 9000 Stateless Reset (60s TTL).
+    pub fn import_reset_dcids(&self, dcids: &[[u8; SERVER_CID_LEN]]) {
+        let now = Instant::now();
+        for &dcid in dcids {
+            self.migrated_reset_dcids.insert(dcid, now);
+        }
     }
 
     pub fn is_active_quic_peer(&self, addr: SocketAddr) -> bool {
@@ -318,12 +337,17 @@ impl DemuxState {
             }
         }
 
-        // 2c. QUIC Short Header (1-RTT) from a migrated client IP/port matching an active 8-byte DCID.
+        // 2c. QUIC Short Header (1-RTT) from a migrated client IP/port matching an active 8-byte DCID
+        //     or an imported migrated DCID (routed to Quinn for 1-RTT RFC 9000 Stateless Reset).
         if pkt.len() >= 1 + SERVER_CID_LEN && (pkt[0] & 0xC0) == 0x40 {
             let mut dcid = [0u8; SERVER_CID_LEN];
             dcid.copy_from_slice(&pkt[1..1 + SERVER_CID_LEN]);
             if self.active_dcids.contains_key(&dcid) {
                 self.touch_quic_peer(peer_key);
+                self.counters.demux_quic.fetch_add(1, Ordering::Relaxed);
+                return DemuxKind::Quic;
+            }
+            if self.migrated_reset_dcids.contains_key(&dcid) {
                 self.counters.demux_quic.fetch_add(1, Ordering::Relaxed);
                 return DemuxKind::Quic;
             }
@@ -374,6 +398,8 @@ impl DemuxState {
         let cid_max_age = SERVER_CID_LIFETIME + Duration::from_secs(120);
         self.active_dcids
             .retain(|_, created| now.saturating_duration_since(*created) < cid_max_age);
+        self.migrated_reset_dcids
+            .retain(|_, imported| now.saturating_duration_since(*imported) < MIGRATED_RESET_DCID_TTL);
     }
 }
 
@@ -891,5 +917,45 @@ mod tests {
         assert_eq!(pkt.ipv4, [203, 0, 113, 77]);
         assert_eq!(pkt.port, 27960);
         assert_eq!(pkt.data, b"\xff\xff\xff\xffgetinfo");
+    }
+
+    #[test]
+    fn test_export_import_migrated_reset_dcids_and_short_header_routing() {
+        let srv_a = DemuxState::new().unwrap();
+        let mut gen_a = TrackingCidGenerator::new(Arc::clone(&srv_a));
+        let cid1 = gen_a.generate_cid();
+        let cid2 = gen_a.generate_cid();
+
+        let exported = srv_a.export_active_dcids();
+        assert_eq!(exported.len(), 2);
+        let c1: [u8; SERVER_CID_LEN] = cid1.as_ref().try_into().unwrap();
+        let c2: [u8; SERVER_CID_LEN] = cid2.as_ref().try_into().unwrap();
+        assert!(exported.contains(&c1));
+        assert!(exported.contains(&c2));
+
+        let srv_b = DemuxState::new().unwrap();
+        let p = peer(51234);
+        let mut short_hdr = vec![0u8; 64];
+        short_hdr[0] = 0x43; // 1-RTT QUIC Short Header
+        short_hdr[1..9].copy_from_slice(&c1);
+
+        // Before import: unknown Short Header routes as NativeJka
+        assert_eq!(srv_b.classify_packet(p, &short_hdr), DemuxKind::NativeJka);
+
+        // After import: routes to Quic for 1-RTT Stateless Reset WITHOUT adding to active_quic_peers
+        srv_b.import_reset_dcids(&exported);
+        assert_eq!(srv_b.classify_packet(p, &short_hdr), DemuxKind::Quic);
+        assert!(!srv_b.is_active_quic_peer(p));
+        assert_eq!(srv_b.counters.demux_quic.load(Ordering::Relaxed), 1);
+
+        // Unrelated Short Header DCID still routes cleanly to NativeJka
+        let mut other = vec![0u8; 64];
+        other[0] = 0x43;
+        other[1..9].copy_from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(srv_b.classify_packet(p, &other), DemuxKind::NativeJka);
+
+        // Sweep preserves freshly imported DCIDs (< 60s TTL)
+        srv_b.sweep_stale();
+        assert_eq!(srv_b.classify_packet(p, &short_hdr), DemuxKind::Quic);
     }
 }

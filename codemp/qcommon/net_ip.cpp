@@ -116,6 +116,7 @@ static cvar_t	*net_wtSanIps;
 static cvar_t	*net_wtSanDns;
 static cvar_t	*net_wtAllowOrigins;
 static cvar_t	*net_wtMaxSessions;
+static cvar_t	*net_wtResetKey;
 
 static OpenJkWtHandle	*wt_handle = NULL;
 static SOCKET			wt_wake_fd = INVALID_SOCKET;
@@ -1290,6 +1291,7 @@ void NET_OpenIP( void )
 				cfg.max_sessions = ( net_wtMaxSessions && net_wtMaxSessions->integer > 0 )
 					? (uint32_t)net_wtMaxSessions->integer
 					: 128u;
+				cfg.stateless_reset_key = net_wtResetKey ? net_wtResetKey->string : "";
 
 				char errBuf[512];
 				errBuf[0] = '\0';
@@ -1417,6 +1419,10 @@ static qboolean NET_GetCvars( void ) {
 	net_wtMaxSessions = Cvar_Get( "net_wtMaxSessions", "128", CVAR_LATCH | CVAR_ARCHIVE_ND );
 	modified += net_wtMaxSessions->modified;
 	net_wtMaxSessions->modified = qfalse;
+
+	net_wtResetKey = Cvar_Get( "net_wtResetKey", "", CVAR_LATCH | CVAR_ARCHIVE_ND );
+	modified += net_wtResetKey->modified;
+	net_wtResetKey->modified = qfalse;
 #endif
 
 	net_socksEnabled = Cvar_Get( "net_socksEnabled", "0", CVAR_LATCH | CVAR_ARCHIVE_ND );

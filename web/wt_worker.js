@@ -238,12 +238,17 @@ async function handleConnect(msg) {
 
   let readySettled = false;
   tr.closed
-    .then(() => {
+    .then((info) => {
       if (activeTransport === tr && sessionId === activeId) {
         activeTransport = null;
         activeWriter = null;
         if (readySettled) {
-          self.postMessage({ type: 'closed', id: sessionId });
+          self.postMessage({
+            type: 'closed',
+            id: sessionId,
+            closeCode: info && typeof info.closeCode === 'number' ? info.closeCode : null,
+            reason: info && info.reason ? String(info.reason) : '',
+          });
         }
       }
     })

@@ -1,3 +1,4 @@
+use crate::demux::SERVER_CID_LEN;
 use crate::embedded::{parse_cvar_list, EmbeddedWtConfig, EmbeddedWtServer};
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int};
@@ -16,6 +17,7 @@ pub struct OpenJkWtConfig {
     pub san_dns: *const c_char,
     pub allow_origins: *const c_char,
     pub max_sessions: u32,
+    pub stateless_reset_key: *const c_char,
 }
 
 #[repr(C)]
@@ -70,6 +72,12 @@ pub unsafe extern "C" fn openjk_wt_start(
             return std::ptr::null_mut();
         }
         let c = &*cfg;
+        let reset_key_raw = cstr_to_string(c.stateless_reset_key);
+        let stateless_reset_key = if reset_key_raw.trim().is_empty() {
+            None
+        } else {
+            Some(reset_key_raw)
+        };
         let rust_cfg = EmbeddedWtConfig {
             bind_ip: cstr_to_string(c.bind_ip),
             port: c.port,
@@ -82,6 +90,7 @@ pub unsafe extern "C" fn openjk_wt_start(
             san_dns: parse_cvar_list(&cstr_to_string(c.san_dns)),
             allow_origins: parse_cvar_list(&cstr_to_string(c.allow_origins)),
             max_sessions: c.max_sessions as usize,
+            stateless_reset_key,
         };
 
         match EmbeddedWtServer::start(rust_cfg) {
@@ -237,4 +246,67 @@ pub unsafe extern "C" fn openjk_wt_get_stats(
         0
     }))
     .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openjk_wt_export_active_dcids(
+    handle: *const OpenJkWtHandle,
+    out_buf: *mut u8,
+    max_dcids: usize,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || (max_dcids > 0 && out_buf.is_null()) {
+            return -1;
+        }
+        let dcids = (*handle).server.export_active_dcids();
+        let n = dcids.len().min(max_dcids);
+        for (i, dcid) in dcids.iter().take(n).enumerate() {
+            std::ptr::copy_nonoverlapping(
+                dcid.as_ptr(),
+                out_buf.add(i * SERVER_CID_LEN),
+                SERVER_CID_LEN,
+            );
+        }
+        n as c_int
+    }))
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openjk_wt_import_reset_dcids(
+    handle: *mut OpenJkWtHandle,
+    dcid_buf: *const u8,
+    count: usize,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() || (count > 0 && dcid_buf.is_null()) {
+            return -1;
+        }
+        if count == 0 {
+            return 0;
+        }
+        let raw = std::slice::from_raw_parts(dcid_buf, count * SERVER_CID_LEN);
+        let mut dcids = Vec::with_capacity(count);
+        for chunk in raw.chunks_exact(SERVER_CID_LEN) {
+            let mut arr = [0u8; SERVER_CID_LEN];
+            arr.copy_from_slice(chunk);
+            dcids.push(arr);
+        }
+        (*handle).server.import_reset_dcids(&dcids);
+        dcids.len() as c_int
+    }))
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn openjk_wt_set_migrate_frozen(
+    handle: *mut OpenJkWtHandle,
+    frozen: c_int,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if handle.is_null() {
+            return;
+        }
+        (*handle).server.set_migrate_frozen(frozen != 0);
+    }));
 }

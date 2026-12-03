@@ -32,6 +32,10 @@ typedef struct OpenJkWtConfig {
 
     /* Maximum simultaneous WebTransport sessions (0 -> default 128). */
     uint32_t max_sessions;
+
+    /* Optional shared secret for QUIC RFC 9000 Stateless Reset across migration hosts.
+     * NULL or "" uses a random ephemeral key. Never logged. */
+    const char *stateless_reset_key;
 } OpenJkWtConfig;
 
 typedef struct OpenJkWtStats {
@@ -122,6 +126,40 @@ int openjk_wt_send(
 int openjk_wt_get_stats(
     const OpenJkWtHandle *handle,
     OpenJkWtStats *out_stats
+);
+
+/*
+ * Export currently tracked 8-byte server-issued QUIC DCIDs into out_buf
+ * (at most max_dcids entries, 8 bytes each).
+ * Returns number of DCIDs written (>= 0), or -1 on error.
+ */
+int openjk_wt_export_active_dcids(
+    const OpenJkWtHandle *handle,
+    uint8_t *out_buf,
+    size_t max_dcids
+);
+
+/*
+ * Import 8-byte QUIC DCIDs exported from a source migration host so incoming
+ * 1-RTT QUIC Short Header packets for those DCIDs are routed to Quinn for an
+ * immediate RFC 9000 Stateless Reset (60s TTL).
+ * Returns number of DCIDs imported (>= 0), or -1 on error.
+ */
+int openjk_wt_import_reset_dcids(
+    OpenJkWtHandle *handle,
+    const uint8_t *dcid_buf,
+    size_t count
+);
+
+/*
+ * Control live-migration WebTransport freeze state:
+ * - frozen != 0: reject new WebTransport CONNECTs and immediately close all
+ *   active WebTransport sessions with error code 0x4D4947 ("MIGRATE").
+ * - frozen == 0: re-enable incoming WebTransport sessions (import / unfreeze).
+ */
+void openjk_wt_set_migrate_frozen(
+    OpenJkWtHandle *handle,
+    int frozen
 );
 
 #ifdef __cplusplus

@@ -138,6 +138,18 @@
       lanFallbackUsed: false,
       ready: false,
       connecting: false,
+      manualClose: false,
+      wasReady: false,
+      effectiveHash: '',
+      manualHash: '',
+      redialing: false,
+      redialGen: 0,
+      redialTimer: null,
+      redialCount: 0,
+      redialSuccessCount: 0,
+      lastRedialMs: 0,
+      lastCloseCode: null,
+      lastCloseReason: '',
       wtUrl: '',
       targetAddr: '',
       targetIp: [127, 0, 0, 1],
@@ -1122,7 +1134,31 @@
     return { host, port, ipTuple, canonical: `${host}:${port}` };
   }
 
-  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-1';
+  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-2';
+  const WT_REDIAL_BACKOFF_MS = [80, 120, 200, 300, 500, 750, 1000, 1000, 1250, 1500, 1500, 2000];
+  const WT_REDIAL_MAX_WINDOW_MS = 15000;
+
+  function cancelTransportRedial() {
+    state.net.redialGen++;
+    state.net.redialing = false;
+    if (state.net.redialTimer !== null) {
+      clearTimeout(state.net.redialTimer);
+      state.net.redialTimer = null;
+    }
+  }
+
+  function getWasmConnState() {
+    try {
+      const mod = window.Module;
+      if (!mod || typeof mod.ccall !== 'function' || !state.engineReady) return null;
+      const raw = mod.ccall('JK_GetLiveStatusJSON', 'string', [], []);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed.state === 'number' ? parsed.state : null;
+    } catch (_) {
+      return null;
+    }
+  }
 
   function applyDatagramTuning(tr) {
     let hwmApplied = false;
@@ -1145,6 +1181,9 @@
   }
 
   async function closeTransport() {
+    state.net.manualClose = true;
+    state.net.wasReady = false;
+    cancelTransportRedial();
     cancelSimSubTicks();
     simSched.activeLive = false;
     simSched.subdivisions = 1;
@@ -1180,7 +1219,14 @@
   function sendPayloadOverTransport(bytes) {
     if (!bytes || bytes.byteLength === 0) return;
     if (!state.net.ready || (!state.net.usingWorker && !state.net.transport)) {
-      if (state.net.connecting && state.net.outboundQueue.length < 64) {
+      if (state.net.redialing) {
+        // Keep only the newest 2 outbound packets while re-dialing so the freshest
+        // Wasm netchan packet immediately hits Server B as soon as tr.ready fires.
+        if (state.net.outboundQueue.length >= 2) {
+          state.net.outboundQueue.splice(0, state.net.outboundQueue.length - 1);
+        }
+        state.net.outboundQueue.push(bytes);
+      } else if (state.net.connecting && state.net.outboundQueue.length < 64) {
         state.net.outboundQueue.push(bytes);
       }
       return;
@@ -1895,15 +1941,18 @@
     return wtOptions;
   }
 
-  function openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs) {
+  function openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs, reuseWorker = null) {
     return new Promise((resolve, reject) => {
-      let worker;
-      try {
-        worker = new Worker(WT_WORKER_URL);
-      } catch (err) {
-        state.net.workerUnsupported = true;
-        reject({ workerUnsupported: true, error: err });
-        return;
+      const reused = Boolean(reuseWorker && state.net.worker === reuseWorker);
+      let worker = reused ? reuseWorker : null;
+      if (!worker) {
+        try {
+          worker = new Worker(WT_WORKER_URL);
+        } catch (err) {
+          state.net.workerUnsupported = true;
+          reject({ workerUnsupported: true, error: err });
+          return;
+        }
       }
 
       const sid = ++state.net.workerSessionId;
@@ -1920,10 +1969,11 @@
         }
       };
 
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
+      const failPendingConnect = (errObj, terminateWorker) => {
+        if (settled) return;
+        settled = true;
+        cleanupTimer();
+        if (terminateWorker) {
           if (state.net.worker === worker && state.net.workerSessionId === sid) {
             state.net.worker = null;
             state.net.usingWorker = false;
@@ -1934,24 +1984,25 @@
           try {
             worker.terminate();
           } catch (_) {}
-          reject(new Error(`WebTransport connect timed out after ${timeoutMs}ms`));
+        } else {
+          try {
+            worker.postMessage({ type: 'close', id: sid });
+          } catch (_) {}
+        }
+        reject(errObj);
+      };
+
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          failPendingConnect(new Error(`WebTransport connect timed out after ${timeoutMs}ms`), !reused);
         }, timeoutMs);
       }
 
       worker.onerror = (ev) => {
         const msg = (ev && ev.message) || 'Worker script error';
         if (!settled) {
-          settled = true;
-          cleanupTimer();
           state.net.workerUnsupported = true;
-          if (state.net.worker === worker && state.net.workerSessionId === sid) {
-            state.net.worker = null;
-            state.net.usingWorker = false;
-          }
-          try {
-            worker.terminate();
-          } catch (_) {}
-          reject({ workerUnsupported: true, error: new Error(msg) });
+          failPendingConnect({ workerUnsupported: true, error: new Error(msg) }, true);
         } else if (state.net.worker === worker && state.net.workerSessionId === sid) {
           state.net.ready = false;
           state.net.connecting = false;
@@ -1989,9 +2040,11 @@
           settled = true;
           cleanupTimer();
           if (state.net.worker !== worker || state.net.workerSessionId !== sid) {
-            try {
-              worker.terminate();
-            } catch (_) {}
+            if (!reused) {
+              try {
+                worker.terminate();
+              } catch (_) {}
+            }
             reject(new Error('WebTransport session superseded'));
             return;
           }
@@ -2008,46 +2061,38 @@
           return;
         }
         if (msg.type === 'unsupported') {
-          if (settled) return;
-          settled = true;
-          cleanupTimer();
           state.net.workerUnsupported = true;
-          if (state.net.worker === worker && state.net.workerSessionId === sid) {
-            state.net.worker = null;
-            state.net.usingWorker = false;
-          }
-          try {
-            worker.terminate();
-          } catch (_) {}
-          reject({ workerUnsupported: true, error: new Error(msg.message || 'Worker WebTransport unsupported') });
+          failPendingConnect(
+            { workerUnsupported: true, error: new Error(msg.message || 'Worker WebTransport unsupported') },
+            true
+          );
           return;
         }
         if (msg.type === 'closed') {
           if (state.net.worker === worker && state.net.workerSessionId === sid) {
             state.net.ready = false;
             state.net.connecting = false;
-            appendConsole('[WT] WebTransport session closed.');
+            state.net.lastCloseCode = typeof msg.closeCode === 'number' ? msg.closeCode : null;
+            state.net.lastCloseReason = msg.reason ? String(msg.reason) : '';
+            const codeDesc = state.net.lastCloseCode !== null ? `code=${state.net.lastCloseCode}` : 'code=none';
+            const reasonDesc = state.net.lastCloseReason ? ` reason="${state.net.lastCloseReason}"` : '';
+            appendConsole(`[WT] WebTransport session closed (${codeDesc}${reasonDesc}).`);
+            maybeStartTransportRedial('closed', `${codeDesc}${reasonDesc}`);
           }
           return;
         }
         if (msg.type === 'error') {
           if (!settled && msg.phase === 'connect') {
-            settled = true;
-            cleanupTimer();
-            if (state.net.worker === worker && state.net.workerSessionId === sid) {
-              state.net.worker = null;
-              state.net.usingWorker = false;
-            }
-            try {
-              worker.terminate();
-            } catch (_) {}
-            reject(new Error(msg.message || 'WebTransport connection failed'));
+            failPendingConnect(new Error(msg.message || 'WebTransport connection failed'), !reused);
           } else if (state.net.worker === worker && state.net.workerSessionId === sid) {
             state.net.lastError = String(msg.message || 'WebTransport error');
             if (msg.phase === 'session') {
               state.net.ready = false;
               state.net.connecting = false;
+              state.net.lastCloseCode = null;
+              state.net.lastCloseReason = state.net.lastError;
               appendConsole(`[WT] WebTransport error: ${state.net.lastError}`);
+              maybeStartTransportRedial('error', state.net.lastError);
             }
           }
         }
@@ -2069,14 +2114,22 @@
     const tr = new WebTransport(wtUrl, wtOptions);
     state.net.transport = tr;
     state.net.usingWorker = false;
+    let readySettled = false;
 
     tr.closed
-      .then(() => {
+      .then((info) => {
         if (state.net.transport === tr) {
           state.net.ready = false;
           state.net.connecting = false;
           state.net.writer = null;
-          appendConsole('[WT] WebTransport session closed.');
+          if (readySettled) {
+            state.net.lastCloseCode = info && typeof info.closeCode === 'number' ? info.closeCode : null;
+            state.net.lastCloseReason = info && info.reason ? String(info.reason) : '';
+            const codeDesc = state.net.lastCloseCode !== null ? `code=${state.net.lastCloseCode}` : 'code=none';
+            const reasonDesc = state.net.lastCloseReason ? ` reason="${state.net.lastCloseReason}"` : '';
+            appendConsole(`[WT] WebTransport session closed (${codeDesc}${reasonDesc}).`);
+            maybeStartTransportRedial('closed', `${codeDesc}${reasonDesc}`);
+          }
         }
       })
       .catch((err) => {
@@ -2085,7 +2138,12 @@
           state.net.connecting = false;
           state.net.writer = null;
           state.net.lastError = String(err && err.message ? err.message : err);
-          appendConsole(`[WT] WebTransport error: ${state.net.lastError}`);
+          if (readySettled) {
+            state.net.lastCloseCode = null;
+            state.net.lastCloseReason = state.net.lastError;
+            appendConsole(`[WT] WebTransport error: ${state.net.lastError}`);
+            maybeStartTransportRedial('error', state.net.lastError);
+          }
         }
       });
 
@@ -2120,6 +2178,7 @@
       throw new Error('WebTransport session superseded');
     }
 
+    readySettled = true;
     const hwmApplied = applyDatagramTuning(tr);
     const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
     state.net.maxDatagramSize = maxDgram;
@@ -2138,11 +2197,11 @@
     };
   }
 
-  async function openWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs = 0) {
+  async function openWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs = 0, reuseWorker = null) {
     const wantWorker = typeof Worker === 'function' && !state.net.workerUnsupported;
     if (wantWorker) {
       try {
-        return await openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs);
+        return await openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs, reuseWorker);
       } catch (err) {
         if (err && err.workerUnsupported) {
           appendConsole('[WT] Dedicated WebTransport worker unavailable; falling back to main thread.');
@@ -2152,6 +2211,129 @@
       }
     }
     return openMainWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs);
+  }
+
+  function maybeStartTransportRedial(triggerType, detail) {
+    if (state.net.manualClose || !state.net.wasReady || state.net.redialing) {
+      return;
+    }
+    if (!state.net.wtUrl || !state.net.targetAddr) {
+      return;
+    }
+    const wasmState = getWasmConnState();
+    if (wasmState !== null && wasmState <= 1) {
+      return;
+    }
+    const gen = ++state.net.redialGen;
+    state.net.redialing = true;
+    appendConsole(
+      `[WT] Starting transparent in-place WebTransport redial (${triggerType}: ${detail}) to ${state.net.wtUrl}...`
+    );
+    redialTransportInPlace(gen);
+  }
+
+  async function redialTransportInPlace(gen) {
+    const startedAt = performance.now();
+    const targetWtUrl = state.net.wtUrl;
+    const ipTuple = state.net.targetIp;
+    const port = state.net.targetPort;
+    let curHash = state.net.effectiveHash || '';
+    let reprobed = false;
+
+    for (let i = 0; i < WT_REDIAL_BACKOFF_MS.length; i++) {
+      const delayMs = WT_REDIAL_BACKOFF_MS[i];
+      await new Promise((resolve) => {
+        state.net.redialTimer = setTimeout(() => {
+          state.net.redialTimer = null;
+          resolve();
+        }, delayMs);
+      });
+
+      if (gen !== state.net.redialGen || state.net.manualClose || !state.net.redialing) {
+        return;
+      }
+      const wasmState = getWasmConnState();
+      if (wasmState !== null && wasmState <= 1) {
+        state.net.redialing = false;
+        appendConsole('[WT] Stopping redial: OpenJK client disconnected.');
+        return;
+      }
+      if (performance.now() - startedAt > WT_REDIAL_MAX_WINDOW_MS) {
+        break;
+      }
+
+      const attempt = i + 1;
+      state.net.redialCount++;
+      try {
+        const reuseWorker = state.net.usingWorker ? state.net.worker : null;
+        const session = await openWebTransportSession(
+          targetWtUrl,
+          curHash,
+          ipTuple,
+          port,
+          3000,
+          reuseWorker
+        );
+        if (gen !== state.net.redialGen || state.net.manualClose) {
+          return;
+        }
+        const stillCurrent = session.usingWorker
+          ? state.net.worker === session.handle && state.net.workerSessionId === session.sid
+          : state.net.transport === session.handle;
+        if (!stillCurrent) {
+          return;
+        }
+        state.net.ready = true;
+        state.net.connecting = false;
+        state.net.redialing = false;
+        state.net.redialSuccessCount++;
+        state.net.lastRedialMs = Math.round(performance.now() - startedAt);
+        state.net.lastError = '';
+        state.net.effectiveHash = curHash;
+        appendConsole(
+          `[WT] Transparent redial succeeded in ${state.net.lastRedialMs}ms (attempt #${attempt}, maxDatagramSize=${session.maxDatagramSize}B, hwm=${session.hwmApplied ? '32' : 'default'}).`
+        );
+
+        // Flush newest queued Wasm netchan packets immediately so Server B receives our qport right away
+        const queued = state.net.outboundQueue.splice(0);
+        for (const pkt of queued) {
+          sendPayloadOverTransport(pkt);
+        }
+        return;
+      } catch (err) {
+        if (gen !== state.net.redialGen || state.net.manualClose) {
+          return;
+        }
+        const errMsg = String(err && err.message ? err.message : err);
+        state.net.lastError = errMsg;
+        appendConsole(`[WT] Redial attempt #${attempt} failed (${errMsg}); retrying...`);
+
+        // Refresh certificate hash once if self-signed cert rotated / differs on target host
+        if (!state.net.manualHash && !reprobed) {
+          reprobed = true;
+          try {
+            const fresh = await probeWtCertificate(targetWtUrl, { refresh: true });
+            if (gen !== state.net.redialGen || state.net.manualClose) return;
+            if (fresh && !fresh.unavailable) {
+              state.net.lastProbe = fresh;
+              const freshHash = fresh.requiresHash ? (fresh.certHashBase64 || '') : '';
+              if (freshHash !== curHash) {
+                curHash = freshHash;
+                state.net.effectiveHash = curHash;
+                appendConsole('[WT] Updated certificate hash from on-demand probe during redial.');
+              }
+            }
+          } catch (_) {
+            // Probe failure is non-fatal; keep retrying with existing hash
+          }
+        }
+      }
+    }
+
+    if (gen === state.net.redialGen) {
+      state.net.redialing = false;
+      appendConsole('[WT] Transparent WebTransport redial exhausted retry window.');
+    }
   }
 
   async function openTransportWithProbe(targetWtUrl, manualHash, parsed, viaProxy, timeoutMs) {
@@ -2185,6 +2367,7 @@
       }
     }
 
+    state.net.effectiveHash = effectiveHash;
     appendConsole(`[WT] Opening WebTransport session to ${targetWtUrl}...`);
     try {
       return await openWebTransportSession(
@@ -2205,6 +2388,7 @@
           if (freshHash !== effectiveHash) {
             appendConsole('[WT] Detected rotated remote certificate; retrying WebTransport...');
             effectiveHash = freshHash;
+            state.net.effectiveHash = effectiveHash;
             return await openWebTransportSession(
               targetWtUrl,
               effectiveHash,
@@ -2242,6 +2426,15 @@
       : (state.wtConfig.certHashBase64 || '').trim();
     const playerName = merged.playerName;
 
+    state.net.manualClose = false;
+    state.net.wasReady = false;
+    state.net.manualHash = manualHash;
+    state.net.effectiveHash = manualHash;
+    state.net.redialCount = 0;
+    state.net.redialSuccessCount = 0;
+    state.net.lastRedialMs = 0;
+    state.net.lastCloseCode = null;
+    state.net.lastCloseReason = '';
     state.net.wtUrl = activeWtUrl;
     state.net.targetAddr = parsed.canonical;
     state.net.targetIp = parsed.ipTuple;
@@ -2277,6 +2470,8 @@
       const reason = primaryErr && primaryErr.message ? primaryErr.message : String(primaryErr);
       appendConsole(`[WT] LAN gateway unreachable (${activeWtUrl}: ${reason}); falling back to ${plan.fallbackWtUrl}...`);
       await closeTransport();
+      state.net.manualClose = false;
+      state.net.wasReady = false;
       activeWtUrl = plan.fallbackWtUrl;
       state.net.wtUrl = activeWtUrl;
       state.net.lanBypassActive = false;
@@ -2304,6 +2499,7 @@
     }
 
     state.net.ready = true;
+    state.net.wasReady = true;
     state.net.connecting = false;
     state.net.sessionStartedAt = Date.now();
 
@@ -2346,6 +2542,9 @@
   }
 
   async function disconnectFromServer() {
+    state.net.manualClose = true;
+    state.net.wasReady = false;
+    cancelTransportRedial();
     releaseAllTouchInputs();
     callWasm('JK_Disconnect', null, [], []);
     // Allow 2-3 Com_Frame ticks so CL_Disconnect can transmit its reliable
@@ -6690,6 +6889,12 @@
     getNetStats: () => ({
       ready: state.net.ready,
       connecting: state.net.connecting,
+      redialing: Boolean(state.net.redialing),
+      redialCount: state.net.redialCount,
+      redialSuccessCount: state.net.redialSuccessCount,
+      lastRedialMs: state.net.lastRedialMs,
+      lastCloseCode: state.net.lastCloseCode,
+      lastCloseReason: state.net.lastCloseReason,
       wtWorker: Boolean(state.net.usingWorker),
       maxDatagramSize: state.net.maxDatagramSize,
       hwmApplied: Boolean(state.net.hwmApplied),
