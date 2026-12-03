@@ -2740,7 +2740,7 @@
     }
 
     updateMobileControlsVisibility(st);
-    if (!skipResize) {
+    if (!skipResize || lastWasmViewportW === 0 || lastWasmViewportH === 0) {
       resizeCanvasToViewport();
     }
   }
@@ -3219,9 +3219,11 @@
       canvas.height = height;
     }
     if (state.engineReady && (force || width !== lastWasmViewportW || height !== lastWasmViewportH)) {
-      lastWasmViewportW = width;
-      lastWasmViewportH = height;
-      callWasm('JK_DemoResizeViewport', 'number', ['number', 'number'], [width, height]);
+      const applied = callWasm('JK_DemoResizeViewport', 'number', ['number', 'number'], [width, height]);
+      if (applied === 1) {
+        lastWasmViewportW = width;
+        lastWasmViewportH = height;
+      }
     }
     return { width, height };
   }
@@ -5662,6 +5664,12 @@
       updateOrientationUI();
       layoutToasts();
     });
+    const viewportWrap = document.getElementById('viewport-wrap');
+    if (viewportWrap && typeof ResizeObserver === 'function') {
+      new ResizeObserver(() => {
+        updateOrientationUI();
+      }).observe(viewportWrap);
+    }
     origDocAddEventListener.call(document, 'fullscreenchange', () => {
       updateOrientationUI();
       setTimeout(() => updateOrientationUI(), 80);
@@ -6695,7 +6703,7 @@
       noInitialRun: false,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-6' : '?v=live-mvp-13');
+        return '/' + path + (useNewmod ? '?v=live-newmod-7' : '?v=live-mvp-13');
       },
       preRun: [
         function () {
@@ -6808,7 +6816,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-6' : '/openjk.js?v=live-mvp-13';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-7' : '/openjk.js?v=live-mvp-13';
     script.async = true;
     document.body.appendChild(script);
   }
