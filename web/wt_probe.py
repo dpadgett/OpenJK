@@ -36,10 +36,10 @@ except ImportError:
     if os.path.isdir(PYDEPS_DIR) and PYDEPS_DIR not in sys.path:
         sys.path.insert(0, PYDEPS_DIR)
 
-from aioquic.asyncio import connect as quic_connect
 from aioquic.asyncio.protocol import QuicConnectionProtocol
 from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.connection import QuicConnection
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -343,13 +343,43 @@ async def probe_quic_certificate_async(
     settings_wait = min(0.35, max(0.12, timeout * 0.35))
 
     async def _do_handshake() -> Tuple[x509.Certificate, str, Optional[Dict[int, int]]]:
-        async with quic_connect(
-            resolved_ip,
-            port,
-            configuration=cfg,
-            create_protocol=_H3ProbeProtocol,
-            wait_connected=True,
-        ) as protocol:
+        loop = asyncio.get_running_loop()
+        infos = await loop.getaddrinfo(resolved_ip, port, type=socket.SOCK_DGRAM)
+        if not infos:
+            raise ProbeError(f"No UDP socket address for {resolved_ip}:{port}", status_code=502)
+        addr = infos[0][4]
+        try:
+            sock = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            try:
+                sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                sock.bind(("::", 0, 0, 0))
+            except Exception:
+                sock.close()
+                raise
+            if len(addr) == 2:
+                addr = ("::ffff:" + addr[0], addr[1], 0, 0)
+        except OSError:
+            if len(addr) != 2:
+                raise ProbeError(f"IPv6 unavailable for probing {resolved_ip}:{port}", status_code=502)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                sock.bind(("0.0.0.0", 0))
+            except Exception:
+                sock.close()
+                raise
+
+        connection = QuicConnection(configuration=cfg)
+        try:
+            transport, protocol = await loop.create_datagram_endpoint(
+                lambda: _H3ProbeProtocol(connection),
+                sock=sock,
+            )
+        except BaseException:
+            sock.close()
+            raise
+        try:
+            protocol.connect(addr, transmit=True)
+            await protocol.wait_connected()
             cert = _extract_peer_leaf_cert(protocol)
             if cert is None:
                 raise ProbeError("Remote QUIC endpoint did not present a TLS certificate", status_code=502)
@@ -360,6 +390,24 @@ async def probe_quic_certificate_async(
                 except asyncio.TimeoutError:
                     pass
             return cert, alpn, protocol.received_settings
+        finally:
+            # Send CONNECTION_CLOSE cleanly and close transport immediately without waiting
+            # 3*PTO (~600-900ms) in aioquic's wait_closed() draining period.
+            protocol._connected_waiter = None
+            try:
+                protocol.close()
+            except Exception:
+                pass
+            tx_task = getattr(protocol, "_transmit_task", None)
+            if tx_task is not None:
+                tx_task.cancel()
+                protocol._transmit_task = None
+            timer = getattr(protocol, "_timer", None)
+            if timer is not None:
+                timer.cancel()
+                protocol._timer = None
+                protocol._timer_at = None
+            transport.close()
 
     t0 = time.monotonic()
     try:
