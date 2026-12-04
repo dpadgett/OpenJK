@@ -66,6 +66,26 @@ def _is_rfc1918_ipv4(ip_obj) -> bool:
     return isinstance(ip_obj, ipaddress.IPv4Address) and any(ip_obj in net for net in _RFC1918_NETS)
 
 
+def _is_local_or_lan_host(raw_host: str) -> bool:
+    h = (raw_host or "").strip().lower()
+    if not h:
+        return False
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if h in ("localhost", "127.0.0.1", "::1") or h.endswith(".local"):
+        return True
+    ip_obj = _parse_ip_addr(h)
+    if ip_obj is None:
+        return False
+    return bool(ip_obj.is_loopback or _is_rfc1918_ipv4(ip_obj))
+
+
+def _format_wt_url(host: str, wt_port: int, game_port: int) -> str:
+    h = (host or "").strip()
+    host_fmt = f"[{h}]" if (":" in h and not h.startswith("[")) else h
+    return f"https://{host_fmt}:{int(wt_port)}/jk/{int(game_port)}"
+
+
 def _is_trusted_reverse_proxy(ip_obj) -> bool:
     if ip_obj is None:
         return False
@@ -769,14 +789,19 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
                 and (client_ip in wt_lan_net)
                 and wt_lan_url != public_wt_url
             )
+            effective_wt_url = wt_lan_url if use_lan_bypass else public_wt_url
+            eff_wt_host = (urllib.parse.urlsplit(effective_wt_url).hostname or "").strip().lower()
+            lan_gateway_available = bool(use_lan_bypass or _is_local_or_lan_host(eff_wt_host))
             payload = {
-                "wtUrl": wt_lan_url if use_lan_bypass else public_wt_url,
+                "wtUrl": effective_wt_url,
                 "serverAddr": getattr(self.server, "wt_server", "127.0.0.1:29070"),
                 "certHashBase64": cert_hash,
                 "probeAvailable": getattr(self.server, "wt_prober", None) is not None,
+                "lanGatewayAvailable": lan_gateway_available,
             }
             if use_lan_bypass:
                 payload["wtUrlFallback"] = public_wt_url
+                payload["wtLanUrl"] = wt_lan_url
                 payload["lanBypass"] = True
             self._send_json(200, payload, head_only=head_only)
             return
@@ -787,7 +812,11 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             force_refresh = refresh_raw in ("1", "true", "yes")
             browser = getattr(self.server, "server_browser", None)
             if browser is None:
-                self._send_json(200, {"ok": True, "servers": [], "updatedAt": 0}, head_only=head_only)
+                self._send_json(
+                    200,
+                    {"ok": True, "servers": [], "updatedAt": 0, "wtProbePending": False, "wtGatewayCount": 0},
+                    head_only=head_only,
+                )
                 return
             try:
                 payload = browser.get_servers(force_refresh=force_refresh)
@@ -1224,7 +1253,26 @@ def _query_jka_getstatus(
     is_featured = bool(is_local or "jactf" in lower_name or "pug" in lower_name)
     addr_str = display_addr or f"{host}:{port}"
 
-    return {
+    raw_wt_url = _sanitize_jka_text(info.get("wt_url") or info.get("net_wturl") or "")[:256]
+    raw_wt_port = (info.get("wt_port") or info.get("net_wtport") or "").strip()
+    wt_port_hint: Optional[int] = None
+    if raw_wt_port:
+        try:
+            p_val = int(raw_wt_port)
+            if 1 <= p_val <= 65535:
+                wt_port_hint = p_val
+        except ValueError:
+            wt_port_hint = None
+    wt_enable_hint = (info.get("net_wtenable") or info.get("wt_enable") or "").strip() == "1"
+    wt_hints = None
+    if raw_wt_url or wt_port_hint is not None or wt_enable_hint:
+        wt_hints = {
+            "wtUrl": raw_wt_url,
+            "wtPort": wt_port_hint,
+            "wtEnable": wt_enable_hint,
+        }
+
+    result = {
         "address": addr_str,
         "name": raw_name,
         "cleanName": clean_name,
@@ -1243,12 +1291,19 @@ def _query_jka_getstatus(
         "isLocal": bool(is_local),
         "isFeatured": is_featured,
     }
+    if wt_hints is not None:
+        result["_wtHints"] = wt_hints
+    return result
 
 
-def _fetch_master_server_list(timeout: float = 0.85) -> List[Tuple[str, int]]:
+def _fetch_master_server_list(
+    timeout: float = 0.85,
+    master_servers: Optional[List[Tuple[str, int]]] = None,
+) -> List[Tuple[str, int]]:
     addrs: List[Tuple[str, int]] = []
     seen = set()
-    for m_host, m_port in _JKA_MASTER_SERVERS:
+    masters = _JKA_MASTER_SERVERS if master_servers is None else master_servers
+    for m_host, m_port in masters:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.settimeout(timeout)
         try:
@@ -1287,18 +1342,76 @@ def _fetch_master_server_list(timeout: float = 0.85) -> List[Tuple[str, int]]:
     return addrs
 
 
-class ServerBrowserCache:
-    """Thread-safe cached JKA master + UDP getstatus server browser."""
+_NO_WT_FIELDS = {
+    "hasOwnGateway": False,
+    "wtUrl": "",
+    "wtMode": "",
+    "wtCertHash": "",
+    "wtRequiresHash": False,
+}
 
-    def __init__(self, default_server: str = "", cache_ttl: float = 20.0, min_refresh_interval: float = 4.0):
+
+class ServerBrowserCache:
+    """Thread-safe cached JKA master + UDP getstatus server browser with WT gateway discovery."""
+
+    def __init__(
+        self,
+        default_server: str = "",
+        default_wt_url: str = "",
+        wt_prober=None,
+        cache_ttl: float = 20.0,
+        min_refresh_interval: float = 4.0,
+        wt_positive_ttl: float = 300.0,
+        wt_negative_ttl: float = 300.0,
+        wt_probe_timeout: float = 0.9,
+        wt_probe_concurrency: int = 48,
+        master_servers: Optional[List[Tuple[str, int]]] = None,
+    ):
         self.default_server = (default_server or "").strip()
+        self.default_wt_url = (default_wt_url or "").strip()
+        self.wt_prober = wt_prober
         self.cache_ttl = max(5.0, float(cache_ttl))
         self.min_refresh_interval = max(2.0, float(min_refresh_interval))
+        self.wt_positive_ttl = max(15.0, float(wt_positive_ttl))
+        self.wt_negative_ttl = max(15.0, float(wt_negative_ttl))
+        self.wt_probe_timeout = max(0.3, float(wt_probe_timeout))
+        self.wt_probe_concurrency = max(1, int(wt_probe_concurrency))
+        self.master_servers = master_servers
         self._lock = threading.Lock()
         self._refresh_lock = threading.Lock()
         self._cached_servers: List[dict] = []
+        self._server_wt_plans: Dict[str, dict] = {}
+        self._wt_endpoint_cache: Dict[Tuple[str, int], Tuple[float, dict]] = {}
+        self._wt_probe_pending: bool = False
+        self._wt_bg_thread: Optional[threading.Thread] = None
         self._updated_at: float = 0.0
         self._last_scan_ms: int = 0
+
+    @staticmethod
+    def _server_sort_key(s: dict) -> tuple:
+        return (
+            0 if s.get("isLocal") else 1,
+            0 if s.get("hasOwnGateway") else 1,
+            0 if s.get("isFeatured") else 1,
+            -int(s.get("humans", 0)),
+            -int(s.get("players", 0)),
+            int(s.get("ping", 9999)),
+            (s.get("cleanName") or "").lower(),
+        )
+
+    @staticmethod
+    def _wt_probe_priority_key(s: dict) -> tuple:
+        gt = int(s.get("gametype", 0))
+        humans = int(s.get("humans", 0))
+        return (
+            0 if s.get("isLocal") else 1,
+            0 if s.get("isFeatured") else 1,
+            0 if gt in (8, 9) else 1,
+            0 if humans > 0 else 1,
+            -humans,
+            -int(s.get("players", 0)),
+            int(s.get("ping", 9999)),
+        )
 
     def warm_async(self) -> None:
         t = threading.Thread(target=self._safe_warm, name="jka-server-browser-warm", daemon=True)
@@ -1309,6 +1422,317 @@ class ServerBrowserCache:
             self.get_servers(force_refresh=True)
         except Exception:
             pass
+
+    def _normalize_advertised_wt_url(
+        self, raw_url: str, game_port: int, *, allow_extra: bool = False
+    ) -> Optional[Tuple[str, int, str]]:
+        if self.wt_prober is None:
+            return None
+        cleaned = (raw_url or "").strip()
+        if not cleaned or len(cleaned) > 256 or any(c.isspace() for c in cleaned):
+            return None
+        try:
+            target_host, target_port, _resolved_ip = self.wt_prober.validate_url(
+                cleaned, allow_extra=allow_extra
+            )
+        except (ProbeError, ValueError):
+            return None
+        parsed = urllib.parse.urlsplit(cleaned)
+        host_fmt = f"[{target_host}]" if (":" in target_host and not target_host.startswith("[")) else target_host
+        try:
+            explicit_port = parsed.port
+        except ValueError:
+            return None
+        netloc = f"{host_fmt}:{target_port}" if explicit_port is not None else host_fmt
+        path = parsed.path if (parsed.path and parsed.path != "/") else f"/jk/{int(game_port)}"
+        norm_url = urllib.parse.urlunsplit(("https", netloc, path, parsed.query, ""))
+        return target_host, target_port, norm_url
+
+    def _build_wt_plan(self, addr: str, is_local: bool, hints: Optional[dict]) -> dict:
+        hp = _parse_host_port(addr)
+        if hp is None or self.wt_prober is None:
+            return {"stage1": [], "stage2": [], "syncPriority": False, "allowExtra": bool(is_local)}
+
+        host, game_port = hp
+        stage1: List[Tuple[str, int, str, str]] = []
+        stage2: List[Tuple[str, int, str, str]] = []
+        seen = set()
+        has_valid_hint = False
+
+        def _add(target_list: List[Tuple[str, int, str, str]], p_host: str, p_port: int, url: str, mode: str) -> bool:
+            key = (p_host.lower(), int(p_port))
+            if key in seen:
+                return False
+            seen.add(key)
+            target_list.append((p_host, int(p_port), url, mode))
+            return True
+
+        # Tier 1: Explicit serverinfo hints (wt_url/net_wturl, wt_port/net_wtport, net_wtenable)
+        if isinstance(hints, dict):
+            raw_hint_url = (hints.get("wtUrl") or "").strip()
+            if raw_hint_url:
+                norm = self._normalize_advertised_wt_url(raw_hint_url, game_port, allow_extra=False)
+                if norm is not None:
+                    h_host, h_port, h_url = norm
+                    if _add(stage1, h_host, h_port, h_url, "advertised"):
+                        has_valid_hint = True
+            hint_port = hints.get("wtPort")
+            if isinstance(hint_port, int) and 1 <= hint_port <= 65535:
+                try:
+                    self.wt_prober.validate_host_port(host, hint_port, allow_extra=bool(is_local))
+                except (ProbeError, ValueError):
+                    pass
+                else:
+                    mode = "embedded" if hint_port == game_port else "advertised"
+                    if _add(stage1, host, hint_port, _format_wt_url(host, hint_port, game_port), mode):
+                        has_valid_hint = True
+            if hints.get("wtEnable"):
+                try:
+                    self.wt_prober.validate_host_port(host, game_port, allow_extra=bool(is_local))
+                except (ProbeError, ValueError):
+                    pass
+                else:
+                    if _add(stage1, host, game_port, _format_wt_url(host, game_port, game_port), "embedded"):
+                        has_valid_hint = True
+
+        # Tier 2: Embedded single-socket WebTransport on the server's game port (preferred over :4433)
+        _add(stage1, host, game_port, _format_wt_url(host, game_port, game_port), "embedded")
+
+        # Tier 3: Co-hosted WebTransport sidecar on :4433
+        _add(stage2, host, 4433, _format_wt_url(host, 4433, game_port), "sidecar")
+
+        # Tier 4 (isLocal fallback only): configured default_wt_url if different from Tiers 1..3
+        if is_local and self.default_wt_url:
+            norm_def = self._normalize_advertised_wt_url(self.default_wt_url, game_port, allow_extra=True)
+            if norm_def is not None:
+                d_host, d_port, d_url = norm_def
+                mode = "embedded" if d_port == game_port else "sidecar"
+                _add(stage2, d_host, d_port, d_url, mode)
+
+        return {
+            "stage1": stage1,
+            "stage2": stage2,
+            "syncPriority": bool(is_local or has_valid_hint),
+            "allowExtra": bool(is_local),
+        }
+
+    def _cache_get_endpoint_locked(self, key: Tuple[str, int], now: float) -> Optional[dict]:
+        item = self._wt_endpoint_cache.get(key)
+        if item is None:
+            return None
+        expires_at, data = item
+        if now >= expires_at:
+            return None
+        return data
+
+    def _cache_put_endpoints_locked(
+        self,
+        probed_targets: List[Tuple[str, int]],
+        results: Dict[Tuple[str, int], Optional[dict]],
+    ) -> None:
+        now = time.time()
+        for host, port in probed_targets:
+            key = (host.lower(), int(port))
+            res = results.get(key)
+            if isinstance(res, dict) and res.get("ok") and res.get("browserUsable"):
+                rem = float(res.get("remainingSeconds", self.wt_positive_ttl))
+                ttl = min(self.wt_positive_ttl, max(10.0, rem - 60.0))
+                entry = {
+                    "usable": True,
+                    "certHash": str(res.get("certHashBase64") or ""),
+                    "requiresHash": bool(res.get("requiresHash", False)),
+                }
+                self._wt_endpoint_cache[key] = (now + ttl, entry)
+            else:
+                entry = {"usable": False, "certHash": "", "requiresHash": False}
+                self._wt_endpoint_cache[key] = (now + self.wt_negative_ttl, entry)
+
+    def _resolve_plan_from_cache_locked(self, plan: dict, now: float) -> Tuple[dict, bool]:
+        stage1 = plan.get("stage1") or ()
+        stage2 = plan.get("stage2") or ()
+        if not stage1 and not stage2:
+            return dict(_NO_WT_FIELDS), False
+
+        provisional: Optional[dict] = None
+        saw_uncached_s1 = False
+        for p_host, p_port, wt_url, wt_mode in stage1:
+            entry = self._cache_get_endpoint_locked((p_host.lower(), p_port), now)
+            if entry is None:
+                saw_uncached_s1 = True
+                continue
+            if entry.get("usable"):
+                fields = {
+                    "hasOwnGateway": True,
+                    "wtUrl": wt_url,
+                    "wtMode": wt_mode,
+                    "wtCertHash": entry.get("certHash", ""),
+                    "wtRequiresHash": bool(entry.get("requiresHash", False)),
+                }
+                if not saw_uncached_s1:
+                    return fields, False
+                if provisional is None:
+                    provisional = fields
+
+        if saw_uncached_s1:
+            return (provisional if provisional is not None else dict(_NO_WT_FIELDS)), True
+
+        # All stage1 candidates were cached negative; evaluate stage2
+        saw_uncached_s2 = False
+        for p_host, p_port, wt_url, wt_mode in stage2:
+            entry = self._cache_get_endpoint_locked((p_host.lower(), p_port), now)
+            if entry is None:
+                saw_uncached_s2 = True
+                continue
+            if entry.get("usable"):
+                fields = {
+                    "hasOwnGateway": True,
+                    "wtUrl": wt_url,
+                    "wtMode": wt_mode,
+                    "wtCertHash": entry.get("certHash", ""),
+                    "wtRequiresHash": bool(entry.get("requiresHash", False)),
+                }
+                if not saw_uncached_s2:
+                    return fields, False
+                if provisional is None:
+                    provisional = fields
+
+        if saw_uncached_s2:
+            return (provisional if provisional is not None else dict(_NO_WT_FIELDS)), True
+
+        return dict(_NO_WT_FIELDS), False
+
+    def _probe_plans(self, plans: List[dict]) -> None:
+        if self.wt_prober is None or not plans:
+            return
+
+        def _probe_stage_targets(targets_public: List[Tuple[str, int]], targets_extra: List[Tuple[str, int]]) -> None:
+            if targets_public:
+                res_pub = self.wt_prober.probe_batch(
+                    targets_public,
+                    timeout=self.wt_probe_timeout,
+                    concurrency=self.wt_probe_concurrency,
+                    allow_extra=False,
+                )
+                with self._lock:
+                    self._cache_put_endpoints_locked(targets_public, res_pub)
+            if targets_extra:
+                res_ext = self.wt_prober.probe_batch(
+                    targets_extra,
+                    timeout=self.wt_probe_timeout,
+                    concurrency=self.wt_probe_concurrency,
+                    allow_extra=True,
+                )
+                with self._lock:
+                    self._cache_put_endpoints_locked(targets_extra, res_ext)
+
+        # Stage 1: explicit hints + embedded game ports
+        s1_pub: List[Tuple[str, int]] = []
+        s1_ext: List[Tuple[str, int]] = []
+        seen_pub = set()
+        seen_ext = set()
+        now = time.time()
+        with self._lock:
+            for plan in plans:
+                allow_extra = bool(plan.get("allowExtra"))
+                for p_host, p_port, _u, _m in plan.get("stage1") or ():
+                    key = (p_host.lower(), p_port)
+                    if self._cache_get_endpoint_locked(key, now) is not None:
+                        continue
+                    if allow_extra:
+                        if key not in seen_ext:
+                            seen_ext.add(key)
+                            s1_ext.append((p_host, p_port))
+                    else:
+                        if key not in seen_pub:
+                            seen_pub.add(key)
+                            s1_pub.append((p_host, p_port))
+        _probe_stage_targets(s1_pub, s1_ext)
+
+        # Stage 2: co-hosted :4433 sidecars (+ default_wt_url for isLocal) ONLY for stage1 misses
+        s2_pub: List[Tuple[str, int]] = []
+        s2_ext: List[Tuple[str, int]] = []
+        seen_pub2 = set()
+        seen_ext2 = set()
+        now2 = time.time()
+        with self._lock:
+            for plan in plans:
+                # Skip stage2 if stage1 already yielded a usable gateway
+                s1_hit = False
+                for p_host, p_port, _u, _m in plan.get("stage1") or ():
+                    ent = self._cache_get_endpoint_locked((p_host.lower(), p_port), now2)
+                    if ent is not None and ent.get("usable"):
+                        s1_hit = True
+                        break
+                if s1_hit:
+                    continue
+                allow_extra = bool(plan.get("allowExtra"))
+                for p_host, p_port, _u, _m in plan.get("stage2") or ():
+                    key = (p_host.lower(), p_port)
+                    if self._cache_get_endpoint_locked(key, now2) is not None:
+                        continue
+                    if allow_extra:
+                        if key not in seen_ext2:
+                            seen_ext2.add(key)
+                            s2_ext.append((p_host, p_port))
+                    else:
+                        if key not in seen_pub2:
+                            seen_pub2.add(key)
+                            s2_pub.append((p_host, p_port))
+        _probe_stage_targets(s2_pub, s2_ext)
+
+    def _ensure_wt_bg_thread_locked(self) -> None:
+        if self.wt_prober is None:
+            self._wt_probe_pending = False
+            return
+        if self._wt_bg_thread is not None and self._wt_bg_thread.is_alive():
+            return
+        t = threading.Thread(target=self._wt_bg_worker, name="jka-server-wt-probe", daemon=True)
+        self._wt_bg_thread = t
+        t.start()
+
+    def _wt_bg_worker(self) -> None:
+        first_wave = True
+        while True:
+            with self._lock:
+                now = time.time()
+                pending_items = []
+                for srv in self._cached_servers:
+                    plan = self._server_wt_plans.get(srv.get("address", ""))
+                    if not plan:
+                        continue
+                    _, needs_probe = self._resolve_plan_from_cache_locked(plan, now)
+                    if needs_probe:
+                        pending_items.append((srv, plan))
+                if not pending_items:
+                    self._wt_probe_pending = False
+                    self._wt_bg_thread = None
+                    return
+                pending_items.sort(key=lambda pair: self._wt_probe_priority_key(pair[0]))
+                batch_size = 48 if first_wave else 96
+                wave_plans = [plan for _, plan in pending_items[:batch_size]]
+                first_wave = False
+
+            try:
+                self._probe_plans(wave_plans)
+            except Exception:
+                pass
+
+            with self._lock:
+                now = time.time()
+                any_still_pending = False
+                for srv in self._cached_servers:
+                    plan = self._server_wt_plans.get(srv.get("address", ""))
+                    if plan is None:
+                        continue
+                    wt_fields, needs_probe = self._resolve_plan_from_cache_locked(plan, now)
+                    srv.update(wt_fields)
+                    if needs_probe:
+                        any_still_pending = True
+                self._cached_servers.sort(key=self._server_sort_key)
+                self._wt_probe_pending = any_still_pending
+                if not any_still_pending:
+                    self._wt_bg_thread = None
+                    return
 
     def get_servers(self, force_refresh: bool = False) -> dict:
         now = time.time()
@@ -1331,27 +1755,35 @@ class ServerBrowserCache:
                     return self._build_response(cached=True)
 
             t0 = time.monotonic()
-            servers = self._scan_all()
+            servers, plans_by_addr, any_pending = self._scan_all()
             scan_ms = int(round((time.monotonic() - t0) * 1000))
             with self._lock:
                 self._cached_servers = servers
+                self._server_wt_plans = plans_by_addr
                 self._updated_at = time.time()
                 self._last_scan_ms = scan_ms
+                self._wt_probe_pending = bool(any_pending and self.wt_prober is not None)
+                if self._wt_probe_pending:
+                    self._ensure_wt_bg_thread_locked()
                 return self._build_response(cached=False)
 
     def _build_response(self, cached: bool) -> dict:
+        servers_copy = [dict(s) for s in self._cached_servers]
+        wt_count = sum(1 for s in servers_copy if s.get("hasOwnGateway"))
         return {
             "ok": True,
             "cached": cached,
             "updatedAt": int(self._updated_at * 1000),
             "scanMs": self._last_scan_ms,
             "defaultServer": self.default_server,
-            "servers": list(self._cached_servers),
+            "wtProbePending": bool(self._wt_probe_pending),
+            "wtGatewayCount": wt_count,
+            "servers": servers_copy,
         }
 
-    def _scan_all(self) -> List[dict]:
+    def _scan_all(self) -> Tuple[List[dict], Dict[str, dict], bool]:
         default_hp = _parse_host_port(self.default_server)
-        master_addrs = _fetch_master_server_list()
+        master_addrs = _fetch_master_server_list(master_servers=self.master_servers)
         targets: List[Tuple[str, int, str, bool]] = []
         seen_display = set()
 
@@ -1375,25 +1807,44 @@ class ServerBrowserCache:
                 res = _query_jka_getstatus("127.0.0.1", port, display_addr=disp, timeout=0.55, is_local=True)
             return res
 
-        results: List[dict] = []
+        raw_results: List[dict] = []
         if targets:
             workers = min(64, max(4, len(targets)))
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
                 for res in ex.map(_query_target, targets):
                     if res is not None:
-                        results.append(res)
+                        raw_results.append(res)
 
-        results.sort(
-            key=lambda s: (
-                0 if s.get("isLocal") else 1,
-                0 if s.get("isFeatured") else 1,
-                -int(s.get("humans", 0)),
-                -int(s.get("players", 0)),
-                int(s.get("ping", 9999)),
-                (s.get("cleanName") or "").lower(),
-            )
-        )
-        return results
+        plans_by_addr: Dict[str, dict] = {}
+        sync_plans: List[dict] = []
+        results: List[dict] = []
+        for res in raw_results:
+            hints = res.pop("_wtHints", None)
+            addr = res.get("address", "")
+            plan = self._build_wt_plan(addr, bool(res.get("isLocal")), hints)
+            plans_by_addr[addr] = plan
+            if plan.get("syncPriority"):
+                sync_plans.append(plan)
+            results.append(res)
+
+        if self.wt_prober is not None and sync_plans:
+            self._probe_plans(sync_plans)
+
+        any_pending = False
+        now = time.time()
+        with self._lock:
+            for srv in results:
+                plan = plans_by_addr.get(srv.get("address", ""))
+                if self.wt_prober is None or plan is None:
+                    srv.update(_NO_WT_FIELDS)
+                    continue
+                wt_fields, needs_probe = self._resolve_plan_from_cache_locked(plan, now)
+                srv.update(wt_fields)
+                if needs_probe:
+                    any_pending = True
+
+        results.sort(key=self._server_sort_key)
+        return results, plans_by_addr, any_pending
 
 
 class OpenJKHTTPServer(ThreadingHTTPServer):
@@ -1415,6 +1866,8 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         wt_prober=None,
         dl_cache_dir="",
         allow_private_fetch=False,
+        master_servers=None,
+        warm_server_browser=True,
     ):
         super().__init__(server_address, RequestHandlerClass)
         self.web_dir = web_dir
@@ -1443,8 +1896,14 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         self.manifest = build_manifest(self.pk3_dirs, demo_dirs)
         self.newmod_pk3_dirs = [os.path.join(self.web_dir, "newmod-assets")] + list(self.pk3_dirs)
         self.newmod_manifest_pk3s = build_newmod_pk3_entries(self.newmod_pk3_dirs)
-        self.server_browser = ServerBrowserCache(default_server=self.wt_server)
-        self.server_browser.warm_async()
+        self.server_browser = ServerBrowserCache(
+            default_server=self.wt_server,
+            default_wt_url=self.wt_url,
+            wt_prober=self.wt_prober,
+            master_servers=master_servers,
+        )
+        if warm_server_browser:
+            self.server_browser.warm_async()
 
     def _get_dl_lock(self, key: str) -> threading.Lock:
         with self._dl_locks_guard:

@@ -63,9 +63,16 @@
     defaultWtConfig: {
       wtUrl: 'https://127.0.0.1:4433/jk/29070',
       wtUrlFallback: '',
+      wtLanUrl: '',
       lanBypass: false,
+      lanGatewayAvailable: false,
       serverAddr: '127.0.0.1:29070',
     },
+    customLanGatewayUrl: '',
+    explicitWtOrHostParam: false,
+    explicitServerParam: false,
+    explicitHashParam: false,
+    userEditedWtUrl: false,
     lastConnState: 0,
     uiMenuOpen: false,
     mobileMode: false,
@@ -109,6 +116,11 @@
       recent: [],
       filter: 'ctf',
       query: '',
+      showUnavailable: false,
+      wtProbePending: false,
+      wtGatewayCount: 0,
+      wtPollCount: 0,
+      wtPollTimer: null,
       loading: false,
       error: '',
       selectedAddr: '',
@@ -1823,9 +1835,125 @@
     return !s.includes(':');
   }
 
-  function resolveConnectionPlan(rawWtUrl, rawServerAddr) {
+  function isLocalOrLanHost(rawHost) {
+    let h = String(rawHost || '').trim().toLowerCase();
+    if (!h) return false;
+    if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1' || h.endsWith('.local')) {
+      return true;
+    }
+    const m = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!m) return false;
+    const a = parseInt(m[1], 10);
+    const b = parseInt(m[2], 10);
+    const c = parseInt(m[3], 10);
+    const d = parseInt(m[4], 10);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    if (a === 127 || a === 10) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    return false;
+  }
+
+  function isLocalOrLanWtUrl(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s || isBareGameAddress(s)) return false;
+    try {
+      const norm = normalizeWtUrl(s, 29070);
+      if (!norm) return false;
+      const u = new URL(norm);
+      return isLocalOrLanHost(u.hostname);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function replaceUrlHost(rawUrl, newHost) {
+    try {
+      const u = new URL(rawUrl);
+      const h = String(newHost || '').trim();
+      if (!h) return rawUrl;
+      u.hostname = h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
+      return u.toString();
+    } catch (_) {
+      return rawUrl;
+    }
+  }
+
+  function getEffectiveLanGatewayUrl() {
+    if (state.customLanGatewayUrl && isLocalOrLanWtUrl(state.customLanGatewayUrl)) {
+      return state.customLanGatewayUrl;
+    }
+    if (state.defaultWtConfig.wtLanUrl && isLocalOrLanWtUrl(state.defaultWtConfig.wtLanUrl)) {
+      return state.defaultWtConfig.wtLanUrl;
+    }
+    if (state.defaultWtConfig.wtUrl && isLocalOrLanWtUrl(state.defaultWtConfig.wtUrl)) {
+      return state.defaultWtConfig.wtUrl;
+    }
+    const wtInput = document.getElementById('input-wt-url');
+    const currentVal = (wtInput ? wtInput.value : state.wtConfig.wtUrl || '').trim();
+    if (currentVal && isLocalOrLanWtUrl(currentVal)) {
+      return normalizeWtUrl(currentVal, 29070);
+    }
+    return '';
+  }
+
+  function hasLanGateway() {
+    if (state.defaultWtConfig.lanGatewayAvailable) return true;
+    return Boolean(getEffectiveLanGatewayUrl());
+  }
+
+  function isServerJoinable(srv) {
+    if (!srv) return false;
+    if (srv.hasOwnGateway && srv.wtUrl) return true;
+    return hasLanGateway();
+  }
+
+  function getPreferredGatewayForServer(srv) {
+    if (srv && srv.hasOwnGateway && srv.wtUrl) {
+      if (srv.isLocal && state.defaultWtConfig.lanBypass && state.defaultWtConfig.wtLanUrl) {
+        try {
+          const lanHost = new URL(normalizeWtUrl(state.defaultWtConfig.wtLanUrl, 29070)).hostname;
+          if (lanHost) {
+            return replaceUrlHost(srv.wtUrl, lanHost);
+          }
+        } catch (_) {}
+      }
+      return srv.wtUrl;
+    }
+    const lanUrl = getEffectiveLanGatewayUrl();
+    if (lanUrl) return lanUrl;
+    return state.defaultWtConfig.wtUrl || '';
+  }
+
+  function findBrowserServerByAddr(addr) {
+    const target = String(addr || '').trim().toLowerCase();
+    if (!target) return null;
+    return (
+      state.serverBrowser.servers.find((s) => (s.address || '').trim().toLowerCase() === target) ||
+      null
+    );
+  }
+
+  function isDefaultOrLanGatewayUrl(rawUrl) {
+    const norm = normalizeWtUrl(rawUrl, 29070);
+    if (!norm) return false;
+    const candidates = [
+      state.defaultWtConfig.wtUrl,
+      state.defaultWtConfig.wtUrlFallback,
+      state.defaultWtConfig.wtLanUrl,
+      state.customLanGatewayUrl,
+    ];
+    for (const c of candidates) {
+      if (!c) continue;
+      if (normalizeWtUrl(c, 29070) === norm) return true;
+    }
+    return false;
+  }
+
+  function resolveConnectionPlan(rawWtUrl, rawServerAddr, opts = {}) {
     const fallbackDefaultWt = normalizeWtUrl(
-      state.defaultWtConfig.wtUrl || state.wtConfig.wtUrl,
+      getEffectiveLanGatewayUrl() || state.defaultWtConfig.wtUrl || state.wtConfig.wtUrl,
       29070
     );
     let wtInput = (rawWtUrl || '').trim();
@@ -1840,6 +1968,18 @@
       wtInput = fallbackDefaultWt;
     }
 
+    const matchedSrv = srvInput ? findBrowserServerByAddr(srvInput) : null;
+    if (
+      opts.preferServerOwnGateway !== false &&
+      matchedSrv &&
+      matchedSrv.hasOwnGateway &&
+      matchedSrv.wtUrl &&
+      (!wtInput ||
+        (!state.userEditedWtUrl && !state.explicitWtOrHostParam && isDefaultOrLanGatewayUrl(wtInput)))
+    ) {
+      wtInput = getPreferredGatewayForServer(matchedSrv);
+    }
+
     const fallbackPort = srvInput ? parseServerAddress(srvInput).port : 29070;
     const baseWtUrl = normalizeWtUrl(wtInput || fallbackDefaultWt, fallbackPort);
     if (!baseWtUrl) {
@@ -1848,13 +1988,17 @@
 
     const effectiveServerAddr = srvInput || deriveServerAddrFromWtUrl(baseWtUrl);
     const parsedServer = parseServerAddress(effectiveServerAddr);
+    const serverEntry = matchedSrv || findBrowserServerByAddr(effectiveServerAddr);
 
     let defaultWtOrigin = '';
+    let defaultWtHost = '';
     let fallbackWtOrigin = '';
     let fallbackWtHost = '';
     try {
       if (state.defaultWtConfig.wtUrl) {
-        defaultWtOrigin = new URL(normalizeWtUrl(state.defaultWtConfig.wtUrl, 29070)).origin;
+        const defU = new URL(normalizeWtUrl(state.defaultWtConfig.wtUrl, 29070));
+        defaultWtOrigin = defU.origin;
+        defaultWtHost = defU.hostname.replace(/^\[|\]$/g, '').toLowerCase();
       }
       if (state.defaultWtConfig.wtUrlFallback) {
         const fbU = new URL(normalizeWtUrl(state.defaultWtConfig.wtUrlFallback, 29070));
@@ -1862,6 +2006,15 @@
         fallbackWtHost = fbU.hostname.replace(/^\[|\]$/g, '').toLowerCase();
       }
     } catch (_) {}
+
+    let isOwnServerGateway = false;
+    if (serverEntry && serverEntry.hasOwnGateway && serverEntry.wtUrl) {
+      const ownNorm = normalizeWtUrl(serverEntry.wtUrl, parsedServer.port);
+      const prefNorm = normalizeWtUrl(getPreferredGatewayForServer(serverEntry), parsedServer.port);
+      if (baseWtUrl === ownNorm || baseWtUrl === prefNorm) {
+        isOwnServerGateway = true;
+      }
+    }
 
     let finalWtUrl = baseWtUrl;
     let fallbackWtUrl = '';
@@ -1876,13 +2029,18 @@
       const routePort = routeMatch ? parseInt(routeMatch[1], 10) : 29070;
       const isLocalLoopback = srvHost === '127.0.0.1' || srvHost === 'localhost';
       const usingDefaultLanGateway =
-        Boolean(fallbackWtOrigin) && u.origin === defaultWtOrigin && u.origin !== fallbackWtOrigin;
+        Boolean(fallbackWtHost) &&
+        Boolean(defaultWtHost) &&
+        wtHost === defaultWtHost &&
+        wtHost !== fallbackWtHost &&
+        (state.defaultWtConfig.lanBypass || u.origin === defaultWtOrigin);
       const matchesSidecarLocal =
+        isOwnServerGateway ||
         srvHost === wtHost ||
         (usingDefaultLanGateway && fallbackWtHost && srvHost === fallbackWtHost) ||
         (isLocalLoopback && (wtHost === '127.0.0.1' || wtHost === 'localhost'));
 
-      if (!isAlreadyProxy && (!matchesSidecarLocal || parsedServer.port !== routePort)) {
+      if (!isAlreadyProxy && (!matchesSidecarLocal || (!isOwnServerGateway && parsedServer.port !== routePort))) {
         const hostSegment =
           parsedServer.host.includes(':') && !parsedServer.host.startsWith('[')
             ? `[${parsedServer.host}]`
@@ -1898,7 +2056,9 @@
         const fbBaseObj = new URL(fallbackWtOrigin);
         fbUrlObj.protocol = fbBaseObj.protocol;
         fbUrlObj.hostname = fbBaseObj.hostname;
-        fbUrlObj.port = fbBaseObj.port;
+        if (u.origin === defaultWtOrigin && fbBaseObj.port) {
+          fbUrlObj.port = fbBaseObj.port;
+        }
         fallbackWtUrl = fbUrlObj.toString();
       }
     } catch (_) {}
@@ -4515,6 +4675,9 @@
       cleanName: entry.cleanName || entry.address.trim(),
       map: entry.map || '',
       gametypeLabel: entry.gametypeLabel || '',
+      hasOwnGateway: Boolean(entry.hasOwnGateway && entry.wtUrl),
+      wtUrl: entry.wtUrl || '',
+      wtMode: entry.wtMode || '',
       lastJoinedAt: Date.now(),
     });
     state.serverBrowser.recent = next.slice(0, 12);
@@ -4583,24 +4746,39 @@
     if (!tbody) return;
     const selectedLower = (state.serverBrowser.selectedAddr || '').trim().toLowerCase();
     for (const tr of tbody.querySelectorAll('tr[data-server-addr]')) {
-      const isSelected = (tr.dataset.serverAddr || '').toLowerCase() === selectedLower;
+      const unavailable = tr.classList.contains('srv-unavailable');
+      const isSelected = !unavailable && (tr.dataset.serverAddr || '').toLowerCase() === selectedLower;
       tr.classList.toggle('selected', isSelected);
+      if (isSelected) {
+        tr.setAttribute('aria-selected', 'true');
+      } else {
+        tr.removeAttribute('aria-selected');
+      }
       const btn = tr.querySelector('.btn-row-join');
-      if (btn) btn.classList.toggle('primary', isSelected);
+      if (btn) btn.classList.toggle('primary', isSelected && !btn.disabled);
     }
   }
 
   function selectServerEntry(srv, { connectNow = false } = {}) {
     if (!srv || !srv.address) return;
+    if (!isServerJoinable(srv)) return;
     const srvInput = document.getElementById('input-server-addr');
     const wtInput = document.getElementById('input-wt-url');
+    const hashInput = document.getElementById('input-cert-hash');
+    const prevAddr = (state.serverBrowser.selectedAddr || state.wtConfig.serverAddr || '').trim().toLowerCase();
+    const nextAddr = srv.address.trim().toLowerCase();
     if (srvInput) {
       srvInput.value = srv.address;
       srvInput.removeAttribute('aria-invalid');
     }
-    // Keep gateway URL synced to the default WebTransport gateway when picking from the browser
-    if (wtInput && state.defaultWtConfig.wtUrl) {
-      wtInput.value = state.defaultWtConfig.wtUrl;
+    const preferredWt = getPreferredGatewayForServer(srv);
+    if (preferredWt) {
+      if (wtInput) wtInput.value = preferredWt;
+      state.wtConfig.wtUrl = preferredWt;
+    }
+    if (prevAddr !== nextAddr) {
+      if (hashInput) hashInput.value = '';
+      state.wtConfig.certHashBase64 = '';
     }
     state.wtConfig.serverAddr = srv.address;
     state.serverBrowser.selectedAddr = srv.address;
@@ -4618,9 +4796,10 @@
     }
   }
 
-  function getFilteredServers() {
+  function getFilteredServerView() {
     const sb = state.serverBrowser;
     const q = (sb.query || '').trim().toLowerCase();
+    const lanAvail = hasLanGateway();
     let list;
     if (sb.filter === 'recent') {
       const byAddr = new Map(sb.servers.map((s) => [s.address.toLowerCase(), s]));
@@ -4642,6 +4821,9 @@
           ping: -1,
           isLocal: r.address.toLowerCase() === (state.defaultWtConfig.serverAddr || '').toLowerCase(),
           isFeatured: false,
+          hasOwnGateway: Boolean(r.hasOwnGateway && r.wtUrl),
+          wtUrl: r.wtUrl || '',
+          wtMode: r.wtMode || '',
           offline: true,
         };
       });
@@ -4659,7 +4841,19 @@
         return hay.includes(q);
       });
     }
-    return list;
+
+    let hiddenUnavailableCount = 0;
+    let visible = list;
+    if (!lanAvail && !sb.showUnavailable && sb.filter !== 'recent') {
+      visible = list.filter((s) => isServerJoinable(s));
+      hiddenUnavailableCount = list.length - visible.length;
+    }
+
+    return { visible, hiddenUnavailableCount, totalMatched: list.length, lanAvail };
+  }
+
+  function getFilteredServers() {
+    return getFilteredServerView().visible;
   }
 
   function renderServerTable() {
@@ -4668,14 +4862,34 @@
     if (!tbody) return;
 
     const sb = state.serverBrowser;
-    const filtered = getFilteredServers();
+    const { visible: filtered, hiddenUnavailableCount, lanAvail } = getFilteredServerView();
     const selectedLower = (sb.selectedAddr || '').trim().toLowerCase();
 
+    const showUnavailWrap = document.getElementById('server-show-unavailable-wrap');
+    const showUnavailChk = document.getElementById('chk-show-unavailable');
+    if (showUnavailWrap) showUnavailWrap.hidden = lanAvail;
+    if (showUnavailChk) showUnavailChk.checked = Boolean(sb.showUnavailable);
+
     if (metaEl) {
+      const pendingSuffix = sb.wtProbePending
+        ? ' (checking gateways…)'
+        : sb.loading
+          ? ' (updating…)'
+          : '';
       if (sb.loading && sb.servers.length === 0) {
         metaEl.textContent = 'Refreshing live servers…';
       } else if (sb.error && sb.servers.length === 0) {
         metaEl.textContent = 'Could not reach server list — use Direct Connect below';
+      } else if (!lanAvail && !sb.showUnavailable && sb.filter !== 'recent' && hiddenUnavailableCount > 0) {
+        metaEl.textContent = `${filtered.length} playable server${filtered.length === 1 ? '' : 's'} · ${hiddenUnavailableCount} without WebTransport hidden${pendingSuffix}`;
+      } else if (!lanAvail && (sb.showUnavailable || sb.filter === 'recent')) {
+        const playableCount = filtered.filter((s) => isServerJoinable(s)).length;
+        const unavailCount = filtered.length - playableCount;
+        if (unavailCount > 0) {
+          metaEl.textContent = `${playableCount} playable · ${unavailCount} unavailable${pendingSuffix}`;
+        } else {
+          metaEl.textContent = `${filtered.length} playable server${filtered.length === 1 ? '' : 's'}${pendingSuffix}`;
+        }
       } else {
         const modeLabel =
           sb.filter === 'ctf'
@@ -4685,7 +4899,7 @@
               : sb.filter === 'recent'
                 ? 'recent'
                 : 'online';
-        metaEl.textContent = `${filtered.length} ${modeLabel} server${filtered.length === 1 ? '' : 's'}${sb.loading ? ' (updating…)' : ''}`;
+        metaEl.textContent = `${filtered.length} ${modeLabel} server${filtered.length === 1 ? '' : 's'}${pendingSuffix}`;
       }
     }
 
@@ -4698,6 +4912,12 @@
       td.className = 'server-empty-state';
       if (sb.loading) {
         td.textContent = 'Scanning live Jedi Academy servers…';
+      } else if (!lanAvail && hiddenUnavailableCount > 0 && sb.wtProbePending) {
+        td.textContent = 'Checking servers for WebTransport gateways…';
+      } else if (!lanAvail && hiddenUnavailableCount > 0) {
+        td.textContent = sb.query
+          ? `No playable servers match "${sb.query}" (${hiddenUnavailableCount} without WebTransport hidden). Enable "Show unavailable" or configure a LAN gateway in Advanced Connection.`
+          : `No servers with WebTransport found in this filter (${hiddenUnavailableCount} without WebTransport hidden). Enable "Show unavailable" or configure a LAN gateway in Advanced Connection.`;
       } else if (sb.filter === 'recent') {
         td.textContent = 'No recent servers yet. Join a server from CTF or All Modes to save it here.';
       } else if (sb.query) {
@@ -4710,13 +4930,22 @@
       return;
     }
 
+    const UNAVAIL_TOOLTIP =
+      'This server does not expose a WebTransport gateway and no LAN gateway is configured';
+
     const frag = document.createDocumentFragment();
     for (const srv of filtered) {
       const tr = document.createElement('tr');
-      const isSelected = Boolean(selectedLower && srv.address.toLowerCase() === selectedLower);
+      const joinable = isServerJoinable(srv);
+      const isSelected = joinable && Boolean(selectedLower && srv.address.toLowerCase() === selectedLower);
       if (isSelected) {
         tr.classList.add('selected');
         tr.setAttribute('aria-selected', 'true');
+      }
+      if (!joinable) {
+        tr.classList.add('srv-unavailable');
+        tr.setAttribute('aria-disabled', 'true');
+        tr.title = UNAVAIL_TOOLTIP;
       }
       tr.dataset.serverAddr = srv.address;
 
@@ -4735,6 +4964,20 @@
         badge.className = 'srv-badge local';
         badge.textContent = 'Local';
         nameWrap.appendChild(badge);
+      }
+      if (srv.hasOwnGateway && srv.wtUrl) {
+        const wtBadge = document.createElement('span');
+        wtBadge.className = 'srv-badge wt';
+        wtBadge.textContent = 'WT';
+        wtBadge.title =
+          srv.wtMode === 'embedded'
+            ? 'Direct embedded WebTransport gateway on game port'
+            : srv.wtMode === 'sidecar'
+              ? 'Direct co-hosted WebTransport sidecar gateway'
+              : srv.wtMode === 'advertised'
+                ? 'Server-advertised direct WebTransport gateway'
+                : 'Direct WebTransport gateway';
+        nameWrap.appendChild(wtBadge);
       }
       if (srv.needPass) {
         const lock = document.createElement('span');
@@ -4790,38 +5033,56 @@
       }
       tr.appendChild(tdPing);
 
-      // Column 6: One-click Join button
+      // Column 6: One-click Join button (or disabled No WT state)
       const tdAct = document.createElement('td');
       tdAct.className = 'srv-action-cell';
       const joinBtn = document.createElement('button');
       joinBtn.type = 'button';
-      joinBtn.className = isSelected ? 'btn-row-join primary' : 'btn-row-join';
-      joinBtn.textContent = 'Join';
-      joinBtn.setAttribute('aria-label', `Join ${srv.cleanName}`);
-      joinBtn.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        selectServerEntry(srv, { connectNow: true });
-      });
+      if (joinable) {
+        joinBtn.className = isSelected ? 'btn-row-join primary' : 'btn-row-join';
+        joinBtn.textContent = 'Join';
+        joinBtn.setAttribute('aria-label', `Join ${srv.cleanName}`);
+        joinBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          selectServerEntry(srv, { connectNow: true });
+        });
+      } else {
+        joinBtn.className = 'btn-row-join';
+        joinBtn.textContent = 'No WT';
+        joinBtn.disabled = true;
+        joinBtn.setAttribute('aria-disabled', 'true');
+        joinBtn.title = UNAVAIL_TOOLTIP;
+        joinBtn.setAttribute('aria-label', `${srv.cleanName} unavailable — no WebTransport gateway`);
+      }
       tdAct.appendChild(joinBtn);
       tr.appendChild(tdAct);
 
-      tr.addEventListener('click', () => {
-        selectServerEntry(srv, { connectNow: false });
-      });
-      tr.addEventListener('dblclick', () => {
-        selectServerEntry(srv, { connectNow: true });
-      });
+      if (joinable) {
+        tr.addEventListener('click', () => {
+          selectServerEntry(srv, { connectNow: false });
+        });
+        tr.addEventListener('dblclick', () => {
+          selectServerEntry(srv, { connectNow: true });
+        });
+      }
 
       frag.appendChild(tr);
     }
     tbody.appendChild(frag);
   }
 
-  async function fetchServerBrowser({ force = false } = {}) {
+  async function fetchServerBrowser({ force = false, bypassClientCache = false } = {}) {
     const sb = state.serverBrowser;
     if (sb.loading) return sb.servers;
+    if (sb.wtPollTimer) {
+      clearTimeout(sb.wtPollTimer);
+      sb.wtPollTimer = null;
+    }
+    if (force) {
+      sb.wtPollCount = 0;
+    }
     const ageMs = Date.now() - (sb.updatedAt || 0);
-    if (!force && sb.servers.length > 0 && ageMs < 15000) {
+    if (!force && !bypassClientCache && sb.servers.length > 0 && ageMs < 15000) {
       renderServerTable();
       return sb.servers;
     }
@@ -4841,6 +5102,30 @@
       if (data && Array.isArray(data.servers)) {
         sb.servers = data.servers;
         sb.updatedAt = data.updatedAt || Date.now();
+        sb.wtProbePending = Boolean(data.wtProbePending);
+        sb.wtGatewayCount = Number(data.wtGatewayCount || 0);
+
+        if (!state.explicitWtOrHostParam && !state.userEditedWtUrl) {
+          const curAddr = (
+            document.getElementById('input-server-addr')?.value ||
+            state.wtConfig.serverAddr ||
+            ''
+          ).trim();
+          const curMatch = curAddr ? findBrowserServerByAddr(curAddr) : null;
+          if (curMatch && curMatch.hasOwnGateway && curMatch.wtUrl) {
+            const preferredWt = getPreferredGatewayForServer(curMatch);
+            if (preferredWt) {
+              state.wtConfig.wtUrl = preferredWt;
+              const wtInput = document.getElementById('input-wt-url');
+              if (wtInput) wtInput.value = preferredWt;
+            }
+          } else if (!hasLanGateway() && !state.explicitServerParam && (!curMatch || !isServerJoinable(curMatch))) {
+            const firstPlayable = sb.servers.find((s) => isServerJoinable(s));
+            if (firstPlayable) {
+              selectServerEntry(firstPlayable, { connectNow: false });
+            }
+          }
+        }
       }
     } catch (err) {
       sb.error = String(err && err.message ? err.message : err);
@@ -4849,6 +5134,15 @@
       if (refreshBtn) refreshBtn.disabled = false;
       updateSelectedServerSummary();
       renderServerTable();
+      if (sb.wtProbePending && sb.wtPollCount < 4) {
+        sb.wtPollTimer = setTimeout(() => {
+          sb.wtPollTimer = null;
+          sb.wtPollCount += 1;
+          fetchServerBrowser({ force: false, bypassClientCache: true });
+        }, 2500);
+      } else if (!sb.wtProbePending) {
+        sb.wtPollCount = 0;
+      }
     }
     return sb.servers;
   }
@@ -6282,6 +6576,14 @@
       });
     }
 
+    const showUnavailChk = document.getElementById('chk-show-unavailable');
+    if (showUnavailChk) {
+      showUnavailChk.addEventListener('change', () => {
+        state.serverBrowser.showUnavailable = Boolean(showUnavailChk.checked);
+        renderServerTable();
+      });
+    }
+
     if (importCfgInput) {
       importCfgInput.addEventListener('change', () => {
         const file = importCfgInput.files && importCfgInput.files[0];
@@ -6383,13 +6685,23 @@
       });
     }
     if (wtUrlInput && serverAddrInput) {
-      wtUrlInput.addEventListener('input', () => {
+      const onWtUrlManualEdit = () => {
         wtUrlInput.removeAttribute('aria-invalid');
-        if (!serverAddrTouched && !isBareGameAddress(wtUrlInput.value)) {
-          const norm = normalizeWtUrl(wtUrlInput.value);
-          serverAddrInput.value = norm ? deriveServerAddrFromWtUrl(norm) : '';
+        const rawVal = (wtUrlInput.value || '').trim();
+        state.userEditedWtUrl = true;
+        if (rawVal && isLocalOrLanWtUrl(rawVal)) {
+          state.customLanGatewayUrl = normalizeWtUrl(rawVal, 29070);
+        } else {
+          state.customLanGatewayUrl = '';
         }
-      });
+        if (!serverAddrTouched && !serverAddrInput.value.trim() && rawVal && !isBareGameAddress(rawVal)) {
+          const norm = normalizeWtUrl(rawVal);
+          if (norm) serverAddrInput.value = deriveServerAddrFromWtUrl(norm);
+        }
+        renderServerTable();
+      };
+      wtUrlInput.addEventListener('input', onWtUrlManualEdit);
+      wtUrlInput.addEventListener('change', onWtUrlManualEdit);
     }
 
     if (form && dlg) {
@@ -6570,6 +6882,10 @@
       btn.setAttribute('aria-pressed', String(parseInt(btn.dataset.macRate || '0', 10) === rateHz));
     }
 
+    state.explicitWtOrHostParam = Boolean(params.get('wt') || params.get('host'));
+    state.explicitServerParam = Boolean(params.get('server') || params.get('host'));
+    state.explicitHashParam = Boolean(params.get('hash'));
+
     try {
       const lanParam = (params.get('lan') || '').trim().toLowerCase();
       const wtConfigPath =
@@ -6579,7 +6895,12 @@
         const cfg = await resp.json();
         if (cfg.wtUrl) state.defaultWtConfig.wtUrl = cfg.wtUrl;
         state.defaultWtConfig.wtUrlFallback = cfg.wtUrlFallback || '';
+        state.defaultWtConfig.wtLanUrl = cfg.wtLanUrl || '';
         state.defaultWtConfig.lanBypass = Boolean(cfg.lanBypass);
+        state.defaultWtConfig.lanGatewayAvailable =
+          typeof cfg.lanGatewayAvailable === 'boolean'
+            ? cfg.lanGatewayAvailable
+            : Boolean(cfg.lanBypass || isLocalOrLanWtUrl(cfg.wtUrl));
         if (cfg.serverAddr) state.defaultWtConfig.serverAddr = cfg.serverAddr;
         if (cfg.wtUrl && !params.get('wt') && !params.get('host')) state.wtConfig.wtUrl = cfg.wtUrl;
         if (cfg.serverAddr && !params.get('server') && !params.get('host')) state.wtConfig.serverAddr = cfg.serverAddr;
@@ -6611,6 +6932,9 @@
     }
     if (params.get('wt')) {
       state.wtConfig.wtUrl = normalizeWtUrl(params.get('wt'));
+      if (isLocalOrLanWtUrl(state.wtConfig.wtUrl)) {
+        state.customLanGatewayUrl = state.wtConfig.wtUrl;
+      }
       if (!params.get('server')) {
         state.wtConfig.serverAddr = deriveServerAddrFromWtUrl(state.wtConfig.wtUrl);
       }
@@ -6831,6 +7155,19 @@
     getStatus: getLiveStatus,
     refreshServers: (force = true) => fetchServerBrowser({ force }),
     getServers: () => state.serverBrowser.servers.slice(),
+    hasLanGateway,
+    getPreferredGatewayForServer,
+    isServerJoinable,
+    getServerBrowserState: () => ({
+      lanGatewayAvailable: state.defaultWtConfig.lanGatewayAvailable,
+      hasLanGateway: hasLanGateway(),
+      customLanGatewayUrl: state.customLanGatewayUrl,
+      showUnavailable: state.serverBrowser.showUnavailable,
+      wtProbePending: state.serverBrowser.wtProbePending,
+      wtGatewayCount: state.serverBrowser.wtGatewayCount,
+      selectedAddr: state.serverBrowser.selectedAddr,
+      wtUrl: document.getElementById('input-wt-url')?.value || state.wtConfig.wtUrl,
+    }),
     parseDesktopJkaConfig,
     importDesktopConfigText: async (text, opts, filename = 'jampconfig.cfg') => {
       const parsed = parseDesktopJkaConfig(text);

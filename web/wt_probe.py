@@ -37,13 +37,16 @@ except ImportError:
         sys.path.insert(0, PYDEPS_DIR)
 
 from aioquic.asyncio import connect as quic_connect
-from aioquic.h3.connection import H3_ALPN
+from aioquic.asyncio.protocol import QuicConnectionProtocol
+from aioquic.h3.connection import H3_ALPN, H3Connection
 from aioquic.quic.configuration import QuicConfiguration
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 MAX_WEBT_CERT_LIFETIME_SECONDS = 14 * 86400
+H3_SETTING_ENABLE_WEBTRANSPORT = 0x2B603742
+H3_SETTING_WEBTRANSPORT_MAX_SESSIONS = 0xC671706A
 
 
 class ProbeError(Exception):
@@ -289,13 +292,44 @@ def _inspect_certificate(cert: x509.Certificate) -> Dict[str, Any]:
     }
 
 
+class _H3ProbeProtocol(QuicConnectionProtocol):
+    """Minimal QUIC/H3 client protocol that captures the server's HTTP/3 SETTINGS."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._h3 = H3Connection(self._quic)
+        self.settings_received = asyncio.Event()
+        self.received_settings: Optional[Dict[int, int]] = None
+
+    def quic_event_received(self, event: Any) -> None:
+        try:
+            self._h3.handle_event(event)
+        except Exception:
+            return
+        rs = getattr(self._h3, "_received_settings", None)
+        if rs is not None:
+            self.received_settings = dict(rs)
+            self.settings_received.set()
+
+
+def _h3_settings_support_webtransport(alpn: str, settings: Optional[Dict[int, int]]) -> bool:
+    if not (alpn or "").lower().startswith("h3"):
+        return False
+    if not settings:
+        return False
+    return (
+        int(settings.get(H3_SETTING_ENABLE_WEBTRANSPORT, 0)) >= 1
+        or int(settings.get(H3_SETTING_WEBTRANSPORT_MAX_SESSIONS, 0)) >= 1
+    )
+
+
 async def probe_quic_certificate_async(
     host: str,
     port: int,
     resolved_ip: str,
     timeout: float = 3.5,
 ) -> Dict[str, Any]:
-    """Perform a 1-RTT QUIC/HTTP3 TLS handshake and inspect the peer leaf cert."""
+    """Perform a 1-RTT QUIC/HTTP3 TLS handshake and inspect leaf cert + H3 WebTransport SETTINGS."""
     # Pass domain name for SNI if not an IP literal; aioquic handles both cleanly.
     sni_name = host
     cfg = QuicConfiguration(
@@ -306,22 +340,30 @@ async def probe_quic_certificate_async(
         idle_timeout=max(2.0, timeout),
     )
 
-    async def _do_handshake() -> Tuple[x509.Certificate, str]:
+    settings_wait = min(0.35, max(0.12, timeout * 0.35))
+
+    async def _do_handshake() -> Tuple[x509.Certificate, str, Optional[Dict[int, int]]]:
         async with quic_connect(
             resolved_ip,
             port,
             configuration=cfg,
+            create_protocol=_H3ProbeProtocol,
             wait_connected=True,
         ) as protocol:
             cert = _extract_peer_leaf_cert(protocol)
             if cert is None:
                 raise ProbeError("Remote QUIC endpoint did not present a TLS certificate", status_code=502)
             alpn = getattr(protocol._quic.tls, "alpn_negotiated", "") or ""
-            return cert, alpn
+            if alpn.lower().startswith("h3") and not protocol.settings_received.is_set():
+                try:
+                    await asyncio.wait_for(protocol.settings_received.wait(), timeout=settings_wait)
+                except asyncio.TimeoutError:
+                    pass
+            return cert, alpn, protocol.received_settings
 
     t0 = time.monotonic()
     try:
-        cert, alpn = await asyncio.wait_for(_do_handshake(), timeout=timeout)
+        cert, alpn, h3_settings = await asyncio.wait_for(_do_handshake(), timeout=timeout)
     except ProbeError:
         raise
     except asyncio.TimeoutError:
@@ -334,6 +376,8 @@ async def probe_quic_certificate_async(
 
     rtt_ms = int((time.monotonic() - t0) * 1000)
     info = _inspect_certificate(cert)
+    wt_supported = _h3_settings_support_webtransport(alpn, h3_settings)
+    browser_usable = bool(info.get("isCurrentlyValid") and not info.get("warning") and wt_supported)
     info.update(
         {
             "ok": True,
@@ -341,6 +385,8 @@ async def probe_quic_certificate_async(
             "resolvedIp": resolved_ip,
             "port": port,
             "alpn": alpn,
+            "webtransportSupported": wt_supported,
+            "browserUsable": browser_usable,
             "probeRttMs": rtt_ms,
             "probedAt": int(time.time()),
             "cached": False,
@@ -385,6 +431,14 @@ class WebTransportProber:
             def _runner() -> None:
                 loop = asyncio.new_event_loop()
                 asyncio.set_event_loop(loop)
+
+                def _quiet_udp_handler(l: asyncio.AbstractEventLoop, context: Dict[str, Any]) -> None:
+                    exc = context.get("exception")
+                    if isinstance(exc, (ConnectionError, OSError)):
+                        return
+                    l.default_exception_handler(context)
+
+                loop.set_exception_handler(_quiet_udp_handler)
                 loop_holder.append(loop)
                 ready.set()
                 loop.run_forever()
@@ -400,12 +454,29 @@ class WebTransportProber:
     def close(self) -> None:
         with self._lock:
             loop = self._loop
+            thread = self._thread
             self._loop = None
+            self._thread = None
         if loop and loop.is_running():
-            loop.call_soon_threadsafe(loop.stop)
+            def _shutdown() -> None:
+                for task in asyncio.all_tasks(loop):
+                    task.cancel()
+                loop.call_later(0.05, loop.stop)
+
+            try:
+                loop.call_soon_threadsafe(_shutdown)
+            except RuntimeError:
+                pass
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
 
     async def _probe_async(
-        self, host: str, port: int, resolved_ip: str, force_refresh: bool
+        self,
+        host: str,
+        port: int,
+        resolved_ip: str,
+        force_refresh: bool,
+        timeout_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         key = (host.lower(), port)
         now = time.time()
@@ -424,11 +495,13 @@ class WebTransportProber:
                 res["remainingSeconds"] = max(0, int(res["notAfterEpoch"] - now))
                 return res
 
+        eff_timeout = self.timeout if timeout_override is None else max(0.25, float(timeout_override))
+
         # Coalesce concurrent probes for the same (host, port)
         task = self._in_flight.get(key)
         if task is None or task.done():
             task = asyncio.create_task(
-                probe_quic_certificate_async(host, port, resolved_ip, timeout=self.timeout)
+                probe_quic_certificate_async(host, port, resolved_ip, timeout=eff_timeout)
             )
             self._in_flight[key] = task
 
@@ -445,6 +518,119 @@ class WebTransportProber:
         now_done = time.time()
         self._cache[key] = (now_done + ttl, now_done, result)
         return dict(result)
+
+    def validate_url(self, url: str, *, allow_extra: bool = True) -> Tuple[str, int, str]:
+        """Validate an advertised https:// WebTransport URL against SSRF policy."""
+        raw_url = (url or "").strip()
+        if not raw_url:
+            raise ProbeError("Empty WebTransport URL", status_code=400)
+        parsed = urlparse(raw_url)
+        if parsed.scheme.lower() != "https":
+            raise ProbeError(f"WebTransport URL must use https:// scheme (got {parsed.scheme!r})", status_code=400)
+        if not parsed.hostname or parsed.username or parsed.password:
+            raise ProbeError("Invalid host or credentials in WebTransport URL", status_code=400)
+        target_host = parsed.hostname.strip()
+        try:
+            target_port = parsed.port if parsed.port is not None else 443
+        except ValueError:
+            raise ProbeError("Invalid port in WebTransport URL", status_code=400)
+        if target_port < 1 or target_port > 65535:
+            raise ProbeError(f"Invalid port: {target_port}", status_code=400)
+        resolved_ip = _resolve_and_validate_target(
+            target_host,
+            target_port,
+            self.allow_private,
+            self.allow_networks,
+            self.allow_hosts,
+            self.extra_networks if allow_extra else (),
+            self.extra_hosts if allow_extra else (),
+        )
+        return target_host, target_port, resolved_ip
+
+    def validate_host_port(self, host: str, port: int, *, allow_extra: bool = True) -> str:
+        """Validate a (host, port) pair against SSRF policy and return resolved IP."""
+        if not host or port < 1 or port > 65535:
+            raise ProbeError("Invalid host or port", status_code=400)
+        return _resolve_and_validate_target(
+            host,
+            port,
+            self.allow_private,
+            self.allow_networks,
+            self.allow_hosts,
+            self.extra_networks if allow_extra else (),
+            self.extra_hosts if allow_extra else (),
+        )
+
+    def probe_batch(
+        self,
+        targets: Sequence[Tuple[str, int]],
+        *,
+        timeout: float = 0.9,
+        concurrency: int = 48,
+        allow_extra: bool = True,
+    ) -> Dict[Tuple[str, int], Optional[Dict[str, Any]]]:
+        """Concurrently probe multiple (host, port) endpoints under SSRF policy.
+
+        SSRF-blocked or unreachable endpoints map to None without raising.
+        """
+        eff_timeout = max(0.25, float(timeout))
+        eff_conc = max(1, int(concurrency))
+        unique: List[Tuple[str, int]] = []
+        seen = set()
+        results: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
+
+        for raw_host, raw_port in targets:
+            host = (raw_host or "").strip()
+            try:
+                port = int(raw_port)
+            except (TypeError, ValueError):
+                continue
+            key = (host.lower(), port)
+            if not host or port < 1 or port > 65535 or key in seen:
+                continue
+            seen.add(key)
+            unique.append((host, port))
+
+        if not unique:
+            return results
+
+        validated: List[Tuple[str, int, str]] = []
+        for host, port in unique:
+            key = (host.lower(), port)
+            try:
+                resolved_ip = self.validate_host_port(host, port, allow_extra=allow_extra)
+                validated.append((host, port, resolved_ip))
+            except ProbeError:
+                results[key] = None
+
+        if not validated:
+            return results
+
+        async def _run_batch() -> Dict[Tuple[str, int], Optional[Dict[str, Any]]]:
+            sem = asyncio.Semaphore(eff_conc)
+            out: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
+
+            async def _one(h: str, p: int, ip: str) -> None:
+                k = (h.lower(), p)
+                async with sem:
+                    try:
+                        out[k] = await self._probe_async(
+                            h, p, ip, force_refresh=False, timeout_override=eff_timeout
+                        )
+                    except Exception:
+                        out[k] = None
+
+            await asyncio.gather(*(_one(h, p, ip) for h, p, ip in validated))
+            return out
+
+        loop = self._ensure_loop()
+        # Upper-bound wait scales with wave count so large batches never prematurely cancel.
+        waves = max(1, (len(validated) + eff_conc - 1) // eff_conc)
+        batch_wait = max(eff_timeout + 5.0, waves * (eff_timeout + 0.6) + 5.0)
+        fut = asyncio.run_coroutine_threadsafe(_run_batch(), loop)
+        batch_out = fut.result(timeout=batch_wait)
+        results.update(batch_out)
+        return results
 
     def probe(
         self,

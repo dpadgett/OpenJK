@@ -970,11 +970,52 @@
 
     .server-meta-row {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
+      gap: 6px 10px;
       font-size: 12px;
       color: var(--text-muted);
+    }
+
+    .server-meta-controls {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-inline-start: auto;
+    }
+
+    .server-toggle-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      min-block-size: 26px;
+      border-radius: 6px;
+      border: 1px solid var(--border-subtle);
+      background: var(--bg-surface);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    .server-toggle-pill[hidden] {
+      display: none;
+    }
+
+    .server-toggle-pill:hover {
+      border-color: rgba(148, 163, 184, 0.5);
+      color: var(--text-primary);
+    }
+
+    .server-toggle-pill input[type="checkbox"] {
+      margin: 0;
+      accent-color: var(--accent);
+      cursor: pointer;
     }
 
     #server-selected-summary {
@@ -1053,6 +1094,23 @@
       box-shadow: inset 3px 0 0 var(--accent);
     }
 
+    table.server-table tbody tr.srv-unavailable {
+      opacity: 0.48;
+      cursor: not-allowed;
+      color: var(--text-muted);
+    }
+
+    table.server-table tbody tr.srv-unavailable:hover {
+      background: transparent;
+    }
+
+    table.server-table tbody tr.srv-unavailable th,
+    table.server-table tbody tr.srv-unavailable .srv-map-cell,
+    table.server-table tbody tr.srv-unavailable .srv-players-active {
+      color: var(--text-muted);
+      font-weight: 400;
+    }
+
     table.server-table tbody th {
       font-weight: 500;
       color: var(--text-primary);
@@ -1089,6 +1147,12 @@
       border-color: rgba(34, 197, 94, 0.5);
       background: rgba(34, 197, 94, 0.16);
       color: #86efac;
+    }
+
+    .srv-badge.wt {
+      border-color: rgba(56, 189, 248, 0.45);
+      background: rgba(14, 165, 233, 0.16);
+      color: #7dd3fc;
     }
 
     .srv-badge.lock {
@@ -1146,6 +1210,14 @@
       padding: 4px 10px;
       min-block-size: 28px;
       font-size: 12px;
+    }
+
+    .btn-row-join:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+      border-color: var(--border-subtle);
+      color: var(--text-muted);
+      background: rgba(255, 255, 255, 0.03);
     }
 
     .server-empty-state {
@@ -2114,7 +2186,13 @@
 
               <div class="server-meta-row">
                 <span id="server-selected-summary">Selected: Default Server</span>
-                <span id="server-browser-meta" role="status">Loading servers…</span>
+                <div class="server-meta-controls">
+                  <span id="server-browser-meta" role="status">Loading servers…</span>
+                  <label id="server-show-unavailable-wrap" class="server-toggle-pill" hidden>
+                    <input id="chk-show-unavailable" type="checkbox" />
+                    <span>Show unavailable</span>
+                  </label>
+                </div>
               </div>
 
               <div id="server-table-wrapper" tabindex="0" role="region" aria-labelledby="server-table-caption" class="table-wrapper">
@@ -2419,6 +2497,6 @@
     </defs>
   </svg>
 
-  <script src="/play.js?v=live-mvp-30"></script>
+  <script src="/play.js?v=live-mvp-31"></script>
 </body>
 </html>
