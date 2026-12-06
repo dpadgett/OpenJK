@@ -433,6 +433,308 @@ def build_manifest(pk3_dirs: list, demo_dirs: list) -> dict:
     return {"pk3s": pk3s, "demos": demos}
 
 
+WASM_PK3_CHUNK_SIZE = 262144
+MP_PREFETCH_MAX_SPAN_CHUNKS = 8
+MP_PREFETCH_CORE_MODELS = frozenset({"kyle", "luke", "reborn", "stormtrooper", "jedi_hm", "jedi_hf"})
+MP_PREFETCH_EXCLUDED_PREFIXES = ("video/", "music/", "maps/", "sound/chr_")
+MP_PREFETCH_TIER1_ASSETS0_PREFIXES = (
+    "sound/weapons/",
+    "sound/movers/",
+    "sound/effects/",
+    "sound/player/",
+    "sound/interface/",
+    "sound/teamplay/",
+    "sound/misc/",
+    "sound/items/",
+    "sound/chars/turret/",
+    "sound/chars/seeker/misc/",
+)
+MP_PREFETCH_TIER1_ASSETS1_PREFIXES = (
+    "models/weapons2/",
+    "models/items/",
+    "models/flags/",
+    "models/players/_humanoid/",
+    "gfx/effects/",
+    "gfx/2d/",
+    "gfx/hud/",
+    "gfx/mp/",
+    "gfx/misc/",
+    "gfx/exp/",
+    "gfx/damage/",
+    "effects/",
+    "ext_data/",
+    "shaders/",
+)
+MP_PREFETCH_TIER1_PATCH_PREFIXES = (
+    "configs/",
+    "strings/english/",
+    "ui/",
+    "shaders/",
+    "ext_data/",
+    "sound/weapons/",
+    "sound/effects/",
+    "models/weapons2/",
+    "models/players/",
+)
+MP_PREFETCH_TIER1_NEWMOD_PREFIXES = (
+    "sound/announcer/",
+    "sound/weapons/",
+    "sound/chars/",
+    "newmod_soundfixes/",
+    "models/players/",
+    "gfx/hud/",
+    "gfx/newmod/",
+)
+
+
+def _zip_entry_chunk_range(info: zipfile.ZipInfo, pk3_size: int) -> range:
+    start_chunk = info.header_offset // WASM_PK3_CHUNK_SIZE
+    fname_len = len(info.filename.encode("utf-8"))
+    extra_pad = max(len(info.extra or b""), 512)
+    end_byte = min(
+        pk3_size - 1,
+        info.header_offset + 30 + fname_len + extra_pad + info.compress_size,
+    )
+    end_chunk = max(start_chunk, end_byte // WASM_PK3_CHUNK_SIZE)
+    return range(start_chunk, end_chunk + 1)
+
+
+def _parse_sounds_cfg_voice(raw_bytes: bytes) -> str:
+    text = raw_bytes.decode("latin1", "replace")
+    for line in text.splitlines():
+        tok = line.strip().lower().replace("\\", "/").strip("/")
+        if not tok or tok.startswith("//") or tok.startswith("#"):
+            continue
+        if tok.startswith("sound/chars/"):
+            tok = tok[len("sound/chars/") :].split("/", 1)[0]
+        elif "/" in tok:
+            tok = tok.split("/", 1)[0]
+        if tok and tok not in ("m", "f", "male", "female"):
+            return tok
+    return ""
+
+
+def _coalesce_chunk_spans(pk3_name: str, pk3_size: int, chunk_set: set) -> Tuple[List[dict], int, int]:
+    if not chunk_set or pk3_size <= 0:
+        return [], 0, 0
+    ordered = sorted(chunk_set)
+    spans: List[dict] = []
+    total_bytes = 0
+    i = 0
+    n = len(ordered)
+    while i < n:
+        s_c = ordered[i]
+        e_c = s_c
+        while (
+            i + 1 < n
+            and ordered[i + 1] == e_c + 1
+            and (e_c - s_c + 1) < MP_PREFETCH_MAX_SPAN_CHUNKS
+        ):
+            i += 1
+            e_c = ordered[i]
+        start_byte = s_c * WASM_PK3_CHUNK_SIZE
+        end_byte = min(pk3_size - 1, (e_c + 1) * WASM_PK3_CHUNK_SIZE - 1)
+        span_bytes = (end_byte - start_byte) + 1
+        spans.append(
+            {
+                "pk3": pk3_name,
+                "startChunk": s_c,
+                "endChunk": e_c,
+                "startByte": start_byte,
+                "endByte": end_byte,
+                "bytes": span_bytes,
+                "chunks": (e_c - s_c) + 1,
+            }
+        )
+        total_bytes += span_bytes
+        i += 1
+    return spans, total_bytes, len(ordered)
+
+
+def _resolve_mp_prefetch_pk3s(
+    pk3_dirs: list, newmod_pk3_dirs: list, enable_newmod: bool
+) -> Tuple[List[Tuple[str, str, int, int]], tuple]:
+    order = ["assets0.pk3", "assets1.pk3", "assets2.pk3", "assets3.pk3"]
+    if enable_newmod:
+        order.append("assetsNewmod.pk3")
+    resolved: List[Tuple[str, str, int, int]] = []
+    fp_items = []
+    for name in order:
+        search = newmod_pk3_dirs if name.lower() in NEWMOD_INIT_NAMES else pk3_dirs
+        path = resolve_pk3_path(name, search)
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        resolved.append((name, path, int(st.st_size), int(st.st_mtime_ns)))
+        fp_items.append((name, path, int(st.st_size), int(st.st_mtime_ns)))
+    return resolved, (bool(enable_newmod), tuple(fp_items))
+
+
+def build_mp_prefetch_ranges(resolved_pk3s: List[Tuple[str, str, int, int]], enable_newmod: bool) -> dict:
+    """Compute exact 256 KiB chunk spans for Tier 1 (core MP) & Tier 2 (remaining MP models/voices)."""
+    t0 = time.monotonic()
+    pk3_info: Dict[str, Tuple[str, int]] = {name: (path, size) for name, path, size, _ in resolved_pk3s}
+
+    # Pass 1: Auto-detect playable MP player models & resolve their sounds.cfg voice directories
+    mp_model_dirs = set()
+    model_voice_map: Dict[str, str] = {}
+    for model_pk3 in ("assets1.pk3", "assetsNewmod.pk3"):
+        if model_pk3 not in pk3_info:
+            continue
+        path, _ = pk3_info[model_pk3]
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    fn = info.filename.replace("\\", "/").lower()
+                    if not fn.startswith("models/players/"):
+                        continue
+                    parts = fn.split("/")
+                    if len(parts) < 4:
+                        continue
+                    mdir = parts[2]
+                    leaf = parts[-1]
+                    if mdir != "_humanoid" and mdir.startswith("_humanoid_"):
+                        continue
+                    if (
+                        mdir == "_humanoid"
+                        or (leaf.startswith("icon_") and leaf.endswith((".jpg", ".tga")))
+                        or (leaf.startswith("model_") and leaf.endswith(".skin"))
+                    ):
+                        mp_model_dirs.add(mdir)
+                    if leaf == "sounds.cfg":
+                        try:
+                            voice = _parse_sounds_cfg_voice(zf.read(info))
+                            if voice:
+                                model_voice_map[mdir] = voice
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+
+    core_voice_dirs = set(MP_PREFETCH_CORE_MODELS) | {"protocol"}
+    for m in MP_PREFETCH_CORE_MODELS:
+        v = model_voice_map.get(m)
+        if v:
+            core_voice_dirs.add(v)
+
+    all_mp_voice_dirs = set(mp_model_dirs) | core_voice_dirs
+    for m in mp_model_dirs:
+        v = model_voice_map.get(m)
+        if v:
+            all_mp_voice_dirs.add(v)
+
+    # Pass 2: Classify matched ZIP entries into Tier 1 and Tier 2 chunk sets
+    tier1_chunks: Dict[str, set] = {name: set() for name, _, _, _ in resolved_pk3s}
+    tier2_chunks: Dict[str, set] = {name: set() for name, _, _, _ in resolved_pk3s}
+
+    for name, path, pk3_size, _ in resolved_pk3s:
+        if pk3_size <= 0:
+            continue
+        name_l = name.lower()
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                for info in zf.infolist():
+                    if info.is_dir():
+                        continue
+                    fn = info.filename.replace("\\", "/").lower()
+                    if fn.startswith(MP_PREFETCH_EXCLUDED_PREFIXES):
+                        continue
+
+                    if name_l == "assets0.pk3":
+                        if fn.startswith(MP_PREFETCH_TIER1_ASSETS0_PREFIXES):
+                            tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                        elif fn.startswith("sound/chars/"):
+                            parts = fn.split("/")
+                            # MP player/announcer voices live under sound/chars/<voice>/misc/
+                            # (non-misc files are single-player campaign cutscene dialogue).
+                            if len(parts) >= 4 and parts[3] == "misc":
+                                vdir = parts[2]
+                                if vdir in core_voice_dirs:
+                                    tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                                elif vdir in all_mp_voice_dirs:
+                                    tier2_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                    elif name_l == "assets1.pk3":
+                        if fn.startswith(MP_PREFETCH_TIER1_ASSETS1_PREFIXES):
+                            tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                        elif fn.startswith("models/players/"):
+                            parts = fn.split("/")
+                            if len(parts) >= 4:
+                                mdir = parts[2]
+                                if mdir != "_humanoid" and mdir.startswith("_humanoid_"):
+                                    continue
+                                if mdir in MP_PREFETCH_CORE_MODELS:
+                                    tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                                elif mdir in mp_model_dirs:
+                                    tier2_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                    elif name_l in ("assets2.pk3", "assets3.pk3"):
+                        if fn.endswith(".dll"):
+                            continue
+                        if fn.startswith(MP_PREFETCH_TIER1_PATCH_PREFIXES):
+                            tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                    elif name_l == "assetsnewmod.pk3" and enable_newmod:
+                        if fn.startswith(MP_PREFETCH_TIER1_NEWMOD_PREFIXES):
+                            tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+        except Exception:
+            pass
+
+    # Strictly disjoint tiers: Tier 2 never repeats any chunk already in Tier 1
+    for name in tier2_chunks:
+        tier2_chunks[name] -= tier1_chunks[name]
+
+    t1_spans: List[dict] = []
+    t1_bytes = 0
+    t1_total_chunks = 0
+    t2_spans: List[dict] = []
+    t2_bytes = 0
+    t2_total_chunks = 0
+
+    for name, _, pk3_size, _ in resolved_pk3s:
+        s1, b1, c1 = _coalesce_chunk_spans(name, pk3_size, tier1_chunks[name])
+        t1_spans.extend(s1)
+        t1_bytes += b1
+        t1_total_chunks += c1
+
+        s2, b2, c2 = _coalesce_chunk_spans(name, pk3_size, tier2_chunks[name])
+        t2_spans.extend(s2)
+        t2_bytes += b2
+        t2_total_chunks += c2
+
+    elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+    mod_label = "newmod" if enable_newmod else "vanilla"
+    print(
+        f"[OpenJK Prefetch] Computed mod={mod_label} in {elapsed_ms}ms: "
+        f"Tier1={t1_total_chunks} chunks ({t1_bytes / 1048576:.1f} MiB, {len(t1_spans)} spans), "
+        f"Tier2={t2_total_chunks} chunks ({t2_bytes / 1048576:.1f} MiB, {len(t2_spans)} spans), "
+        f"mpModels={len(mp_model_dirs)}",
+        flush=True,
+    )
+
+    return {
+        "ok": True,
+        "mod": mod_label,
+        "chunkSize": WASM_PK3_CHUNK_SIZE,
+        "maxSpanChunks": MP_PREFETCH_MAX_SPAN_CHUNKS,
+        "mpModelCount": len(mp_model_dirs),
+        "tier1": {
+            "totalChunks": t1_total_chunks,
+            "totalBytes": t1_bytes,
+            "spanCount": len(t1_spans),
+            "spans": t1_spans,
+        },
+        "tier2": {
+            "totalChunks": t2_total_chunks,
+            "totalBytes": t2_bytes,
+            "spanCount": len(t2_spans),
+            "spans": t2_spans,
+        },
+    }
+
+
 def is_safe_filename(name: str) -> bool:
     if not name or name in (".", ".."):
         return False
@@ -682,7 +984,7 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Headers", "Range, Content-Type")
         self.send_header(
             "Access-Control-Expose-Headers",
-            "Content-Range, Content-Length, Accept-Ranges",
+            "Content-Range, Content-Length, Accept-Ranges, ETag",
         )
 
     def _send_json(self, status_code: int, payload: dict, head_only: bool = False):
@@ -889,6 +1191,18 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(502, {"ok": False, "error": f"PK3 fetch failed: {exc}"}, head_only=head_only)
             return
 
+        if path == "/api/mp-prefetch-ranges":
+            qs = urllib.parse.parse_qs(parsed.query)
+            mod_q = (qs.get("mod", [""])[0] or "").strip().lower()
+            newmod_q = (qs.get("newmod", [""])[0] or "").strip().lower()
+            enable_newmod = (mod_q == "newmod") or (newmod_q in ("1", "true", "yes"))
+            try:
+                payload = self.server.get_mp_prefetch_ranges(enable_newmod=enable_newmod)
+                self._send_json(200, payload, head_only=head_only)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"Failed to compute MP prefetch ranges: {exc}"}, head_only=head_only)
+            return
+
         if path in ("/base/manifest.json", "/api/manifest"):
             qs = urllib.parse.parse_qs(parsed.query)
             mod_q = (qs.get("mod", [""])[0] or "").strip().lower()
@@ -1007,7 +1321,9 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
         pk3_name: str = "",
         is_demo: bool = False,
     ):
-        file_size = os.path.getsize(filepath)
+        st = os.stat(filepath)
+        file_size = st.st_size
+        etag = f'"{st.st_size:x}-{st.st_mtime_ns:x}"'
         range_header = self.headers.get("Range")
 
         if range_header is not None:
@@ -1079,18 +1395,24 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", content_type)
             self.send_header("Accept-Ranges", "bytes")
             self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+            if is_pk3:
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("ETag", etag)
             self.send_header("Content-Length", str(content_len))
             self.end_headers()
             if not head_only:
-                with open(filepath, "rb") as f:
-                    f.seek(start)
-                    remaining = content_len
-                    while remaining > 0:
-                        chunk = f.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                        remaining -= len(chunk)
+                try:
+                    with open(filepath, "rb") as f:
+                        f.seek(start)
+                        remaining = content_len
+                        while remaining > 0:
+                            chunk = f.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            remaining -= len(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
             return
 
         if not head_only:
@@ -1103,7 +1425,11 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
         self._send_cors_and_common_headers()
         self.send_header("Content-Type", content_type)
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Cache-Control", "no-store")
+        if is_pk3:
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("ETag", etag)
+        else:
+            self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(file_size))
         self.end_headers()
         if not head_only:
@@ -1896,6 +2222,8 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         self.manifest = build_manifest(self.pk3_dirs, demo_dirs)
         self.newmod_pk3_dirs = [os.path.join(self.web_dir, "newmod-assets")] + list(self.pk3_dirs)
         self.newmod_manifest_pk3s = build_newmod_pk3_entries(self.newmod_pk3_dirs)
+        self._mp_prefetch_lock = threading.Lock()
+        self._mp_prefetch_cache: Dict[tuple, dict] = {}
         self.server_browser = ServerBrowserCache(
             default_server=self.wt_server,
             default_wt_url=self.wt_url,
@@ -1904,6 +2232,23 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         )
         if warm_server_browser:
             self.server_browser.warm_async()
+
+    def get_mp_prefetch_ranges(self, enable_newmod: bool = False) -> dict:
+        resolved_pk3s, cache_key = _resolve_mp_prefetch_pk3s(
+            self.pk3_dirs, self.newmod_pk3_dirs, bool(enable_newmod)
+        )
+        with self._mp_prefetch_lock:
+            cached = self._mp_prefetch_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        computed = build_mp_prefetch_ranges(resolved_pk3s, bool(enable_newmod))
+        with self._mp_prefetch_lock:
+            # Drop stale entries for the same mod flag when PK3 mtimes/sizes change
+            stale = [k for k in self._mp_prefetch_cache if k[0] == cache_key[0] and k != cache_key]
+            for k in stale:
+                del self._mp_prefetch_cache[k]
+            self._mp_prefetch_cache[cache_key] = computed
+        return computed
 
     def _get_dl_lock(self, key: str) -> threading.Lock:
         with self._dl_locks_guard:

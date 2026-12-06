@@ -82,6 +82,8 @@
     pendingConnectDialog: false,
     touchSens: 1.3,
     autoDemo: true,
+    prefetchEnabled: true,
+    useNewmod: false,
     thirdPerson: 1,
     appliedGamma: 1.0,
     lastTouchMove: { forward: 0, right: 0 },
@@ -258,13 +260,154 @@
   }
 
   // =========================================================================
-  // 2. IndexedDB PK3 Chunk Cache (compatible with codemp/qcommon/files.cpp)
+  // 2. IndexedDB PK3 Chunk Cache & Async MP Asset Prefetcher
   // =========================================================================
   const IDB_NAME = 'openjk_pk3_cache_v1';
   const IDB_STORE_CHUNKS = 'pk3_chunks';
   const PK3_CHUNK_SIZE = 262144;
+  const PK3_MEM_CAP_DESKTOP = 1280; // ~320 MiB (fits Tier 1 + Tier 2 + active maps)
+  const PK3_MEM_CAP_CONSTRAINED = 384; // ~96 MiB safe budget for mobile / <=4 GiB devices
+  const memCdCache = new Map();
   const memChunkCache = new Map();
+  const idbKnownChunkKeys = new Set();
+  const pk3CacheBudget = {
+    memCapChunks: PK3_MEM_CAP_DESKTOP,
+    mobileConstrained: false,
+  };
   let cacheDb = null;
+
+  const prefetchState = {
+    state: 'idle', // 'idle' | 'fetching-manifest' | 'tier1' | 'tier2' | 'done' | 'paused' | 'disabled' | 'error'
+    mod: 'vanilla',
+    tier1Done: 0,
+    tier1Total: 0,
+    tier2Done: 0,
+    tier2Total: 0,
+    bytesFetched: 0,
+    bytesSkippedCached: 0,
+    spansCompleted: 0,
+    syncRangeBefore: 0,
+    syncRangeDuringPlay: 0,
+    abortCtrl: null,
+    runGen: 0,
+    error: '',
+  };
+
+  function normPk3Name(name) {
+    return String(name || '').trim().toLowerCase();
+  }
+
+  function makeChunkKey(name, chunkIdx) {
+    return `ck:${normPk3Name(name)}:${chunkIdx}`;
+  }
+
+  function makeCdKey(name, start, end) {
+    return `cd:${normPk3Name(name)}:${start}:${end}`;
+  }
+
+  function normalizeStoredPk3Key(rawKey) {
+    const k = String(rawKey || '');
+    if (k.startsWith('ck:')) {
+      const rest = k.slice(3);
+      const lastColon = rest.lastIndexOf(':');
+      if (lastColon > 0) {
+        return `ck:${rest.slice(0, lastColon).toLowerCase()}:${rest.slice(lastColon + 1)}`;
+      }
+    } else if (k.startsWith('cd:')) {
+      const parts = k.split(':');
+      if (parts.length >= 4) {
+        const endPart = parts.pop();
+        const startPart = parts.pop();
+        const namePart = parts.slice(1).join(':').toLowerCase();
+        return `cd:${namePart}:${startPart}:${endPart}`;
+      }
+    }
+    return k;
+  }
+
+  function trimMemChunkCacheToCap() {
+    const cap = Math.max(64, pk3CacheBudget.memCapChunks);
+    while (memChunkCache.size > cap) {
+      const oldestKey = memChunkCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      memChunkCache.delete(oldestKey);
+    }
+  }
+
+  function refreshPk3CacheBudget() {
+    const devMem =
+      typeof navigator !== 'undefined' && typeof navigator.deviceMemory === 'number'
+        ? navigator.deviceMemory
+        : 0;
+    const coarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    const hasTouch =
+      typeof navigator !== 'undefined' &&
+      ((navigator.maxTouchPoints || 0) > 0 || (typeof window !== 'undefined' && 'ontouchstart' in window));
+    const narrowViewport =
+      typeof window !== 'undefined' &&
+      Math.min(window.innerWidth || 9999, window.innerHeight || 9999) <= 600;
+    const mobileUA =
+      typeof navigator !== 'undefined' &&
+      /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+    const lowMem = devMem > 0 && devMem <= 4;
+    const constrained = Boolean(
+      lowMem ||
+        state.mobileMode ||
+        state.mobileOverride === true ||
+        (coarsePointer && hasTouch) ||
+        (narrowViewport && hasTouch) ||
+        mobileUA
+    );
+    pk3CacheBudget.mobileConstrained = constrained;
+    pk3CacheBudget.memCapChunks = constrained ? PK3_MEM_CAP_CONSTRAINED : PK3_MEM_CAP_DESKTOP;
+    trimMemChunkCacheToCap();
+    return pk3CacheBudget;
+  }
+
+  function lruPutChunkByKey(normKey, bytes) {
+    if (!normKey || !bytes) return;
+    if (memChunkCache.has(normKey)) {
+      memChunkCache.delete(normKey);
+    }
+    const cap = Math.max(64, pk3CacheBudget.memCapChunks);
+    while (memChunkCache.size >= cap) {
+      const oldestKey = memChunkCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      memChunkCache.delete(oldestKey);
+    }
+    memChunkCache.set(normKey, bytes);
+  }
+
+  function lruHasChunk(name, chunkIdx) {
+    const key = makeChunkKey(name, chunkIdx);
+    if (memChunkCache.has(key)) return true;
+    const rawKey = `ck:${name}:${chunkIdx}`;
+    return rawKey !== key && memChunkCache.has(rawKey);
+  }
+
+  function lruGetChunk(name, chunkIdx) {
+    const key = makeChunkKey(name, chunkIdx);
+    let bytes = memChunkCache.get(key);
+    if (bytes) {
+      // Touch LRU order (delete + re-insert at MRU tail)
+      memChunkCache.delete(key);
+      memChunkCache.set(key, bytes);
+      return bytes;
+    }
+    const rawKey = `ck:${name}:${chunkIdx}`;
+    if (rawKey !== key) {
+      bytes = memChunkCache.get(rawKey);
+      if (bytes) {
+        memChunkCache.delete(rawKey);
+        lruPutChunkByKey(key, bytes);
+        return bytes;
+      }
+    }
+    return null;
+  }
 
   function openCacheDB() {
     return new Promise((resolve) => {
@@ -295,6 +438,7 @@
   }
 
   async function hydratePk3CacheFromIDB() {
+    refreshPk3CacheBudget();
     const db = await openCacheDB();
     if (!db) return;
     await new Promise((resolve) => {
@@ -305,11 +449,24 @@
         req.onsuccess = (ev) => {
           const cursor = ev.target.result;
           if (cursor) {
+            const rawKey = String(cursor.key);
+            const normKey = normalizeStoredPk3Key(rawKey);
             const val = cursor.value;
+            let bytes = null;
             if (val instanceof Uint8Array) {
-              memChunkCache.set(String(cursor.key), val);
+              bytes = val;
             } else if (val instanceof ArrayBuffer) {
-              memChunkCache.set(String(cursor.key), new Uint8Array(val));
+              bytes = new Uint8Array(val);
+            }
+            if (bytes) {
+              if (normKey.startsWith('cd:')) {
+                memCdCache.set(normKey, bytes);
+              } else if (normKey.startsWith('ck:')) {
+                idbKnownChunkKeys.add(normKey);
+                if (memChunkCache.size < pk3CacheBudget.memCapChunks) {
+                  lruPutChunkByKey(normKey, bytes);
+                }
+              }
             }
             cursor.continue();
           }
@@ -322,18 +479,56 @@
     });
   }
 
+  function storeChunksInIDB(entries) {
+    if (!entries || entries.length === 0) return Promise.resolve();
+    for (const [key] of entries) {
+      if (key && key.startsWith('ck:')) {
+        idbKnownChunkKeys.add(key);
+      }
+    }
+    if (!cacheDb) return Promise.resolve();
+    return new Promise((resolve) => {
+      try {
+        const tx = cacheDb.transaction(IDB_STORE_CHUNKS, 'readwrite');
+        const store = tx.objectStore(IDB_STORE_CHUNKS);
+        for (const [key, bytes] of entries) {
+          if (key && bytes && bytes.length > 0) {
+            store.put(bytes.slice(), key);
+          }
+        }
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch (_) {
+        resolve();
+      }
+    });
+  }
+
   function storeChunkInIDB(key, bytes) {
-    if (!cacheDb) return;
-    try {
-      const tx = cacheDb.transaction(IDB_STORE_CHUNKS, 'readwrite');
-      tx.objectStore(IDB_STORE_CHUNKS).put(bytes.slice(), key);
-    } catch (_) {}
+    return storeChunksInIDB([[key, bytes]]);
+  }
+
+  function findManifestPk3Size(name) {
+    const manifest = window.__jkPk3Manifest;
+    if (!manifest || !Array.isArray(manifest.pk3s)) return 0;
+    const nl = normPk3Name(name);
+    for (const p of manifest.pk3s) {
+      if (p && typeof p.name === 'string' && p.name.toLowerCase() === nl) {
+        return Number(p.size || 0);
+      }
+    }
+    return 0;
   }
 
   window.__jkPk3GetCachedCD = function (name, start, end, dst) {
     if (!window.Module || !window.Module.HEAPU8) return 0;
-    const key = `cd:${name}:${start}:${end}`;
-    const bytes = memChunkCache.get(key);
+    const key = makeCdKey(name, start, end);
+    let bytes = memCdCache.get(key);
+    if (!bytes) {
+      const rawKey = `cd:${name}:${start}:${end}`;
+      bytes = memCdCache.get(rawKey) || memChunkCache.get(key) || memChunkCache.get(rawKey);
+    }
     if (!bytes) return 0;
     const copyLen = Math.min(bytes.length, (end - start) + 1);
     window.Module.HEAPU8.set(bytes.subarray(0, copyLen), dst);
@@ -341,12 +536,12 @@
   };
 
   window.__jkPk3HasCachedChunk = function (name, chunkIdx) {
-    return memChunkCache.has(`ck:${name}:${chunkIdx}`);
+    return lruHasChunk(name, chunkIdx);
   };
 
   window.__jkPk3GetCachedChunk = function (name, chunkIdx, dst, maxLen) {
     if (!window.Module || !window.Module.HEAPU8) return 0;
-    const bytes = memChunkCache.get(`ck:${name}:${chunkIdx}`);
+    const bytes = lruGetChunk(name, chunkIdx);
     if (!bytes) return 0;
     const copyLen = Math.min(bytes.length, maxLen);
     window.Module.HEAPU8.set(bytes.subarray(0, copyLen), dst);
@@ -355,22 +550,364 @@
 
   window.__jkPk3OnRangeFetched = function (name, start, end, subarray) {
     if (!subarray || subarray.length === 0) return;
-    if (start % PK3_CHUNK_SIZE === 0 && (subarray.length === PK3_CHUNK_SIZE || subarray.length > PK3_CHUNK_SIZE)) {
+    if (state.net && state.net.ready) {
+      prefetchState.syncRangeDuringPlay += 1;
+    } else {
+      prefetchState.syncRangeBefore += 1;
+    }
+    const manifestSize = findManifestPk3Size(name);
+    const isAlignedFinalChunk =
+      start % PK3_CHUNK_SIZE === 0 &&
+      manifestSize > 0 &&
+      end + 1 === manifestSize &&
+      subarray.length <= PK3_CHUNK_SIZE;
+    if (
+      start % PK3_CHUNK_SIZE === 0 &&
+      (subarray.length >= PK3_CHUNK_SIZE || isAlignedFinalChunk)
+    ) {
       const firstChunk = Math.floor(start / PK3_CHUNK_SIZE);
+      const batch = [];
       for (let off = 0; off < subarray.length; off += PK3_CHUNK_SIZE) {
         const cIdx = firstChunk + Math.floor(off / PK3_CHUNK_SIZE);
         const slice = subarray.slice(off, Math.min(off + PK3_CHUNK_SIZE, subarray.length));
-        const key = `ck:${name}:${cIdx}`;
-        memChunkCache.set(key, slice);
-        storeChunkInIDB(key, slice);
+        const key = makeChunkKey(name, cIdx);
+        lruPutChunkByKey(key, slice);
+        batch.push([key, slice]);
       }
+      storeChunksInIDB(batch);
     } else {
-      const key = `cd:${name}:${start}:${end}`;
+      const key = makeCdKey(name, start, end);
       const copy = subarray.slice();
-      memChunkCache.set(key, copy);
+      memCdCache.set(key, copy);
       storeChunkInIDB(key, copy);
     }
   };
+
+  function getPrefetchStats() {
+    return {
+      state: prefetchState.state,
+      enabled: Boolean(state.prefetchEnabled),
+      mod: prefetchState.mod,
+      tier1Done: prefetchState.tier1Done,
+      tier1Total: prefetchState.tier1Total,
+      tier2Done: prefetchState.tier2Done,
+      tier2Total: prefetchState.tier2Total,
+      bytesFetched: prefetchState.bytesFetched,
+      bytesSkippedCached: prefetchState.bytesSkippedCached,
+      spansCompleted: prefetchState.spansCompleted,
+      syncRangeBefore: prefetchState.syncRangeBefore,
+      syncRangeDuringPlay: prefetchState.syncRangeDuringPlay,
+      syncRangeTotal: (window.Module && Number(window.Module._pk3RangeRequests)) || 0,
+      syncBytesTotal: (window.Module && Number(window.Module._pk3BytesTransferred)) || 0,
+      memChunks: memChunkCache.size,
+      memCapChunks: pk3CacheBudget.memCapChunks,
+      mobileConstrained: pk3CacheBudget.mobileConstrained,
+    };
+  }
+
+  function updatePrefetchStatusUI() {
+    const wrap = document.getElementById('prefetch-status');
+    const txt = document.getElementById('prefetch-status-text');
+    if (!wrap || !txt) return;
+
+    const st = prefetchState.state;
+    wrap.classList.toggle('is-done', st === 'done');
+    wrap.classList.toggle('is-paused', st === 'paused');
+
+    if (st === 'idle' || st === 'disabled' || st === 'error') {
+      wrap.hidden = true;
+      return;
+    }
+
+    wrap.hidden = false;
+    if (st === 'fetching-manifest') {
+      txt.textContent = 'Checking cached MP sounds & models… (you can join anytime)';
+    } else if (st === 'paused') {
+      txt.textContent = 'MP asset preloading paused while tab is hidden';
+    } else if (st === 'tier1') {
+      const pct =
+        prefetchState.tier1Total > 0
+          ? Math.min(99, Math.floor((prefetchState.tier1Done / prefetchState.tier1Total) * 100))
+          : 0;
+      txt.textContent = `Preloading MP sounds & models… ${pct}% (you can join anytime)`;
+    } else if (st === 'tier2') {
+      const pct =
+        prefetchState.tier2Total > 0
+          ? Math.min(99, Math.floor((prefetchState.tier2Done / prefetchState.tier2Total) * 100))
+          : 0;
+      txt.textContent = `Core MP assets ready · preloading extra models… ${pct}%`;
+    } else if (st === 'done') {
+      txt.textContent = pk3CacheBudget.mobileConstrained
+        ? 'Core MP sounds & models cached (instant play)'
+        : 'MP sounds & models cached (instant play)';
+    }
+  }
+
+  function sleepAbortable(ms, signal) {
+    if (signal && signal.aborted) return Promise.resolve();
+    return new Promise((resolve) => {
+      const tid = setTimeout(() => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, ms);
+      function onAbort() {
+        clearTimeout(tid);
+        resolve();
+      }
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+  }
+
+  function waitWhileDocumentHidden(signal, resumeState) {
+    if (!document.hidden || (signal && signal.aborted)) return Promise.resolve();
+    prefetchState.state = 'paused';
+    updatePrefetchStatusUI();
+    return new Promise((resolve) => {
+      function done() {
+        document.removeEventListener('visibilitychange', onVis);
+        if (signal) signal.removeEventListener('abort', done);
+        if (!signal || !signal.aborted) {
+          prefetchState.state = resumeState;
+          updatePrefetchStatusUI();
+        }
+        resolve();
+      }
+      function onVis() {
+        if (!document.hidden) done();
+      }
+      document.addEventListener('visibilitychange', onVis);
+      if (signal) signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
+  function stopMpAssetPrefetch(nextState = 'disabled') {
+    prefetchState.runGen += 1;
+    if (prefetchState.abortCtrl) {
+      try {
+        prefetchState.abortCtrl.abort();
+      } catch (_) {}
+      prefetchState.abortCtrl = null;
+    }
+    prefetchState.state = nextState;
+    updatePrefetchStatusUI();
+  }
+
+  async function fetchAndCachePrefetchSpan(span, tierNum, gen, signal) {
+    if (!span || !span.pk3) return;
+    const sC = Number(span.startChunk);
+    const eC = Number(span.endChunk);
+    const spanEndByte = Number(span.endByte);
+
+    // Split span around chunks already present in memory or IndexedDB
+    const missingRanges = [];
+    let curStart = -1;
+    let curEnd = -1;
+    let skippedChunks = 0;
+    let skippedBytes = 0;
+
+    for (let c = sC; c <= eC; c++) {
+      const key = makeChunkKey(span.pk3, c);
+      const isCached = lruHasChunk(span.pk3, c) || idbKnownChunkKeys.has(key);
+      if (isCached) {
+        if (curStart !== -1) {
+          missingRanges.push([curStart, curEnd]);
+          curStart = -1;
+          curEnd = -1;
+        }
+        const cStartB = c * PK3_CHUNK_SIZE;
+        const cEndB = Math.min(spanEndByte, (c + 1) * PK3_CHUNK_SIZE - 1);
+        skippedChunks += 1;
+        skippedBytes += Math.max(0, cEndB - cStartB + 1);
+      } else {
+        if (curStart === -1) curStart = c;
+        curEnd = c;
+      }
+    }
+    if (curStart !== -1) {
+      missingRanges.push([curStart, curEnd]);
+    }
+
+    if (skippedChunks > 0) {
+      prefetchState.bytesSkippedCached += skippedBytes;
+      if (tierNum === 1) prefetchState.tier1Done += skippedChunks;
+      else prefetchState.tier2Done += skippedChunks;
+    }
+
+    if (missingRanges.length === 0) {
+      prefetchState.spansCompleted += 1;
+      updatePrefetchStatusUI();
+      return;
+    }
+
+    const encodedPk3 = encodeURIComponent(span.pk3);
+    for (const [subStart, subEnd] of missingRanges) {
+      if (signal.aborted || gen !== prefetchState.runGen) return;
+      await waitWhileDocumentHidden(signal, tierNum === 1 ? 'tier1' : 'tier2');
+      if (signal.aborted || gen !== prefetchState.runGen) return;
+
+      const reqStart = subStart * PK3_CHUNK_SIZE;
+      const reqEnd = Math.min(spanEndByte, (subEnd + 1) * PK3_CHUNK_SIZE - 1);
+      const resp = await fetch(`/base/${encodedPk3}`, {
+        headers: { Range: `bytes=${reqStart}-${reqEnd}` },
+        signal,
+      });
+      if (!resp.ok && resp.status !== 206) {
+        throw new Error(`HTTP ${resp.status} for ${span.pk3} (${reqStart}-${reqEnd})`);
+      }
+      const arrBuf = await resp.arrayBuffer();
+      if (signal.aborted || gen !== prefetchState.runGen) return;
+
+      const raw = new Uint8Array(arrBuf);
+      const batch = [];
+      let chunksStored = 0;
+      for (let c = subStart; c <= subEnd; c++) {
+        const off = (c - subStart) * PK3_CHUNK_SIZE;
+        if (off >= raw.length) break;
+        const endOff = Math.min(off + PK3_CHUNK_SIZE, raw.length);
+        const slice = raw.slice(off, endOff);
+        const key = makeChunkKey(span.pk3, c);
+        lruPutChunkByKey(key, slice);
+        batch.push([key, slice]);
+        chunksStored += 1;
+      }
+      await storeChunksInIDB(batch);
+
+      prefetchState.bytesFetched += raw.byteLength;
+      if (tierNum === 1) prefetchState.tier1Done += chunksStored;
+      else prefetchState.tier2Done += chunksStored;
+      updatePrefetchStatusUI();
+    }
+
+    prefetchState.spansCompleted += 1;
+    updatePrefetchStatusUI();
+  }
+
+  async function runPrefetchTier(spans, tierNum, baseConcurrency, gen, signal) {
+    if (!Array.isArray(spans) || spans.length === 0) return;
+    let nextIdx = 0;
+    let activeCount = 0;
+    const tierStateName = tierNum === 1 ? 'tier1' : 'tier2';
+
+    async function worker() {
+      while (true) {
+        if (signal.aborted || gen !== prefetchState.runGen) return;
+        await waitWhileDocumentHidden(signal, tierStateName);
+        if (signal.aborted || gen !== prefetchState.runGen) return;
+
+        // While actively connected in-game, throttle to concurrency=1 to protect ping & frame pacing
+        if (state.net && state.net.ready && activeCount >= 1) {
+          await sleepAbortable(40, signal);
+          continue;
+        }
+
+        const idx = nextIdx++;
+        if (idx >= spans.length) return;
+
+        activeCount += 1;
+        try {
+          await fetchAndCachePrefetchSpan(spans[idx], tierNum, gen, signal);
+        } catch (err) {
+          if (signal.aborted || gen !== prefetchState.runGen) return;
+          // Non-fatal: continue remaining spans even if one span hits a transient network error
+          console.warn('[OpenJK Prefetch] Span warning:', err && err.message ? err.message : err);
+        } finally {
+          activeCount -= 1;
+        }
+
+        if (state.net && state.net.ready && !signal.aborted) {
+          await sleepAbortable(40, signal);
+        }
+      }
+    }
+
+    const workers = [];
+    const count = Math.max(1, Math.min(baseConcurrency, spans.length));
+    for (let i = 0; i < count; i++) {
+      workers.push(worker());
+    }
+    await Promise.all(workers);
+  }
+
+  async function startMpAssetPrefetch({ useNewmod = state.useNewmod } = {}) {
+    refreshPk3CacheBudget();
+    const modLabel = useNewmod ? 'newmod' : 'vanilla';
+    prefetchState.mod = modLabel;
+
+    if (!state.prefetchEnabled) {
+      stopMpAssetPrefetch('disabled');
+      return;
+    }
+
+    const gen = ++prefetchState.runGen;
+    if (prefetchState.abortCtrl) {
+      try {
+        prefetchState.abortCtrl.abort();
+      } catch (_) {}
+    }
+    const abortCtrl = new AbortController();
+    prefetchState.abortCtrl = abortCtrl;
+    const signal = abortCtrl.signal;
+
+    prefetchState.state = 'fetching-manifest';
+    prefetchState.tier1Done = 0;
+    prefetchState.tier1Total = 0;
+    prefetchState.tier2Done = 0;
+    prefetchState.tier2Total = 0;
+    prefetchState.bytesFetched = 0;
+    prefetchState.bytesSkippedCached = 0;
+    prefetchState.spansCompleted = 0;
+    prefetchState.error = '';
+    updatePrefetchStatusUI();
+
+    try {
+      const apiUrl = useNewmod ? '/api/mp-prefetch-ranges?mod=newmod' : '/api/mp-prefetch-ranges';
+      const resp = await fetch(apiUrl, { cache: 'no-store', signal });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+      const data = await resp.json();
+      if (signal.aborted || gen !== prefetchState.runGen) return;
+      if (!data || !data.ok) {
+        throw new Error((data && data.error) || 'Invalid prefetch manifest');
+      }
+
+      const t1Spans = (data.tier1 && Array.isArray(data.tier1.spans)) ? data.tier1.spans : [];
+      const t2Spans = (data.tier2 && Array.isArray(data.tier2.spans)) ? data.tier2.spans : [];
+      prefetchState.tier1Total = Number((data.tier1 && data.tier1.totalChunks) || 0);
+      prefetchState.tier2Total = Number((data.tier2 && data.tier2.totalChunks) || 0);
+
+      // Tier 1: Core MP sounds, weapons, humanoid & default models (+ NewMod assets)
+      prefetchState.state = 'tier1';
+      updatePrefetchStatusUI();
+      await runPrefetchTier(t1Spans, 1, 4, gen, signal);
+      if (signal.aborted || gen !== prefetchState.runGen) return;
+
+      // Tier 2: Remaining MP models & character voices (desktop budget only; skip on constrained/mobile)
+      const skipTier2 = pk3CacheBudget.mobileConstrained || pk3CacheBudget.memCapChunks <= PK3_MEM_CAP_CONSTRAINED;
+      if (!skipTier2 && t2Spans.length > 0) {
+        prefetchState.state = 'tier2';
+        updatePrefetchStatusUI();
+        await runPrefetchTier(t2Spans, 2, 2, gen, signal);
+        if (signal.aborted || gen !== prefetchState.runGen) return;
+      }
+
+      prefetchState.state = 'done';
+      updatePrefetchStatusUI();
+      const fetchedMb = (prefetchState.bytesFetched / 1048576).toFixed(1);
+      const cachedMb = (prefetchState.bytesSkippedCached / 1048576).toFixed(1);
+      appendConsole(
+        `[Prefetch] Ready (${modLabel}): T1=${prefetchState.tier1Done}/${prefetchState.tier1Total}, ` +
+          `T2=${prefetchState.tier2Done}/${prefetchState.tier2Total}, fetched=${fetchedMb} MiB, cached=${cachedMb} MiB, ` +
+          `mem=${memChunkCache.size}/${pk3CacheBudget.memCapChunks} chunks`
+      );
+    } catch (err) {
+      if (signal.aborted || gen !== prefetchState.runGen) return;
+      prefetchState.error = String(err && err.message ? err.message : err);
+      prefetchState.state = 'error';
+      updatePrefetchStatusUI();
+      console.warn('[OpenJK Prefetch] Error:', prefetchState.error);
+    }
+  }
 
   window.__jkOnPk3DownloadStatus = function (phase, pk3Name, detail) {
     if (!pk3Name) return;
@@ -2748,6 +3285,7 @@
           password,
           touchSens: state.touchSens,
           autoDemo: state.autoDemo,
+          prefetchEnabled: state.prefetchEnabled,
           rawMouse: state.rawMouse,
           macDeaccel: state.macDeaccel.enabled,
           macTrackingNotch: state.macDeaccel.trackingNotch,
@@ -2908,6 +3446,7 @@
   function applyMobileMode(enabled) {
     const next = Boolean(enabled);
     state.mobileMode = next;
+    refreshPk3CacheBudget();
     document.body.classList.toggle('mobile-mode', next);
     if (!next) {
       releaseAllTouchInputs();
@@ -5998,6 +6537,7 @@
     const btnDialogDownloadNow = document.getElementById('btn-dialog-download-now');
     const btnDialogCancelDemo = document.getElementById('btn-dialog-cancel-demo');
     const autoDemoInput = document.getElementById('input-auto-demo');
+    const mpPrefetchInput = document.getElementById('input-mp-prefetch');
     const rawMouseInput = document.getElementById('input-raw-mouse');
     const macDeaccelInput = document.getElementById('input-mac-deaccel');
     const macDeaccelControls = document.getElementById('mac-deaccel-controls');
@@ -6471,6 +7011,17 @@
         }
       });
     }
+    if (mpPrefetchInput) {
+      mpPrefetchInput.addEventListener('change', () => {
+        state.prefetchEnabled = Boolean(mpPrefetchInput.checked);
+        savePreferences();
+        if (state.prefetchEnabled) {
+          startMpAssetPrefetch({ useNewmod: state.useNewmod });
+        } else {
+          stopMpAssetPrefetch('disabled');
+        }
+      });
+    }
 
     if (btnDisconnect) {
       btnDisconnect.addEventListener('click', async () => {
@@ -6815,6 +7366,9 @@
         if (typeof saved.autoDemo === 'boolean') {
           state.autoDemo = saved.autoDemo;
         }
+        if (typeof saved.prefetchEnabled === 'boolean') {
+          state.prefetchEnabled = saved.prefetchEnabled;
+        }
         if (typeof saved.rawMouse === 'boolean') {
           let migrated = false;
           try {
@@ -6842,9 +7396,17 @@
       }
     } catch (_) {}
 
+    const prefetchParam = (params.get('prefetch') || '').trim().toLowerCase();
+    if (prefetchParam === '0' || prefetchParam === 'false') {
+      state.prefetchEnabled = false;
+    } else if (prefetchParam === '1' || prefetchParam === 'true') {
+      state.prefetchEnabled = true;
+    }
+
     const touchSensInput = document.getElementById('input-touch-sens');
     const touchSensOutput = document.getElementById('output-touch-sens');
     const autoDemoInput = document.getElementById('input-auto-demo');
+    const mpPrefetchInput = document.getElementById('input-mp-prefetch');
     const rawMouseInput = document.getElementById('input-raw-mouse');
     const macDeaccelInput = document.getElementById('input-mac-deaccel');
     const macDeaccelControls = document.getElementById('mac-deaccel-controls');
@@ -6860,6 +7422,7 @@
     if (touchSensInput) touchSensInput.value = state.touchSens.toFixed(1);
     if (touchSensOutput) touchSensOutput.textContent = state.touchSens.toFixed(1);
     if (autoDemoInput) autoDemoInput.checked = state.autoDemo;
+    if (mpPrefetchInput) mpPrefetchInput.checked = state.prefetchEnabled;
     if (rawMouseInput) rawMouseInput.checked = state.rawMouse;
     if (macDeaccelInput) macDeaccelInput.checked = state.macDeaccel.enabled;
     if (macDeaccelControls) macDeaccelControls.hidden = !state.macDeaccel.enabled || state.rawMouse;
@@ -6985,6 +7548,7 @@
     const autoConnectParam = urlParams.get('autoconnect') === '1';
     const modParam = (urlParams.get('mod') || '').trim().toLowerCase();
     const useNewmod = modParam === 'newmod' || urlParams.get('newmod') === '1';
+    state.useNewmod = useNewmod;
     const vmNewmodParam = urlParams.get('vm_newmod');
     const [autoConnect] = await Promise.all([
       loadInitialConfig(),
@@ -6992,6 +7556,14 @@
       recoverPendingDemosOnBoot({ willOpenModal: !autoConnectParam }),
       useNewmod ? preloadNewModManifest() : Promise.resolve(),
     ]);
+
+    // Kick off non-blocking Tier 1 + Tier 2 MP model & sound prefetching in the background
+    if (state.prefetchEnabled) {
+      startMpAssetPrefetch({ useNewmod });
+    } else {
+      prefetchState.mod = useNewmod ? 'newmod' : 'vanilla';
+      stopMpAssetPrefetch('disabled');
+    }
 
     const canvas = document.getElementById('canvas');
     const dims = resizeCanvasToViewport();
@@ -7025,6 +7597,8 @@
     window.Module = {
       canvas: canvas,
       noInitialRun: false,
+      _pk3RangeRequests: 0,
+      _pk3BytesTransferred: 0,
       arguments: engineArgs,
       locateFile: function (path) {
         return '/' + path + (useNewmod ? '?v=live-newmod-7' : '?v=live-mvp-13');
@@ -7175,6 +7749,9 @@
     },
     getAutoexec: readAutoexecFromFS,
     saveAutoexec: saveAutoexecConfig,
+    getPrefetchStats,
+    startMpAssetPrefetch,
+    stopMpAssetPrefetch,
     getSimStats: () => ({
       rafPeriodMs: Number(simSched.rafPeriodMs.toFixed(3)),
       subdivisions: simSched.subdivisions,

@@ -1888,6 +1888,53 @@
       text-align: right;
     }
 
+    .prefetch-status {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      margin: 0;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: rgba(15, 22, 33, 0.55);
+      border: 1px solid rgba(43, 54, 70, 0.7);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.35;
+    }
+
+    .prefetch-status[hidden] {
+      display: none;
+    }
+
+    .prefetch-dot {
+      flex: none;
+      inline-size: 7px;
+      block-size: 7px;
+      border-radius: 999px;
+      background: #38bdf8;
+      opacity: 0.9;
+    }
+
+    .prefetch-status.is-done .prefetch-dot {
+      background: #4ade80;
+    }
+
+    .prefetch-status.is-paused .prefetch-dot {
+      background: #f59e0b;
+    }
+
+    .prefetch-status.is-done {
+      color: #a7f3d0;
+      border-color: rgba(34, 197, 94, 0.3);
+    }
+
+    #prefetch-status-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-inline-size: 0;
+    }
+
     #connect-error {
       margin: 0;
       min-block-size: 16px;
@@ -2414,10 +2461,23 @@
                   <input id="input-auto-demo" name="autoDemo" type="checkbox" checked />
                   <span>Auto-record demos (click Save Demo to download at match end or reload)</span>
                 </label>
+
+                <div class="checkbox-field">
+                  <div class="checkbox-row">
+                    <input id="input-mp-prefetch" name="mpPrefetch" type="checkbox" checked aria-describedby="hint-mp-prefetch" />
+                    <label for="input-mp-prefetch">Preload MP models &amp; sounds in background</label>
+                  </div>
+                  <span id="hint-mp-prefetch" class="field-hint">Downloads core multiplayer models &amp; combat sounds into browser storage so mid-game model switches and weapons never freeze.</span>
+                </div>
               </section>
             </div>
           </div>
         </div>
+      </div>
+
+      <div id="prefetch-status" class="prefetch-status" role="status" aria-live="polite" hidden>
+        <span class="prefetch-dot" aria-hidden="true"></span>
+        <span id="prefetch-status-text"></span>
       </div>
 
       <p id="connect-error" aria-live="polite"></p>
@@ -2497,6 +2557,6 @@
     </defs>
   </svg>
 
-  <script src="/play.js?v=live-mvp-31"></script>
+  <script src="/play.js?v=live-mvp-34"></script>
 </body>
 </html>
