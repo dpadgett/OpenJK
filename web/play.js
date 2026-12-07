@@ -1684,7 +1684,8 @@
   }
 
   const WT_WORKER_URL = '/wt_worker.js?v=live-wt-2';
-  const WT_REDIAL_BACKOFF_MS = [80, 120, 200, 300, 500, 750, 1000, 1000, 1250, 1500, 1500, 2000];
+  const WT_REDIAL_BACKOFF_MS = [80, 100, 150, 250, 400, 600, 800, 1000, 1250, 1500, 1500, 2000];
+  const WT_REDIAL_CONNECT_TIMEOUT_MS = [1200, 1800, 3000];
   const WT_REDIAL_MAX_WINDOW_MS = 15000;
 
   function cancelTransportRedial() {
@@ -1733,6 +1734,7 @@
     state.net.manualClose = true;
     state.net.wasReady = false;
     cancelTransportRedial();
+    stopBackgroundKeepalive();
     cancelSimSubTicks();
     simSched.activeLive = false;
     simSched.subdivisions = 1;
@@ -1994,10 +1996,83 @@
     }
   }
 
-  document.addEventListener('visibilitychange', () => {
+  // Background-tab 1 Hz keepalive:
+  // Emscripten drives Com_Frame() from requestAnimationFrame, which browsers pause
+  // when a tab/app is backgrounded (document.hidden === true). Ticking _JK_RunSimTick
+  // at ~1 Hz (skip-render, zero WebGL/audio work) drains inbound snapshots, sends fresh
+  // netchan packets so sv_timeout/cl_timeout never fire, and completes live-migration
+  // handoffs even while backgrounded.
+  const BG_KEEPALIVE_INTERVAL_MS = 1000;
+  const BG_KEEPALIVE_MIN_GAP_MS = 900;
+  const bgKeepalive = {
+    timerId: null,
+    lastTickTs: 0,
+    ticksRun: 0,
+    redialKicks: 0,
+  };
+
+  function stopBackgroundKeepalive() {
+    if (bgKeepalive.timerId !== null) {
+      clearInterval(bgKeepalive.timerId);
+      bgKeepalive.timerId = null;
+    }
+  }
+
+  function runBackgroundKeepaliveTick({ force = false, source = 'timer' } = {}) {
+    if (!state.engineReady || state.net.manualClose) return false;
+    if (!force && !document.hidden) return false;
+    if (!state.net.ready && !state.net.redialing) return false;
+
+    const mod = window.Module;
+    if (!mod || typeof mod._JK_RunSimTick !== 'function') return false;
+    if (mod.Asyncify && mod.Asyncify.state !== 0) return false;
+
+    const now = performance.now();
+    if (!force && bgKeepalive.lastTickTs > 0 && now - bgKeepalive.lastTickTs < BG_KEEPALIVE_MIN_GAP_MS) {
+      return false;
+    }
+    try {
+      const ran = mod._JK_RunSimTick(2);
+      if (ran) {
+        bgKeepalive.lastTickTs = now;
+        bgKeepalive.ticksRun++;
+        if (source === 'redial') {
+          bgKeepalive.redialKicks++;
+        }
+        recordRxDwell(now);
+        simSched.lastTickTs = now;
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function syncBackgroundKeepaliveTimer() {
+    const shouldRun =
+      document.hidden &&
+      state.engineReady &&
+      !state.net.manualClose &&
+      (state.net.ready || state.net.redialing);
+    if (!shouldRun) {
+      stopBackgroundKeepalive();
+      return;
+    }
+    if (bgKeepalive.timerId === null) {
+      bgKeepalive.timerId = setInterval(() => {
+        runBackgroundKeepaliveTick({ source: 'timer' });
+      }, BG_KEEPALIVE_INTERVAL_MS);
+    }
+  }
+
+  origDocAddEventListener.call(document, 'visibilitychange', () => {
     if (document.hidden) {
       simSched.tickDebt = 0;
       cancelSimSubTicks();
+      // Tick once on transition if needed so lastTickTs is anchored cleanly, then 1 Hz interval
+      syncBackgroundKeepaliveTimer();
+    } else {
+      simSched.tickDebt = 0;
+      stopBackgroundKeepalive();
     }
   });
 
@@ -2260,6 +2335,9 @@
           state.net.packetsRecv++;
           state.net.bytesRecv += value.byteLength;
           pushPacketToWasm(ipTuple, port, value);
+          if (document.hidden) {
+            runBackgroundKeepaliveTick({ source: 'rx' });
+          }
         }
       }
     } catch (_) {
@@ -2301,6 +2379,9 @@
               state.net.streamsRecv++;
               state.net.bytesRecv += total;
               pushPacketToWasm(ipTuple, port, assembled);
+              if (document.hidden) {
+                runBackgroundKeepaliveTick({ source: 'rx' });
+              }
             }
           } catch (_) {
           } finally {
@@ -2722,6 +2803,9 @@
             }
             state.net.bytesRecv += u8.byteLength;
             pushPacketToWasm(ipTuple, port, u8);
+            if (document.hidden) {
+              runBackgroundKeepaliveTick({ source: 'rx' });
+            }
           }
           return;
         }
@@ -2960,6 +3044,8 @@
       }
 
       const attempt = i + 1;
+      const connectTimeoutMs =
+        WT_REDIAL_CONNECT_TIMEOUT_MS[Math.min(i, WT_REDIAL_CONNECT_TIMEOUT_MS.length - 1)];
       state.net.redialCount++;
       try {
         const reuseWorker = state.net.usingWorker ? state.net.worker : null;
@@ -2968,7 +3054,7 @@
           curHash,
           ipTuple,
           port,
-          3000,
+          connectTimeoutMs,
           reuseWorker
         );
         if (gen !== state.net.redialGen || state.net.manualClose) {
@@ -2996,6 +3082,12 @@
         for (const pkt of queued) {
           sendPayloadOverTransport(pkt);
         }
+        // If backgrounded (rAF paused) or nothing was queued, force an immediate skip-render
+        // sim tick so Wasm emits a fresh netchan packet on the new session right away.
+        if (queued.length === 0 || document.hidden) {
+          runBackgroundKeepaliveTick({ force: true, source: 'redial' });
+        }
+        syncBackgroundKeepaliveTimer();
         return;
       } catch (err) {
         if (gen !== state.net.redialGen || state.net.manualClose) {
@@ -3005,23 +3097,33 @@
         state.net.lastError = errMsg;
         appendConsole(`[WT] Redial attempt #${attempt} failed (${errMsg}); retrying...`);
 
-        // Refresh certificate hash once if self-signed cert rotated / differs on target host
+        // Refresh certificate hash once if self-signed cert rotated / differs on target host.
+        // If the attempt failed due to connect timeout (e.g. Fly Anycast route convergence),
+        // run the probe in the background so attempt #2 fires immediately instead of stalling.
         if (!state.net.manualHash && !reprobed) {
           reprobed = true;
-          try {
-            const fresh = await probeWtCertificate(targetWtUrl, { refresh: true });
-            if (gen !== state.net.redialGen || state.net.manualClose) return;
-            if (fresh && !fresh.unavailable) {
-              state.net.lastProbe = fresh;
-              const freshHash = fresh.requiresHash ? (fresh.certHashBase64 || '') : '';
-              if (freshHash !== curHash) {
-                curHash = freshHash;
-                state.net.effectiveHash = curHash;
-                appendConsole('[WT] Updated certificate hash from on-demand probe during redial.');
+          const isTimeout = /timed out/i.test(errMsg);
+          const runReprobe = async () => {
+            try {
+              const fresh = await probeWtCertificate(targetWtUrl, { refresh: true });
+              if (gen !== state.net.redialGen || state.net.manualClose) return;
+              if (fresh && !fresh.unavailable) {
+                state.net.lastProbe = fresh;
+                const freshHash = fresh.requiresHash ? (fresh.certHashBase64 || '') : '';
+                if (freshHash !== curHash) {
+                  curHash = freshHash;
+                  state.net.effectiveHash = curHash;
+                  appendConsole('[WT] Updated certificate hash from on-demand probe during redial.');
+                }
               }
+            } catch (_) {
+              // Probe failure is non-fatal; keep retrying with existing hash
             }
-          } catch (_) {
-            // Probe failure is non-fatal; keep retrying with existing hash
+          };
+          if (isTimeout) {
+            runReprobe();
+          } else {
+            await runReprobe();
           }
         }
       }
@@ -3199,6 +3301,7 @@
     state.net.wasReady = true;
     state.net.connecting = false;
     state.net.sessionStartedAt = Date.now();
+    syncBackgroundKeepaliveTimer();
 
     const modeTag = session.usingWorker ? 'worker' : 'main-thread';
     appendConsole(
@@ -7817,6 +7920,9 @@
       lastRedialMs: state.net.lastRedialMs,
       lastCloseCode: state.net.lastCloseCode,
       lastCloseReason: state.net.lastCloseReason,
+      bgKeepaliveActive: bgKeepalive.timerId !== null,
+      bgKeepaliveTicks: bgKeepalive.ticksRun,
+      bgKeepaliveRedialKicks: bgKeepalive.redialKicks,
       wtWorker: Boolean(state.net.usingWorker),
       maxDatagramSize: state.net.maxDatagramSize,
       hwmApplied: Boolean(state.net.hwmApplied),
