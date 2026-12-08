@@ -123,6 +123,20 @@
       wtGatewayCount: 0,
       wtPollCount: 0,
       wtPollTimer: null,
+      clientPings: Object.create(null),
+      pingGen: 0,
+      pingWorker: null,
+      pingWorkerFailed: false,
+      pingReqSeq: 0,
+      activePingRequests: new Map(),
+      activePingTransports: new Set(),
+      pingAbortResolvers: new Set(),
+      directPingQueue: [],
+      lanPingQueue: [],
+      directPingActive: 0,
+      lanPingActive: 0,
+      pingRenderTimer: null,
+      lanProbeCache: Object.create(null),
       loading: false,
       error: '',
       selectedAddr: '',
@@ -3210,6 +3224,7 @@
   }
 
   async function connectToServer(opts) {
+    abortClientPings();
     const merged = Object.assign({}, state.wtConfig, opts || {});
     if (typeof WebTransport === 'undefined') {
       throw new Error('This browser does not support WebTransport.');
@@ -5438,6 +5453,706 @@
     }
   }
 
+  // --- Browser-Side Direct WebTransport Ping Measurement ---
+  const WT_PING_WORKER_URL = '/wt_ping_worker.js?v=live-ping-1';
+  const CLIENT_PING_TTL_MS = 30000;
+  const CLIENT_PING_TIMEOUT_MS = 2500;
+  const CLIENT_PING_DIRECT_CONCURRENCY = 4;
+  const CLIENT_PING_LAN_CONCURRENCY = 3;
+  const CLIENT_PING_LAN_MAX_ROWS = 12;
+  const CLIENT_PING_LAN_PROBE_TTL_MS = 60000;
+
+  function ensurePingWorker() {
+    const sb = state.serverBrowser;
+    if (sb.pingWorkerFailed || typeof Worker !== 'function') return null;
+    if (sb.pingWorker) return sb.pingWorker;
+    try {
+      const worker = new Worker(WT_PING_WORKER_URL);
+      worker.onmessage = (ev) => {
+        const msg = ev && ev.data;
+        if (!msg || msg.type !== 'pingResult') return;
+        const resolve = sb.activePingRequests.get(msg.reqId);
+        if (resolve) {
+          sb.activePingRequests.delete(msg.reqId);
+          resolve({
+            aborted: Boolean(msg.aborted),
+            ok: Boolean(msg.ok),
+            handshakeFailed: Boolean(msg.handshakeFailed),
+            rtt: typeof msg.rtt === 'number' ? msg.rtt : null,
+          });
+        }
+      };
+      worker.onerror = () => {
+        sb.pingWorkerFailed = true;
+        if (sb.pingWorker === worker) {
+          sb.pingWorker = null;
+        }
+        try {
+          worker.terminate();
+        } catch (_) {}
+        for (const [reqId, resolve] of sb.activePingRequests.entries()) {
+          sb.activePingRequests.delete(reqId);
+          try {
+            resolve({ workerFallback: true });
+          } catch (_) {}
+        }
+      };
+      sb.pingWorker = worker;
+      return worker;
+    } catch (_) {
+      sb.pingWorkerFailed = true;
+      return null;
+    }
+  }
+
+  function probeWtDatagramPingViaWorker(wtUrl, certHashBase64, timeoutMs, gen) {
+    const sb = state.serverBrowser;
+    const worker = ensurePingWorker();
+    if (!worker) return null;
+    if (gen !== sb.pingGen || !canRunClientPings()) {
+      return Promise.resolve({ aborted: true, ok: false, handshakeFailed: false, rtt: null });
+    }
+    return new Promise((resolve) => {
+      const reqId = ++sb.pingReqSeq;
+      let settled = false;
+      let guardTimer = null;
+      const finish = (res) => {
+        if (settled) return;
+        settled = true;
+        if (guardTimer !== null) {
+          clearTimeout(guardTimer);
+          guardTimer = null;
+        }
+        sb.activePingRequests.delete(reqId);
+        resolve(res);
+      };
+      sb.activePingRequests.set(reqId, finish);
+      // Worker enforces its own exact timeoutMs off the main thread; this guard only
+      // prevents leaked promises if the worker dies silently, and must outlive initial
+      // Wasm/WebGL main-thread startup hitches (which can stall main-thread timers >4s).
+      guardTimer = setTimeout(() => {
+        finish({ aborted: gen !== sb.pingGen, ok: false, handshakeFailed: true, rtt: null });
+      }, Math.max(5000, timeoutMs + 12000));
+
+      let hashPayload = null;
+      const transfer = [];
+      const hashBytes = decodeBase64Bytes(certHashBase64);
+      if (hashBytes && hashBytes.byteLength === 32) {
+        hashPayload = hashBytes.buffer;
+        transfer.push(hashPayload);
+      }
+      try {
+        worker.postMessage(
+          { type: 'ping', reqId, gen, wtUrl, hashBytes: hashPayload, timeoutMs },
+          transfer
+        );
+      } catch (_) {
+        finish({ aborted: false, ok: false, handshakeFailed: true, rtt: null });
+      }
+    });
+  }
+
+  let _pingLatin1Decoder = null;
+  try {
+    if (typeof TextDecoder === 'function') {
+      _pingLatin1Decoder = new TextDecoder('latin1');
+    }
+  } catch (_) {
+    try {
+      if (typeof TextDecoder === 'function') {
+        _pingLatin1Decoder = new TextDecoder();
+      }
+    } catch (_e2) {}
+  }
+
+  function isConnectDialogOpen() {
+    const dlg = document.getElementById('connect-dialog');
+    return Boolean(dlg && dlg.open);
+  }
+
+  function canRunClientPings() {
+    return (
+      typeof WebTransport === 'function' &&
+      isConnectDialogOpen() &&
+      !state.net.connecting &&
+      !state.net.ready
+    );
+  }
+
+  function getClientPingEntry(addr) {
+    const key = String(addr || '').trim().toLowerCase();
+    if (!key) return null;
+    return state.serverBrowser.clientPings[key] || null;
+  }
+
+  function getServerSortPing(srv) {
+    const cp = getClientPingEntry(srv && srv.address);
+    if (cp && cp.status === 'ok' && typeof cp.rtt === 'number' && cp.rtt > 0) {
+      return cp.rtt;
+    }
+    if (cp && cp.status === 'unreachable') {
+      return 99998;
+    }
+    if (srv && typeof srv.ping === 'number' && srv.ping > 0) {
+      return 10000 + srv.ping;
+    }
+    return 99999;
+  }
+
+  function sortBrowserServersForDisplay(list) {
+    return list.slice().sort((a, b) => {
+      const aJoin = isServerJoinable(a) ? 0 : 1;
+      const bJoin = isServerJoinable(b) ? 0 : 1;
+      if (aJoin !== bJoin) return aJoin - bJoin;
+
+      const aOwn = a && a.hasOwnGateway && a.wtUrl ? 0 : 1;
+      const bOwn = b && b.hasOwnGateway && b.wtUrl ? 0 : 1;
+      if (aOwn !== bOwn) return aOwn - bOwn;
+
+      const aHum = Number((a && a.humans) || 0);
+      const bHum = Number((b && b.humans) || 0);
+      if (aHum !== bHum) return bHum - aHum;
+
+      const aPing = getServerSortPing(a);
+      const bPing = getServerSortPing(b);
+      if (aPing !== bPing) return aPing - bPing;
+
+      const aFeat = a && a.isFeatured ? 0 : 1;
+      const bFeat = b && b.isFeatured ? 0 : 1;
+      if (aFeat !== bFeat) return aFeat - bFeat;
+
+      const aName = String((a && (a.cleanName || a.address)) || '').toLowerCase();
+      const bName = String((b && (b.cleanName || b.address)) || '').toLowerCase();
+      return aName.localeCompare(bName);
+    });
+  }
+
+  function schedulePingTableRender() {
+    const sb = state.serverBrowser;
+    if (sb.pingRenderTimer !== null) return;
+    sb.pingRenderTimer = setTimeout(() => {
+      sb.pingRenderTimer = null;
+      if (isConnectDialogOpen()) {
+        renderServerTable();
+      }
+    }, 35);
+  }
+
+  function abortClientPings({ clearCache = false } = {}) {
+    const sb = state.serverBrowser;
+    sb.pingGen += 1;
+    sb.directPingQueue = [];
+    sb.lanPingQueue = [];
+    if (sb.pingRenderTimer !== null) {
+      clearTimeout(sb.pingRenderTimer);
+      sb.pingRenderTimer = null;
+    }
+    if (sb.pingWorker) {
+      try {
+        sb.pingWorker.postMessage({ type: 'abort', gen: sb.pingGen });
+      } catch (_) {}
+    }
+    for (const [reqId, resolve] of sb.activePingRequests.entries()) {
+      sb.activePingRequests.delete(reqId);
+      try {
+        resolve({ aborted: true, ok: false, handshakeFailed: false, rtt: null });
+      } catch (_) {}
+    }
+    for (const resolveAbort of sb.pingAbortResolvers) {
+      try {
+        resolveAbort();
+      } catch (_) {}
+    }
+    sb.pingAbortResolvers.clear();
+    for (const tr of sb.activePingTransports) {
+      try {
+        tr.close({ closeCode: 0, reason: 'abort' });
+      } catch (_) {}
+    }
+    sb.activePingTransports.clear();
+    if (clearCache) {
+      sb.clientPings = Object.create(null);
+    } else {
+      for (const k of Object.keys(sb.clientPings)) {
+        if (sb.clientPings[k] && sb.clientPings[k].status === 'measuring') {
+          delete sb.clientPings[k];
+        }
+      }
+    }
+  }
+
+  function encodeJkaGetInfoPacket(token) {
+    const body = `getinfo ${token}\n`;
+    const out = new Uint8Array(4 + body.length);
+    out[0] = 0xff;
+    out[1] = 0xff;
+    out[2] = 0xff;
+    out[3] = 0xff;
+    for (let i = 0; i < body.length; i++) {
+      out[4 + i] = body.charCodeAt(i) & 0x7f;
+    }
+    return out;
+  }
+
+  function isMatchingInfoResponse(bytes, token) {
+    if (!bytes || bytes.byteLength < 16) return false;
+    if (bytes[0] !== 0xff || bytes[1] !== 0xff || bytes[2] !== 0xff || bytes[3] !== 0xff) {
+      return false;
+    }
+    let text = '';
+    if (_pingLatin1Decoder) {
+      text = _pingLatin1Decoder.decode(bytes.subarray(4));
+    } else {
+      for (let i = 4; i < bytes.byteLength; i++) text += String.fromCharCode(bytes[i]);
+    }
+    if (!text.startsWith('infoResponse')) return false;
+    if (!token) return true;
+    const lower = text.toLowerCase();
+    if (!lower.includes('\\challenge\\')) return true;
+    return text.includes(`\\challenge\\${token}`);
+  }
+
+  function waitWithAbort(ms, gen) {
+    const sb = state.serverBrowser;
+    if (gen !== sb.pingGen || !canRunClientPings()) {
+      return Promise.resolve(false);
+    }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        sb.pingAbortResolvers.delete(onAbort);
+        resolve(ok);
+      };
+      const onAbort = () => finish(false);
+      sb.pingAbortResolvers.add(onAbort);
+      const timer = setTimeout(() => finish(gen === sb.pingGen && canRunClientPings()), Math.max(0, ms));
+    });
+  }
+
+  function raceTimeoutAndAbort(promise, timeoutMs, gen) {
+    const sb = state.serverBrowser;
+    if (gen !== sb.pingGen || !canRunClientPings()) {
+      if (promise && typeof promise.catch === 'function') promise.catch(() => {});
+      return Promise.reject(new Error('aborted'));
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const cleanup = () => {
+        clearTimeout(timer);
+        sb.pingAbortResolvers.delete(onAbort);
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('aborted'));
+      };
+      sb.pingAbortResolvers.add(onAbort);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('timeout'));
+      }, Math.max(10, timeoutMs));
+
+      Promise.resolve(promise).then(
+        (val) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(val);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    });
+  }
+
+  async function probeSingleWtDatagramPing(wtUrl, certHashBase64, deadlineMs, gen) {
+    const sb = state.serverBrowser;
+    if (gen !== sb.pingGen || !canRunClientPings()) {
+      return { aborted: true, ok: false, rtt: null };
+    }
+    const remReady = deadlineMs - performance.now();
+    if (remReady < 80) {
+      return { aborted: false, ok: false, handshakeFailed: true, rtt: null };
+    }
+
+    const workerPromise = probeWtDatagramPingViaWorker(wtUrl, certHashBase64, remReady, gen);
+    if (workerPromise) {
+      const workerRes = await workerPromise;
+      if (!workerRes || !workerRes.workerFallback) {
+        return workerRes;
+      }
+    }
+
+    let tr = null;
+    let reader = null;
+    let writer = null;
+    try {
+      const wtOptions = buildWebTransportOptions(certHashBase64);
+      tr = new WebTransport(wtUrl, wtOptions);
+      // Always attach silent rejection handlers so failed/aborted probes never emit console errors
+      tr.closed.catch(() => {});
+      tr.ready.catch(() => {});
+      sb.activePingTransports.add(tr);
+
+      try {
+        await raceTimeoutAndAbort(tr.ready, remReady, gen);
+      } catch (err) {
+        if (gen !== sb.pingGen || !canRunClientPings()) {
+          return { aborted: true, ok: false, rtt: null };
+        }
+        return { aborted: false, ok: false, handshakeFailed: true, rtt: null };
+      }
+
+      if (gen !== sb.pingGen || !canRunClientPings()) {
+        return { aborted: true, ok: false, rtt: null };
+      }
+
+      reader = tr.datagrams.readable.getReader();
+      writer = tr.datagrams.writable.getWriter();
+
+      const samples = [];
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (gen !== sb.pingGen || !canRunClientPings()) {
+          return { aborted: true, ok: false, rtt: null };
+        }
+        const remAttempt = deadlineMs - performance.now();
+        if (remAttempt < 80) break;
+
+        const token = `p${attempt}_${Math.random().toString(36).slice(2, 7)}`;
+        const pkt = encodeJkaGetInfoPacket(token);
+        const tSend = performance.now();
+        try {
+          await raceTimeoutAndAbort(writer.write(pkt), Math.min(remAttempt, 800), gen);
+        } catch (_) {
+          break;
+        }
+
+        const attemptDeadline = Math.min(deadlineMs, tSend + 1100);
+        let matched = false;
+        while (true) {
+          if (gen !== sb.pingGen || !canRunClientPings()) {
+            return { aborted: true, ok: false, rtt: null };
+          }
+          const remRead = attemptDeadline - performance.now();
+          if (remRead < 15) break;
+          let readRes;
+          try {
+            readRes = await raceTimeoutAndAbort(reader.read(), remRead, gen);
+          } catch (_) {
+            break;
+          }
+          if (!readRes || readRes.done) break;
+          if (isMatchingInfoResponse(readRes.value, token)) {
+            const rttMs = Math.max(0.5, performance.now() - tSend);
+            samples.push(rttMs);
+            matched = true;
+            break;
+          }
+        }
+
+        if (attempt === 0 && matched && deadlineMs - performance.now() > 140) {
+          const okWait = await waitWithAbort(30, gen);
+          if (!okWait) {
+            return { aborted: true, ok: false, rtt: null };
+          }
+        }
+      }
+
+      if (samples.length > 0) {
+        return {
+          aborted: false,
+          ok: true,
+          handshakeFailed: false,
+          rtt: Math.max(1, Math.round(Math.min(...samples))),
+        };
+      }
+      return { aborted: false, ok: false, handshakeFailed: false, rtt: null };
+    } catch (_) {
+      if (gen !== sb.pingGen || !canRunClientPings()) {
+        return { aborted: true, ok: false, rtt: null };
+      }
+      return { aborted: false, ok: false, handshakeFailed: true, rtt: null };
+    } finally {
+      if (reader) {
+        try {
+          reader.cancel().catch(() => {});
+        } catch (_) {}
+        try {
+          reader.releaseLock();
+        } catch (_) {}
+      }
+      if (writer) {
+        try {
+          writer.releaseLock();
+        } catch (_) {}
+      }
+      if (tr) {
+        sb.activePingTransports.delete(tr);
+        try {
+          tr.close({ closeCode: 0, reason: 'ping' });
+        } catch (_) {}
+      }
+    }
+  }
+
+  function resolveClientPingTarget(srv, viaLan) {
+    try {
+      if (!viaLan && srv && srv.hasOwnGateway && srv.wtUrl) {
+        const prefUrl = getPreferredGatewayForServer(srv);
+        const plan = resolveConnectionPlan(prefUrl, srv.address, { preferServerOwnGateway: true });
+        const ownNorm = normalizeWtUrl(srv.wtUrl, plan.parsedServer.port);
+        const fallbackUrl = ownNorm && ownNorm !== plan.wtUrl ? ownNorm : '';
+        return { wtUrl: plan.wtUrl, fallbackUrl, viaLan: false };
+      }
+      if (viaLan && hasLanGateway()) {
+        const lanUrl = getEffectiveLanGatewayUrl();
+        const plan = resolveConnectionPlan(lanUrl, srv.address, { preferServerOwnGateway: false });
+        return { wtUrl: plan.wtUrl, fallbackUrl: '', viaLan: true };
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  async function resolveLanGatewayCertHash(wtUrl, { refresh = false } = {}) {
+    const sb = state.serverBrowser;
+    let originKey = wtUrl;
+    try {
+      originKey = new URL(wtUrl).origin;
+    } catch (_) {}
+    const now = Date.now();
+    const cached = sb.lanProbeCache[originKey];
+    if (!refresh && cached && now - cached.fetchedAt < CLIENT_PING_LAN_PROBE_TTL_MS) {
+      return cached.requiresHash ? cached.certHashBase64 : '';
+    }
+    try {
+      const probe = await probeWtCertificate(wtUrl, { refresh });
+      if (probe && !probe.unavailable && probe.ok) {
+        const entry = {
+          requiresHash: Boolean(probe.requiresHash),
+          certHashBase64: String(probe.certHashBase64 || ''),
+          fetchedAt: Date.now(),
+        };
+        sb.lanProbeCache[originKey] = entry;
+        return entry.requiresHash ? entry.certHashBase64 : '';
+      }
+    } catch (_) {}
+    return '';
+  }
+
+  async function runClientPingTask(task) {
+    const sb = state.serverBrowser;
+    const { srv, addrKey, wtUrl, fallbackUrl, viaLan, gen } = task;
+    if (gen !== sb.pingGen || !canRunClientPings()) return;
+
+    const deadlineMs = performance.now() + CLIENT_PING_TIMEOUT_MS;
+    let usedHash = '';
+    try {
+      if (viaLan) {
+        usedHash = await resolveLanGatewayCertHash(wtUrl, { refresh: false });
+      } else if (srv.wtRequiresHash) {
+        usedHash = String(srv.wtCertHash || '').trim();
+        if (!usedHash && deadlineMs - performance.now() > 600) {
+          try {
+            const p = await probeWtCertificate(wtUrl, { refresh: false });
+            if (p && p.ok && p.certHashBase64) {
+              usedHash = String(p.certHashBase64);
+              srv.wtCertHash = usedHash;
+            }
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+
+    if (gen !== sb.pingGen || !canRunClientPings()) return;
+
+    let res = await probeSingleWtDatagramPing(wtUrl, usedHash, deadlineMs, gen);
+    if (res.aborted || gen !== sb.pingGen || !canRunClientPings()) return;
+
+    // One cert-hash refresh retry on TLS handshake failure when self-signed cert may have rotated
+    if (!res.ok && res.handshakeFailed && deadlineMs - performance.now() > 450) {
+      if (viaLan || srv.wtRequiresHash) {
+        let refreshedHash = '';
+        try {
+          if (viaLan) {
+            refreshedHash = await resolveLanGatewayCertHash(wtUrl, { refresh: true });
+          } else {
+            const p2 = await probeWtCertificate(wtUrl, { refresh: true });
+            if (p2 && p2.ok && p2.certHashBase64) {
+              refreshedHash = String(p2.certHashBase64);
+              srv.wtCertHash = refreshedHash;
+            }
+          }
+        } catch (_) {}
+        if (
+          gen === sb.pingGen &&
+          canRunClientPings() &&
+          refreshedHash &&
+          refreshedHash !== usedHash &&
+          deadlineMs - performance.now() > 250
+        ) {
+          usedHash = refreshedHash;
+          res = await probeSingleWtDatagramPing(wtUrl, usedHash, deadlineMs, gen);
+        }
+      }
+      if (
+        !res.ok &&
+        !res.aborted &&
+        !viaLan &&
+        fallbackUrl &&
+        fallbackUrl !== wtUrl &&
+        gen === sb.pingGen &&
+        canRunClientPings() &&
+        deadlineMs - performance.now() > 250
+      ) {
+        res = await probeSingleWtDatagramPing(fallbackUrl, usedHash, deadlineMs, gen);
+      }
+    }
+
+    if (res.aborted || gen !== sb.pingGen || !canRunClientPings()) return;
+
+    sb.clientPings[addrKey] = {
+      status: res.ok && typeof res.rtt === 'number' && res.rtt > 0 ? 'ok' : 'unreachable',
+      rtt: res.ok && typeof res.rtt === 'number' && res.rtt > 0 ? res.rtt : null,
+      via: viaLan ? 'lan' : 'direct',
+      measuredAt: Date.now(),
+      wtUrl,
+      gen,
+    };
+    schedulePingTableRender();
+  }
+
+  function drainClientPingPool(isLan) {
+    const sb = state.serverBrowser;
+    const queue = isLan ? sb.lanPingQueue : sb.directPingQueue;
+    const maxConc = isLan ? CLIENT_PING_LAN_CONCURRENCY : CLIENT_PING_DIRECT_CONCURRENCY;
+    while (queue.length > 0 && canRunClientPings()) {
+      const active = isLan ? sb.lanPingActive : sb.directPingActive;
+      if (active >= maxConc) break;
+      const task = queue.shift();
+      if (!task || task.gen !== sb.pingGen) continue;
+      if (isLan) sb.lanPingActive += 1;
+      else sb.directPingActive += 1;
+      runClientPingTask(task)
+        .catch(() => {})
+        .finally(() => {
+          if (isLan) sb.lanPingActive = Math.max(0, sb.lanPingActive - 1);
+          else sb.directPingActive = Math.max(0, sb.directPingActive - 1);
+          drainClientPingPool(isLan);
+        });
+    }
+  }
+
+  function scheduleClientPings() {
+    const sb = state.serverBrowser;
+    if (!canRunClientPings()) return;
+    const gen = sb.pingGen;
+    const now = Date.now();
+    const { visible, lanAvail } = getFilteredServerView();
+
+    const needsProbe = (addrKey, targetWtUrl) => {
+      const existing = sb.clientPings[addrKey];
+      if (!existing) return true;
+      if (existing.wtUrl !== targetWtUrl) return true;
+      if (existing.status === 'measuring' && existing.gen === gen) return false;
+      if ((existing.status === 'ok' || existing.status === 'unreachable') && now - existing.measuredAt < CLIENT_PING_TTL_MS) {
+        return false;
+      }
+      return true;
+    };
+
+    // 1. All direct hasOwnGateway servers (prioritize currently visible ones first)
+    const directCandidates = [];
+    const seenDirect = new Set();
+    for (const srv of visible) {
+      if (srv && srv.hasOwnGateway && srv.wtUrl && !srv.offline) {
+        const k = String(srv.address || '').trim().toLowerCase();
+        if (k && !seenDirect.has(k)) {
+          seenDirect.add(k);
+          directCandidates.push(srv);
+        }
+      }
+    }
+    for (const srv of sb.servers) {
+      if (srv && srv.hasOwnGateway && srv.wtUrl && !srv.offline) {
+        const k = String(srv.address || '').trim().toLowerCase();
+        if (k && !seenDirect.has(k)) {
+          seenDirect.add(k);
+          directCandidates.push(srv);
+        }
+      }
+    }
+
+    let enqueuedAny = false;
+    for (const srv of directCandidates) {
+      const addrKey = String(srv.address || '').trim().toLowerCase();
+      const target = resolveClientPingTarget(srv, false);
+      if (!target || !needsProbe(addrKey, target.wtUrl)) continue;
+      sb.clientPings[addrKey] = {
+        status: 'measuring',
+        rtt: null,
+        via: 'direct',
+        measuredAt: 0,
+        wtUrl: target.wtUrl,
+        gen,
+      };
+      sb.directPingQueue.push({
+        srv,
+        addrKey,
+        wtUrl: target.wtUrl,
+        fallbackUrl: target.fallbackUrl,
+        viaLan: false,
+        gen,
+      });
+      enqueuedAny = true;
+    }
+
+    // 2. When LAN gateway is available, also probe top 12 visible non-WT servers via LAN gateway
+    if (lanAvail) {
+      let lanCount = 0;
+      for (const srv of visible) {
+        if (lanCount >= CLIENT_PING_LAN_MAX_ROWS) break;
+        if (!srv || srv.offline || (srv.hasOwnGateway && srv.wtUrl)) continue;
+        lanCount += 1;
+        const addrKey = String(srv.address || '').trim().toLowerCase();
+        const target = resolveClientPingTarget(srv, true);
+        if (!target || !needsProbe(addrKey, target.wtUrl)) continue;
+        sb.clientPings[addrKey] = {
+          status: 'measuring',
+          rtt: null,
+          via: 'lan',
+          measuredAt: 0,
+          wtUrl: target.wtUrl,
+          gen,
+        };
+        sb.lanPingQueue.push({
+          srv,
+          addrKey,
+          wtUrl: target.wtUrl,
+          fallbackUrl: '',
+          viaLan: true,
+          gen,
+        });
+        enqueuedAny = true;
+      }
+    }
+
+    if (enqueuedAny) {
+      schedulePingTableRender();
+    }
+    drainClientPingPool(false);
+    drainClientPingPool(true);
+  }
+
   function getFilteredServerView() {
     const sb = state.serverBrowser;
     const q = (sb.query || '').trim().toLowerCase();
@@ -5489,6 +6204,10 @@
     if (!lanAvail && !sb.showUnavailable && sb.filter !== 'recent') {
       visible = list.filter((s) => isServerJoinable(s));
       hiddenUnavailableCount = list.length - visible.length;
+    }
+
+    if (sb.filter !== 'recent') {
+      visible = sortBrowserServersForDisplay(visible);
     }
 
     return { visible, hiddenUnavailableCount, totalMatched: list.length, lanAvail };
@@ -5663,15 +6382,50 @@
       tdMode.textContent = srv.gametypeLabel || '—';
       tr.appendChild(tdMode);
 
-      // Column 5: Ping
+      // Column 5: Client-measured Ping (never display web server's srv.ping as client ping)
       const tdPing = document.createElement('td');
       tdPing.className = 'srv-ping-cell';
-      if (typeof srv.ping === 'number' && srv.ping > 0) {
-        tdPing.classList.add(srv.ping < 60 ? 'ping-good' : srv.ping < 120 ? 'ping-mid' : 'ping-high');
-        tdPing.textContent = `${srv.ping} ms`;
-      } else {
-        tdPing.classList.add('ping-high');
+      const clientPing = getClientPingEntry(srv.address);
+      if (!joinable) {
+        tdPing.classList.add('ping-muted');
         tdPing.textContent = '—';
+        tdPing.title =
+          typeof srv.ping === 'number' && srv.ping > 0
+            ? `Ping requires WebTransport or a LAN gateway (web server ping: ${srv.ping} ms)`
+            : 'Ping requires WebTransport or a LAN gateway';
+      } else if (clientPing && clientPing.status === 'ok' && typeof clientPing.rtt === 'number' && clientPing.rtt > 0) {
+        tdPing.classList.add(clientPing.rtt < 60 ? 'ping-good' : clientPing.rtt < 120 ? 'ping-mid' : 'ping-high');
+        tdPing.textContent = `${clientPing.rtt} ms`;
+        tdPing.title =
+          clientPing.via === 'lan'
+            ? 'Ping from your browser via LAN gateway'
+            : 'Direct ping from your browser via WebTransport';
+      } else if (clientPing && clientPing.status === 'unreachable') {
+        tdPing.classList.add('ping-muted');
+        tdPing.textContent = '—';
+        tdPing.title = 'Unreachable from your browser';
+      } else if (
+        typeof WebTransport === 'function' &&
+        !srv.offline &&
+        ((clientPing && clientPing.status === 'measuring') ||
+          (!clientPing && srv.hasOwnGateway && srv.wtUrl && canRunClientPings()))
+      ) {
+        tdPing.classList.add('ping-muted');
+        tdPing.textContent = '…';
+        tdPing.title =
+          srv.hasOwnGateway && srv.wtUrl
+            ? 'Measuring direct ping from your browser…'
+            : 'Measuring ping from your browser via LAN gateway…';
+      } else {
+        tdPing.classList.add('ping-muted');
+        tdPing.textContent = '—';
+        tdPing.title = srv.offline
+          ? 'Server offline'
+          : typeof WebTransport !== 'function'
+            ? 'WebTransport unsupported in this browser'
+            : !srv.hasOwnGateway
+              ? 'Filter or search to measure ping via LAN gateway'
+              : 'Open server browser to measure ping';
       }
       tr.appendChild(tdPing);
 
@@ -5722,10 +6476,12 @@
     }
     if (force) {
       sb.wtPollCount = 0;
+      abortClientPings({ clearCache: true });
     }
     const ageMs = Date.now() - (sb.updatedAt || 0);
-    if (!force && !bypassClientCache && sb.servers.length > 0 && ageMs < 15000) {
+    if (!force && !bypassClientCache && !sb.wtProbePending && sb.servers.length > 0 && ageMs < 15000) {
       renderServerTable();
+      scheduleClientPings();
       return sb.servers;
     }
     sb.loading = true;
@@ -5776,12 +6532,17 @@
       if (refreshBtn) refreshBtn.disabled = false;
       updateSelectedServerSummary();
       renderServerTable();
-      if (sb.wtProbePending && sb.wtPollCount < 4) {
+      scheduleClientPings();
+      const connectDlg = document.getElementById('connect-dialog');
+      const dialogOpenOrBooting = !state.engineReady || !connectDlg || connectDlg.open;
+      if (sb.wtProbePending && sb.wtPollCount < 25 && dialogOpenOrBooting) {
         sb.wtPollTimer = setTimeout(() => {
           sb.wtPollTimer = null;
+          const dlgNow = document.getElementById('connect-dialog');
+          if (state.engineReady && dlgNow && !dlgNow.open) return;
           sb.wtPollCount += 1;
           fetchServerBrowser({ force: false, bypassClientCache: true });
-        }, 2500);
+        }, 2000);
       } else if (!sb.wtProbePending) {
         sb.wtPollCount = 0;
       }
@@ -6559,6 +7320,7 @@
     updateSelectedServerSummary();
     loadAutoexecIntoEditor({ force: false });
     fetchServerBrowser({ force: false });
+    scheduleClientPings();
   }
 
   function wireUI() {
@@ -6589,11 +7351,13 @@
       callWasm('JK_ClearKeyStates', null, [], []);
     });
     origWinAddEventListener.call(window, 'pagehide', () => {
+      abortClientPings();
       releaseAllTouchInputs();
       checkpointActiveDemo({ sync: true });
       scheduleIdbfsFlush();
     });
     origWinAddEventListener.call(window, 'beforeunload', () => {
+      abortClientPings();
       checkpointActiveDemo({ sync: true });
     });
     origWinAddEventListener.call(window, 'resize', () => {
@@ -7205,6 +7969,7 @@
           other.setAttribute('aria-pressed', String(other === btn));
         }
         renderServerTable();
+        scheduleClientPings();
         const wrap = document.getElementById('server-table-wrapper');
         if (wrap) wrap.scrollTop = 0;
       });
@@ -7214,6 +7979,7 @@
       serverSearchInput.addEventListener('input', () => {
         state.serverBrowser.query = serverSearchInput.value || '';
         renderServerTable();
+        scheduleClientPings();
         const wrap = document.getElementById('server-table-wrapper');
         if (wrap) wrap.scrollTop = 0;
       });
@@ -7353,6 +8119,7 @@
           if (norm) serverAddrInput.value = deriveServerAddrFromWtUrl(norm);
         }
         renderServerTable();
+        scheduleClientPings();
       };
       wtUrlInput.addEventListener('input', onWtUrlManualEdit);
       wtUrlInput.addEventListener('change', onWtUrlManualEdit);
@@ -7412,6 +8179,7 @@
 
       // Reset returnValue on close per dialog guide so stale values don't leak
       dlg.addEventListener('close', () => {
+        abortClientPings();
         dlg.returnValue = '';
         updateOrientationUI();
         updateResumeBanner();
@@ -7647,6 +8415,9 @@
 
   async function boot() {
     wireUI();
+    if (typeof WebTransport === 'function') {
+      ensurePingWorker();
+    }
     const urlParams = new URLSearchParams(window.location.search);
     const autoConnectParam = urlParams.get('autoconnect') === '1';
     const modParam = (urlParams.get('mod') || '').trim().toLowerCase();
@@ -7835,16 +8606,32 @@
     hasLanGateway,
     getPreferredGatewayForServer,
     isServerJoinable,
-    getServerBrowserState: () => ({
-      lanGatewayAvailable: state.defaultWtConfig.lanGatewayAvailable,
-      hasLanGateway: hasLanGateway(),
-      customLanGatewayUrl: state.customLanGatewayUrl,
-      showUnavailable: state.serverBrowser.showUnavailable,
-      wtProbePending: state.serverBrowser.wtProbePending,
-      wtGatewayCount: state.serverBrowser.wtGatewayCount,
-      selectedAddr: state.serverBrowser.selectedAddr,
-      wtUrl: document.getElementById('input-wt-url')?.value || state.wtConfig.wtUrl,
-    }),
+    getServerBrowserState: () => {
+      const clientPings = {};
+      for (const [k, v] of Object.entries(state.serverBrowser.clientPings)) {
+        if (v) {
+          clientPings[k] = {
+            status: v.status,
+            rtt: v.rtt,
+            via: v.via,
+            measuredAt: v.measuredAt,
+          };
+        }
+      }
+      return {
+        lanGatewayAvailable: state.defaultWtConfig.lanGatewayAvailable,
+        hasLanGateway: hasLanGateway(),
+        customLanGatewayUrl: state.customLanGatewayUrl,
+        showUnavailable: state.serverBrowser.showUnavailable,
+        wtProbePending: state.serverBrowser.wtProbePending,
+        wtGatewayCount: state.serverBrowser.wtGatewayCount,
+        selectedAddr: state.serverBrowser.selectedAddr,
+        wtUrl: document.getElementById('input-wt-url')?.value || state.wtConfig.wtUrl,
+        clientPings,
+        activePingTransports:
+          state.serverBrowser.activePingTransports.size + state.serverBrowser.activePingRequests.size,
+      };
+    },
     parseDesktopJkaConfig,
     importDesktopConfigText: async (text, opts, filename = 'jampconfig.cfg') => {
       const parsed = parseDesktopJkaConfig(text);

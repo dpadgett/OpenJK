@@ -25,7 +25,7 @@ import ssl
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -340,7 +340,9 @@ async def probe_quic_certificate_async(
         idle_timeout=max(2.0, timeout),
     )
 
-    settings_wait = min(0.35, max(0.12, timeout * 0.35))
+    t0 = time.monotonic()
+    deadline = t0 + timeout
+    desired_settings_wait = min(0.85, max(0.35, timeout * 0.5))
 
     async def _do_handshake() -> Tuple[x509.Certificate, str, Optional[Dict[int, int]]]:
         loop = asyncio.get_running_loop()
@@ -385,10 +387,13 @@ async def probe_quic_certificate_async(
                 raise ProbeError("Remote QUIC endpoint did not present a TLS certificate", status_code=502)
             alpn = getattr(protocol._quic.tls, "alpn_negotiated", "") or ""
             if alpn.lower().startswith("h3") and not protocol.settings_received.is_set():
-                try:
-                    await asyncio.wait_for(protocol.settings_received.wait(), timeout=settings_wait)
-                except asyncio.TimeoutError:
-                    pass
+                remaining = deadline - time.monotonic()
+                eff_settings_wait = min(desired_settings_wait, max(0.05, remaining))
+                if remaining > 0.01:
+                    try:
+                        await asyncio.wait_for(protocol.settings_received.wait(), timeout=eff_settings_wait)
+                    except asyncio.TimeoutError:
+                        pass
             return cert, alpn, protocol.received_settings
         finally:
             # Send CONNECTION_CLOSE cleanly and close transport immediately without waiting
@@ -409,7 +414,6 @@ async def probe_quic_certificate_async(
                 protocol._timer_at = None
             transport.close()
 
-    t0 = time.monotonic()
     try:
         cert, alpn, h3_settings = await asyncio.wait_for(_do_handshake(), timeout=timeout)
     except ProbeError:
@@ -525,11 +529,12 @@ class WebTransportProber:
         resolved_ip: str,
         force_refresh: bool,
         timeout_override: Optional[float] = None,
+        bypass_cache: bool = False,
     ) -> Dict[str, Any]:
         key = (host.lower(), port)
         now = time.time()
 
-        entry = self._cache.get(key)
+        entry = None if bypass_cache else self._cache.get(key)
         if entry is not None:
             expires_at, probed_at, payload = entry
             if not force_refresh and now < expires_at:
@@ -613,16 +618,33 @@ class WebTransportProber:
         self,
         targets: Sequence[Tuple[str, int]],
         *,
-        timeout: float = 0.9,
-        concurrency: int = 48,
+        timeout: float = 1.5,
+        concurrency: int = 32,
         allow_extra: bool = True,
+        retries: int = 0,
+        retry_targets: Optional[set] = None,
+        priority_retries: int = 1,
+        bypass_cache: bool = False,
+        retry_missing_settings: bool = False,
+        on_result: Optional[Callable[[Tuple[str, int], Optional[Dict[str, Any]]], None]] = None,
     ) -> Dict[Tuple[str, int], Optional[Dict[str, Any]]]:
         """Concurrently probe multiple (host, port) endpoints under SSRF policy.
 
         SSRF-blocked or unreachable endpoints map to None without raising.
+        When retries > 0 (or target is in retry_targets with priority_retries > 0),
+        transient 504 timeouts and missing-SETTINGS responses are retried after a
+        brief pause bypassing short-term cache.
+        When retry_missing_settings=True, real QUIC/H3 servers that completed
+        TLS/ALPN without delivering H3 SETTINGS get one extra attempt even when
+        retries == 0 (adding zero overhead to non-QUIC UDP targets).
+        When on_result is provided, it is called as each target finishes so callers
+        can publish positive discoveries immediately without waiting for slow timeouts.
         """
         eff_timeout = max(0.25, float(timeout))
         eff_conc = max(1, int(concurrency))
+        eff_retries = max(0, int(retries))
+        eff_prio_retries = max(0, int(priority_retries))
+        retry_set = set(retry_targets) if retry_targets else None
         unique: List[Tuple[str, int]] = []
         seen = set()
         results: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
@@ -660,21 +682,64 @@ class WebTransportProber:
 
             async def _one(h: str, p: int, ip: str) -> None:
                 k = (h.lower(), p)
+                t_retries = max(eff_retries, eff_prio_retries) if (retry_set and k in retry_set) else eff_retries
+                t_max_attempts = max(t_retries + 1, 2 if retry_missing_settings else 1)
                 async with sem:
+                    for attempt in range(t_max_attempts):
+                        use_bypass = bypass_cache or (attempt > 0)
+                        try:
+                            res = await self._probe_async(
+                                h,
+                                p,
+                                ip,
+                                force_refresh=use_bypass,
+                                timeout_override=eff_timeout,
+                                bypass_cache=use_bypass,
+                            )
+                        except ProbeError as exc:
+                            out[k] = None
+                            if attempt < t_retries and getattr(exc, "status_code", 0) == 504:
+                                await asyncio.sleep(0.15)
+                                continue
+                            break
+                        except Exception:
+                            out[k] = None
+                            break
+                        else:
+                            out[k] = res
+                            can_retry_settings = (attempt < t_retries) or (retry_missing_settings and attempt == 0)
+                            if (
+                                can_retry_settings
+                                and isinstance(res, dict)
+                                and res.get("ok")
+                                and not res.get("webtransportSupported", False)
+                                and res.get("isCurrentlyValid", True)
+                                and not res.get("warning")
+                            ):
+                                await asyncio.sleep(0.15)
+                                continue
+                            break
+                if on_result is not None:
                     try:
-                        out[k] = await self._probe_async(
-                            h, p, ip, force_refresh=False, timeout_override=eff_timeout
-                        )
+                        on_result(k, out.get(k))
                     except Exception:
-                        out[k] = None
+                        pass
 
             await asyncio.gather(*(_one(h, p, ip) for h, p, ip in validated))
             return out
 
         loop = self._ensure_loop()
-        # Upper-bound wait scales with wave count so large batches never prematurely cancel.
+        # Upper-bound wait scales with wave count and retries so large batches never prematurely cancel.
         waves = max(1, (len(validated) + eff_conc - 1) // eff_conc)
-        batch_wait = max(eff_timeout + 5.0, waves * (eff_timeout + 0.6) + 5.0)
+        attempts_mult = max(
+            eff_retries + 1,
+            (eff_prio_retries + 1) if retry_set else 1,
+            2 if retry_missing_settings else 1,
+        )
+        batch_wait = max(
+            eff_timeout * attempts_mult + 5.0,
+            waves * (eff_timeout + 0.6) * attempts_mult + 5.0,
+        )
         fut = asyncio.run_coroutine_threadsafe(_run_batch(), loop)
         batch_out = fut.result(timeout=batch_wait)
         results.update(batch_out)
