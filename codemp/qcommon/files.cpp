@@ -361,6 +361,7 @@ typedef struct WasmPk3Archive_s {
 	unsigned long	cd_offset;
 	unsigned long	cd_size;
 	qboolean		base_init;
+	qboolean		user_installed;
 	char			maps[512];
 	unsigned char	*cd_data;
 	unsigned long	num_chunks;
@@ -562,11 +563,14 @@ static WasmPk3Archive *WasmPK3_FindArchive(const char *path) {
 	return NULL;
 }
 
+static void WasmPK3_EnsureCentralDirLoaded( WasmPk3Archive *arch );
+
 static voidpf ZCALLBACK wasm_pk3_open(voidpf opaque, const char *filename, int mode) {
 	(void)opaque;
 	(void)mode;
 	WasmPk3Archive *arch = WasmPK3_FindArchive(filename);
 	if (!arch) return NULL;
+	WasmPK3_EnsureCentralDirLoaded(arch);
 	WasmPk3Stream *st = (WasmPk3Stream *)malloc(sizeof(WasmPk3Stream));
 	if (!st) return NULL;
 	st->archive = arch;
@@ -606,6 +610,11 @@ static uLong ZCALLBACK wasm_pk3_read(voidpf opaque, voidpf stream, void *buf, uL
 
 	unsigned long c_start = st->pos / WASM_PK3_CHUNK_SIZE;
 	unsigned long c_end = (target_end - 1) / WASM_PK3_CHUNK_SIZE;
+
+	if (!arch->chunks || c_end >= arch->num_chunks) {
+		st->err = 1;
+		return 0;
+	}
 
 	for (unsigned long c = c_start; c <= c_end; c++) {
 		if (!arch->chunks[c] && wasm_js_has_cached_chunk(arch->name, (int)c)) {
@@ -744,7 +753,9 @@ static zlib_filefunc_def g_wasmPk3FileFunc = {
 
 static unzFile FS_UnzOpen(const char *zipfile) {
 #ifdef __EMSCRIPTEN__
-	if (WasmPK3_FindArchive(zipfile)) {
+	WasmPk3Archive *arch = WasmPK3_FindArchive(zipfile);
+	if (arch) {
+		WasmPK3_EnsureCentralDirLoaded(arch);
 		return unzOpen2(zipfile, &g_wasmPk3FileFunc);
 	}
 #endif
@@ -3733,8 +3744,45 @@ static void FS_AddGameDirectory( const char *path, const char *dir ) {
 
 	for ( i = 0 ; i < numfiles ; i++ ) {
 		pakfile = FS_BuildOSPath( path, dir, sorted[i] );
-		if ( ( pak = FS_LoadZipFile( pakfile, sorted[i] ) ) == 0 )
+#ifdef __EMSCRIPTEN__
+		WasmPk3Archive *wasmArch = WasmPK3_FindArchive( pakfile );
+		if ( wasmArch && wasmArch->loadedPack ) {
 			continue;
+		}
+#endif
+		if ( ( pak = FS_LoadZipFile( pakfile, sorted[i] ) ) == 0 ) {
+#ifdef __EMSCRIPTEN__
+			if ( !wasmArch ) {
+				FILE *stubFp = fopen( pakfile, "rb" );
+				if ( stubFp ) {
+					char hdr[32] = { 0 };
+					size_t nread = fread( hdr, 1, sizeof(hdr) - 1, stubFp );
+					fseek( stubFp, 0, SEEK_END );
+					long fsz = ftell( stubFp );
+					fclose( stubFp );
+					if ( fsz > 0 && fsz <= 256 && nread >= 20 &&
+					     !strncmp( hdr, "OPENJK_WASM_PK3_STUB", 20 ) ) {
+						Com_Printf( "WasmPK3: removing stale persisted stub %s (not in server manifest)\n", sorted[i] );
+						if ( remove( pakfile ) == 0 ) {
+							EM_ASM({
+								if (typeof window !== "undefined" && typeof window.__jkScheduleIdbfsFlush === "function") {
+									window.__jkScheduleIdbfsFlush();
+								}
+							});
+						}
+					}
+				}
+			}
+#endif
+			continue;
+		}
+#ifdef __EMSCRIPTEN__
+		if ( wasmArch && fs_homepath && fs_homepath->string[0] &&
+		     Sys_PathCmp( path, fs_homepath->string ) &&
+		     (!fs_basepath || !fs_basepath->string[0] || !Sys_PathCmp( fs_homepath->string, fs_basepath->string )) ) {
+			wasmArch->user_installed = qtrue;
+		}
+#endif
 		Q_strncpyz(pak->pakPathname, curpath, sizeof(pak->pakPathname));
 		// store the game name for downloading
 		Q_strncpyz(pak->pakGamename, dir, sizeof(pak->pakGamename));
@@ -4528,7 +4576,7 @@ extern "C" void FS_WasmPrepareServerPaks(
 	while ( cur ) {
 		if ( cur->pack ) {
 			WasmPk3Archive *arch = WasmPK3_FindArchive( cur->pack->pakFilename );
-			if ( arch && !arch->base_init ) {
+			if ( arch && !arch->base_init && !arch->user_installed ) {
 				searchpath_t *toFree = cur;
 				*prev = cur->next;
 				cur = cur->next;
@@ -4637,6 +4685,21 @@ extern "C" void FS_WasmPrepareDemoPaks(
 	const char *mapName
 ) {
 	FS_WasmPrepareServerPaks( referencedSums, referencedNames, loadedSums, loadedNames, mapName, NULL, NULL );
+}
+
+extern "C" qboolean FS_WasmRegisterRemotePk3Line( const char *manifestLine ) {
+	if ( !manifestLine || !manifestLine[0] ) {
+		return qfalse;
+	}
+	char lineCopy[2048];
+	Q_strncpyz( lineCopy, manifestLine, sizeof(lineCopy) );
+	WasmPk3Archive *arch = WasmPK3_RegisterManifestLine( lineCopy );
+	if ( !arch || arch->size == 0 ) {
+		return qfalse;
+	}
+	arch->user_installed = qtrue;
+	WasmPK3_EnsureCentralDirLoaded( arch );
+	return (arch->cd_data != NULL || arch->cd_size == 0) ? qtrue : qfalse;
 }
 #endif
 

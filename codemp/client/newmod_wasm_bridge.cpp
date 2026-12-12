@@ -91,6 +91,81 @@ static const uint32_t NEWMOD_UI_XSCALE_RVA             = 0x01cf5348u; /* uiInfo.
 static const uint32_t NEWMOD_UI_BIAS_RVA               = 0x01cf534cu; /* uiInfo.uiDC.bias */
 static const uint32_t NEWMOD_UI_WIDTHRATIOCOEF_RVA     = 0x0593e53cu; /* ui_widthRatioCoef */
 
+/* Verified NewMod v1.12.4 cgamex86.dll vchat download manager RVAs
+ * (preferred ImageBase = 0x10000000). On single-threaded Wasm, CreateThread
+ * returns a fake handle and WS2_32 is stubbed, so cgamex86.dll's background
+ * libcurl worker never runs; the bridge drives these fields asynchronously
+ * via /api/fetch-pk3?direct=1&stream=1 and WasmPK3. */
+static const uint32_t NEWMOD_CGAME_VCHAT_DL_ACTIVE_RVA    = 0x018d54a8u; /* int32_t active */
+static const uint32_t NEWMOD_CGAME_VCHAT_DL_TMPPATH_RVA   = 0x018d54b0u; /* char[256] "<home>/<game>/<file>.pk3.tmp" */
+static const uint32_t NEWMOD_CGAME_VCHAT_DL_FILENAME_RVA  = 0x018d56b4u; /* char[64]  "<file>" (without .pk3) */
+static const uint32_t NEWMOD_CGAME_VCHAT_DL_JOBPTR_RVA    = 0x018d57f8u; /* uint32_t  thread_job_t* */
+static const uint32_t NEWMOD_CGAME_VCHAT_DL_BASEURL_RVA   = 0x018d57fcu; /* char[1024] download_base */
+static const uint32_t NEWMOD_CGAME_CRT_CLOCK_RVA          = 0x001cc357u; /* int32_t clock(void) (ms) */
+
+extern "C" qboolean FS_WasmRegisterRemotePk3Line( const char *manifestLine );
+
+EM_JS(int, nm_js_vchat_start, (int jobId, const char *pk3NamePtr, const char *baseUrlPtr), {
+	try {
+		if (typeof window !== "undefined" && typeof window.__jkStartVChatDownload === "function") {
+			var pk3Name = pk3NamePtr ? UTF8ToString(pk3NamePtr) : "";
+			var baseUrl = baseUrlPtr ? UTF8ToString(baseUrlPtr) : "";
+			return window.__jkStartVChatDownload(jobId, pk3Name, baseUrl) ? 1 : 0;
+		}
+	} catch (e) {
+		console.error("nm_js_vchat_start failed:", e);
+	}
+	return 0;
+});
+
+EM_JS(int, nm_js_vchat_poll, (int jobId, double *outDownloaded, double *outTotal, char *outBuf, int outCap), {
+	try {
+		if (typeof window === "undefined" || !window.__jkVChatJobs) return 0;
+		var job = window.__jkVChatJobs[jobId];
+		if (!job) return 0;
+		if (outDownloaded) HEAPF64[outDownloaded >> 3] = Number(job.downloaded || 0);
+		if (outTotal) HEAPF64[outTotal >> 3] = Number(job.total || 0);
+		if (job.status === "downloading") return 1;
+		var text = "";
+		var code = 0;
+		if (job.status === "done") {
+			text = String(job.manifestLine || "");
+			code = 2;
+		} else if (job.status === "error") {
+			text = String(job.error || "download failed");
+			code = -1;
+		} else {
+			return 0;
+		}
+		if (outBuf && outCap > 0) {
+			var bytes = new TextEncoder().encode(text);
+			var copyLen = Math.min(bytes.length, outCap - 1);
+			HEAPU8.set(bytes.subarray(0, copyLen), outBuf);
+			HEAPU8[outBuf + copyLen] = 0;
+		}
+		return code;
+	} catch (e) {
+		console.error("nm_js_vchat_poll failed:", e);
+		return -1;
+	}
+});
+
+EM_JS(void, nm_js_vchat_cancel, (int jobId), {
+	try {
+		if (typeof window !== "undefined" && typeof window.__jkCancelVChatDownload === "function") {
+			window.__jkCancelVChatDownload(jobId);
+		}
+	} catch (e) {}
+});
+
+EM_JS(void, nm_js_schedule_idbfs_flush, (void), {
+	try {
+		if (typeof window !== "undefined" && typeof window.__jkScheduleIdbfsFlush === "function") {
+			window.__jkScheduleIdbfsFlush();
+		}
+	} catch (e) {}
+});
+
 /* =========================================================================
  * Self-contained RFC 6234 SHA-256 (for verifying DLLs in newmod.pk3)
  * ========================================================================= */
@@ -272,6 +347,13 @@ static int          g_last_logged_cg_abort = 0;
 static uint32_t     g_last_logged_cg_abort_va = 0;
 static int          g_last_logged_ui_abort = 0;
 static uint32_t     g_last_logged_ui_abort_va = 0;
+
+/* Active async browser-driven vchat pack download state */
+static uint32_t     g_vchat_dl_job_va = 0;
+static int          g_vchat_dl_js_id  = 0;
+static bool         g_vchat_dl_pending_idbfs_flush = false;
+static char         g_vchat_dl_tmp_path[256] = { 0 };
+static char         g_vchat_dl_file_name[64] = { 0 };
 
 static void FreeStagedCGameDll( void ) {
 	if ( g_staged_cgame_buf ) {
@@ -456,6 +538,234 @@ static void NewMod_SyncUIViewport( int width, int height ) {
 	NewMod_WriteGuestF32( g_ui_rt, NEWMOD_UI_XSCALE_RVA,             xscale );
 	NewMod_WriteGuestF32( g_ui_rt, NEWMOD_UI_BIAS_RVA,               bias );
 	NewMod_WriteGuestF32( g_ui_rt, NEWMOD_UI_WIDTHRATIOCOEF_RVA,     widthRatioCoef );
+}
+
+static bool NewMod_ReadGuestCStr( const ShimRuntime *rt, uint32_t rva, char *dst, size_t dstCap ) {
+	if ( !dst || dstCap == 0 ) {
+		return false;
+	}
+	dst[0] = '\0';
+	if ( !rt || rt->image_base == 0 || rva >= rt->image_size ) {
+		return false;
+	}
+	const size_t avail = (size_t)( rt->image_size - rva );
+	const size_t maxCopy = ( dstCap - 1 < avail ) ? ( dstCap - 1 ) : avail;
+	const char *src = (const char *)(uintptr_t)( rt->image_base + rva );
+	size_t i = 0;
+	for ( ; i < maxCopy && src[i] != '\0'; ++i ) {
+		dst[i] = src[i];
+	}
+	dst[i] = '\0';
+	return ( i > 0 );
+}
+
+static int32_t NewMod_ReadGuestClock( ShimRuntime *rt ) {
+	if ( !rt || rt->exited || rt->image_base == 0 ||
+	     NEWMOD_CGAME_CRT_CLOCK_RVA >= rt->image_size ) {
+		return 1;
+	}
+	NewModCallGuard guard;
+	int32_t clk = (int32_t)nm_recomp_call_guest_stdcall(
+		rt, rt->image_base + NEWMOD_CGAME_CRT_CLOCK_RVA, NULL, 0, NULL );
+	return ( clk >= 0 ) ? clk : 1;
+}
+
+static bool NewMod_WriteVChatStubFile( const char *path, const char *fileName ) {
+	if ( !path || !path[0] || !fileName || !fileName[0] ) {
+		return false;
+	}
+	if ( strstr( path, ".." ) != NULL ) {
+		return false;
+	}
+	/* Ensure parent directories exist (e.g. /persist and /persist/base) */
+	char dirBuf[256];
+	Q_strncpyz( dirBuf, path, sizeof( dirBuf ) );
+	for ( char *p = dirBuf + 1; *p; ++p ) {
+		if ( *p == '/' ) {
+			*p = '\0';
+			mkdir( dirBuf, 0755 );
+			*p = '/';
+		}
+	}
+	FILE *fp = fopen( path, "wb" );
+	if ( !fp ) {
+		return false;
+	}
+	const int written = fprintf( fp, "OPENJK_WASM_PK3_STUB\n%s.pk3\n", fileName );
+	const int closed = fclose( fp );
+	return ( written > 0 && closed == 0 );
+}
+
+static void NewMod_CancelVChatDownload( void ) {
+	if ( g_vchat_dl_js_id > 0 ) {
+		nm_js_vchat_cancel( g_vchat_dl_js_id );
+	}
+	g_vchat_dl_job_va = 0;
+	g_vchat_dl_pending_idbfs_flush = false;
+	g_vchat_dl_tmp_path[0] = '\0';
+	g_vchat_dl_file_name[0] = '\0';
+}
+
+static void NewMod_FinishGuestVChatJob(
+	ShimRuntime *rt,
+	uint32_t jobVa,
+	uint32_t dlCtxVa,
+	int64_t totalBytes,
+	int64_t downloadedBytes,
+	bool success )
+{
+	int32_t nowClk = NewMod_ReadGuestClock( rt );
+	int32_t doneClk = ( nowClk != 0 ) ? nowClk : 1;
+	if ( success ) {
+		int64_t sz = ( totalBytes >= 1 ) ? totalBytes : ( ( downloadedBytes >= 1 ) ? downloadedBytes : 1 );
+		shim_w64( rt, dlCtxVa + 0x10u, (uint64_t)sz );
+		shim_w64( rt, dlCtxVa + 0x18u, (uint64_t)sz );
+		shim_w32( rt, jobVa + 0x30u, 0u ); /* running = 0 */
+		shim_w32( rt, jobVa + 0x34u, 0u ); /* retcode = CURLE_OK */
+		shim_w32( rt, dlCtxVa + 0x0cu, (uint32_t)doneClk );
+	} else {
+		shim_w64( rt, dlCtxVa + 0x10u, 0ULL );
+		shim_w64( rt, dlCtxVa + 0x18u, 0ULL );
+		shim_w32( rt, jobVa + 0x30u, 0u ); /* running = 0 */
+		shim_w32( rt, jobVa + 0x34u, 1u ); /* retcode = error */
+		shim_w32( rt, dlCtxVa + 0x0cu, (uint32_t)doneClk );
+	}
+}
+
+static void NewMod_TickVChatDownloadPre( void ) {
+	if ( !g_cgame_rt || g_cgame_rt->exited || g_vchat_dl_job_va == 0 ) {
+		return;
+	}
+
+	int32_t curJobI32 = 0;
+	if ( !NewMod_ReadGuestI32( g_cgame_rt, NEWMOD_CGAME_VCHAT_DL_JOBPTR_RVA, &curJobI32 ) ||
+	     (uint32_t)curJobI32 != g_vchat_dl_job_va ) {
+		NewMod_CancelVChatDownload();
+		return;
+	}
+
+	if ( !shim_g2h_checked( g_cgame_rt, g_vchat_dl_job_va, 0x38u ) ) {
+		NewMod_CancelVChatDownload();
+		return;
+	}
+	uint32_t dlCtxVa = shim_r32( g_cgame_rt, g_vchat_dl_job_va + 0x28u );
+	if ( dlCtxVa == 0 || !shim_g2h_checked( g_cgame_rt, dlCtxVa, 0x28u ) ) {
+		NewMod_CancelVChatDownload();
+		return;
+	}
+
+	/* Already completed */
+	if ( shim_r32( g_cgame_rt, dlCtxVa + 0x0cu ) != 0 ) {
+		return;
+	}
+
+	alignas( 8 ) double downloaded = 0.0;
+	alignas( 8 ) double total = 0.0;
+	char msgBuf[2048];
+	msgBuf[0] = '\0';
+
+	int st = nm_js_vchat_poll( g_vchat_dl_js_id, &downloaded, &total, msgBuf, (int)sizeof( msgBuf ) );
+	if ( st == 1 ) {
+		int64_t dlTotal = ( total > 0.0 ) ? (int64_t)total : 0;
+		int64_t dlNow = ( downloaded > 0.0 ) ? (int64_t)downloaded : 0;
+		if ( dlTotal > 0 && dlNow > dlTotal ) {
+			dlNow = dlTotal;
+		}
+		shim_w64( g_cgame_rt, dlCtxVa + 0x10u, (uint64_t)dlTotal );
+		shim_w64( g_cgame_rt, dlCtxVa + 0x18u, (uint64_t)dlNow );
+		return;
+	}
+
+	if ( st == 2 ) {
+		qboolean regOk = FS_WasmRegisterRemotePk3Line( msgBuf );
+		bool stubOk = ( regOk != qfalse ) && NewMod_WriteVChatStubFile( g_vchat_dl_tmp_path, g_vchat_dl_file_name );
+		if ( !stubOk ) {
+			Com_Printf( S_COLOR_RED "NewMod vchat: failed to register/stage %s.pk3\n", g_vchat_dl_file_name );
+		}
+		NewMod_FinishGuestVChatJob(
+			g_cgame_rt, g_vchat_dl_job_va, dlCtxVa,
+			(int64_t)total, (int64_t)downloaded, stubOk );
+		nm_js_vchat_cancel( g_vchat_dl_js_id );
+		g_vchat_dl_job_va = 0;
+		g_vchat_dl_pending_idbfs_flush = stubOk;
+		return;
+	}
+
+	if ( st == -1 ) {
+		Com_Printf( S_COLOR_RED "NewMod vchat: download failed for %s.pk3: %s\n",
+		            g_vchat_dl_file_name, msgBuf[0] ? msgBuf : "unavailable" );
+		NewMod_FinishGuestVChatJob( g_cgame_rt, g_vchat_dl_job_va, dlCtxVa, 0, 0, false );
+		nm_js_vchat_cancel( g_vchat_dl_js_id );
+		g_vchat_dl_job_va = 0;
+		g_vchat_dl_pending_idbfs_flush = false;
+	}
+}
+
+static void NewMod_TickVChatDownloadPost( void ) {
+	if ( g_vchat_dl_pending_idbfs_flush ) {
+		g_vchat_dl_pending_idbfs_flush = false;
+		nm_js_schedule_idbfs_flush();
+	}
+
+	if ( !g_cgame_rt || g_cgame_rt->exited || g_vchat_dl_job_va != 0 ) {
+		return;
+	}
+
+	int32_t active = 0;
+	int32_t jobI32 = 0;
+	if ( !NewMod_ReadGuestI32( g_cgame_rt, NEWMOD_CGAME_VCHAT_DL_ACTIVE_RVA, &active ) ||
+	     !NewMod_ReadGuestI32( g_cgame_rt, NEWMOD_CGAME_VCHAT_DL_JOBPTR_RVA, &jobI32 ) ) {
+		return;
+	}
+	uint32_t jobVa = (uint32_t)jobI32;
+	if ( active == 0 || jobVa == 0 ) {
+		return;
+	}
+
+	if ( !shim_g2h_checked( g_cgame_rt, jobVa, 0x38u ) ) {
+		return;
+	}
+	uint32_t dlCtxVa = shim_r32( g_cgame_rt, jobVa + 0x28u );
+	if ( dlCtxVa == 0 || !shim_g2h_checked( g_cgame_rt, dlCtxVa, 0x28u ) ) {
+		return;
+	}
+	/* Skip if already marked finished */
+	if ( shim_r32( g_cgame_rt, dlCtxVa + 0x0cu ) != 0 ) {
+		return;
+	}
+
+	char baseUrl[1024];
+	char fileName[64];
+	char tmpPath[256];
+	if ( !NewMod_ReadGuestCStr( g_cgame_rt, NEWMOD_CGAME_VCHAT_DL_BASEURL_RVA, baseUrl, sizeof( baseUrl ) ) ||
+	     !NewMod_ReadGuestCStr( g_cgame_rt, NEWMOD_CGAME_VCHAT_DL_FILENAME_RVA, fileName, sizeof( fileName ) ) ||
+	     !NewMod_ReadGuestCStr( g_cgame_rt, NEWMOD_CGAME_VCHAT_DL_TMPPATH_RVA, tmpPath, sizeof( tmpPath ) ) ) {
+		NewMod_FinishGuestVChatJob( g_cgame_rt, jobVa, dlCtxVa, 0, 0, false );
+		return;
+	}
+
+	char pk3Name[96];
+	size_t fnLen = strlen( fileName );
+	if ( fnLen > 4 && !Q_stricmp( fileName + fnLen - 4, ".pk3" ) ) {
+		Q_strncpyz( pk3Name, fileName, sizeof( pk3Name ) );
+	} else {
+		Com_sprintf( pk3Name, sizeof( pk3Name ), "%s.pk3", fileName );
+	}
+
+	int32_t nowClk = NewMod_ReadGuestClock( g_cgame_rt );
+	int32_t startClk = ( nowClk > 0 ) ? ( nowClk - 1 ) : 0;
+	shim_w32( g_cgame_rt, dlCtxVa + 0x08u, (uint32_t)startClk );
+
+	int jobId = ++g_vchat_dl_js_id;
+	if ( !nm_js_vchat_start( jobId, pk3Name, baseUrl ) ) {
+		Com_Printf( S_COLOR_RED "NewMod vchat: browser download helper unavailable for %s\n", pk3Name );
+		NewMod_FinishGuestVChatJob( g_cgame_rt, jobVa, dlCtxVa, 0, 0, false );
+		return;
+	}
+
+	g_vchat_dl_job_va = jobVa;
+	Q_strncpyz( g_vchat_dl_tmp_path, tmpPath, sizeof( g_vchat_dl_tmp_path ) );
+	Q_strncpyz( g_vchat_dl_file_name, fileName, sizeof( g_vchat_dl_file_name ) );
 }
 
 static void NewMod_ResolveVfsRoot( void ) {
@@ -729,18 +1039,24 @@ static intptr_t QDECL NewMod_CGameVMMainTrampoline(
 		return 0;
 	}
 
-	if ( callnum == CG_DRAW_ACTIVE_FRAME && cls.glconfig.vidWidth > 0 && cls.glconfig.vidHeight > 0 ) {
-		NewMod_SyncCGameViewport( cls.glconfig.vidWidth, cls.glconfig.vidHeight );
+	if ( callnum == CG_DRAW_ACTIVE_FRAME ) {
+		if ( cls.glconfig.vidWidth > 0 && cls.glconfig.vidHeight > 0 ) {
+			NewMod_SyncCGameViewport( cls.glconfig.vidWidth, cls.glconfig.vidHeight );
+		}
+		NewMod_TickVChatDownloadPre();
 	}
 
-	NewModCallGuard guard;
-	int32_t res = nm_recomp_call_vmmain(
-		g_cgame_rt,
-		(int32_t)callnum,
-		(int32_t)arg0, (int32_t)arg1, (int32_t)arg2, (int32_t)arg3,
-		(int32_t)arg4, (int32_t)arg5, (int32_t)arg6, (int32_t)arg7,
-		(int32_t)arg8, (int32_t)arg9, (int32_t)arg10, (int32_t)arg11
-	);
+	int32_t res = 0;
+	{
+		NewModCallGuard guard;
+		res = nm_recomp_call_vmmain(
+			g_cgame_rt,
+			(int32_t)callnum,
+			(int32_t)arg0, (int32_t)arg1, (int32_t)arg2, (int32_t)arg3,
+			(int32_t)arg4, (int32_t)arg5, (int32_t)arg6, (int32_t)arg7,
+			(int32_t)arg8, (int32_t)arg9, (int32_t)arg10, (int32_t)arg11
+		);
+	}
 
 	uint32_t abort_va = 0;
 	int abort_code = nm_recomp_get_last_abort( &abort_va );
@@ -756,6 +1072,10 @@ static intptr_t QDECL NewMod_CGameVMMainTrampoline(
 		Com_Printf( S_COLOR_RED "NewMod: cgamex86.dll called ExitProcess(%u) during vmMain(%d)\n",
 		            code, callnum );
 		Com_Error( ERR_DROP, "NewMod cgamex86.dll exited (%u)", code );
+	}
+
+	if ( callnum == CG_DRAW_ACTIVE_FRAME && g_cgame_rt && !g_cgame_rt->exited ) {
+		NewMod_TickVChatDownloadPost();
 	}
 
 	return (intptr_t)res;
@@ -1049,6 +1369,8 @@ void NewMod_DestroyCGameVM( void *dllHandle ) {
 	if ( !dllHandle || dllHandle != (void *)g_cgame_rt ) {
 		return;
 	}
+
+	NewMod_CancelVChatDownload();
 
 	uint64_t fb_calls = 0, fb_insns = 0;
 	nm_recomp_get_stats( &fb_calls, &fb_insns );
