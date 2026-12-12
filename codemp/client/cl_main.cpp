@@ -290,6 +290,9 @@ cvar_t	*cl_consoleFeedYOffset;
 cvar_t	*cl_motd;
 cvar_t	*cl_motdServer[MAX_MASTER_SERVERS];
 
+#ifdef __EMSCRIPTEN__
+cvar_t	*rcon_client_password;
+#endif
 cvar_t	*rconAddress;
 
 cvar_t	*cl_timeout;
@@ -1319,6 +1322,59 @@ CL_Rcon_f
 */
 extern bool rconOkay;
 void CL_Rcon_f( void ) {
+	if ( Cmd_Argc() < 2 ) {
+		Com_Printf( "Usage: rcon <command>\n" );
+		return;
+	}
+
+	char password[MAX_RCON_MESSAGE] = { 0 };
+#ifdef __EMSCRIPTEN__
+	if ( rcon_client_password && rcon_client_password->string[0] ) {
+		Q_strncpyz( password, rcon_client_password->string, sizeof( password ) );
+	}
+
+	if ( cls.state >= CA_CONNECTED ) {
+		rcon_address = clc.netchan.remoteAddress;
+	} else {
+		if ( !strlen( rconAddress->string ) ) {
+			if ( !password[0] ) {
+				Com_Printf( "You must set 'rconPassword' before issuing an rcon command.\n" );
+			} else {
+				Com_Printf( "You must either be connected, or set the 'rconAddress' cvar to issue rcon commands.\n" );
+			}
+			return;
+		}
+		NET_StringToAdr( rconAddress->string, &rcon_address );
+		if ( rcon_address.port == 0 ) {
+			rcon_address.port = BigShort( PORT_SERVER );
+		}
+	}
+
+	if ( !password[0] ) {
+		char filename[MAX_QPATH];
+		if ( IsLocalServer( rcon_address ) ) {
+			Q_strncpyz( filename, "localhost.rcon", sizeof( filename ) );
+		} else {
+			Com_sprintf( filename, sizeof( filename ), "%hhu.%hhu.%hhu.%hhu.%u.rcon",
+				rcon_address.ip[0], rcon_address.ip[1], rcon_address.ip[2], rcon_address.ip[3], BigShort( rcon_address.port ) );
+		}
+
+		fileHandle_t f;
+		rconOkay = true;
+		int len = FS_SV_FOpenFileRead( filename, &f );
+		rconOkay = false;
+		if ( len > 0 ) {
+			FS_Read( password, sizeof( password ) - 1, f );
+			FS_FCloseFile( f );
+			Q_strstrip( password, " \n\r\t", NULL );
+		}
+	}
+
+	if ( !password[0] ) {
+		Com_Printf( "You must set 'rconPassword' before issuing an rcon command.\n" );
+		return;
+	}
+#else
 	if ( cls.state >= CA_CONNECTED ) {
 		rcon_address = clc.netchan.remoteAddress;
 	} else {
@@ -1350,7 +1406,6 @@ void CL_Rcon_f( void ) {
 		return;
 	}
 
-	char password[MAX_RCON_MESSAGE] = { 0 };
 	FS_Read(password, sizeof(password), f);
 	FS_FCloseFile(f);
 	Q_strstrip(password, " \n\r\t", NULL); // strip out bullshit
@@ -1358,6 +1413,7 @@ void CL_Rcon_f( void ) {
 		Com_Printf("Your rcon command was not sent to the server. The clientside 'rconpassword' cvar is deprecated in NewJK; to send rcon commands, save the rcon password to your PC in a file named ^5%s^7 in the same folder as the executable.\n", filename);
 		return;
 	}
+#endif
 
 	char	message[MAX_RCON_MESSAGE];
 	message[0] = -1;
@@ -1372,7 +1428,8 @@ void CL_Rcon_f( void ) {
 	Q_strcat (message, MAX_RCON_MESSAGE, " ");
 
 	// https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=543
-	Q_strcat (message, MAX_RCON_MESSAGE, Cmd_Cmd()+5);
+	const char *cmdLine = Cmd_Cmd();
+	Q_strcat (message, MAX_RCON_MESSAGE, strlen(cmdLine) > 5 ? (cmdLine + 5) : Cmd_Args());
 
 	NET_SendPacket (NS_CLIENT, strlen(message)+1, message, rcon_address);
 }
@@ -3508,6 +3565,9 @@ void CL_Init( void ) {
 	cl_avi2GBLimit = Cvar_Get ("cl_avi2GBLimit", "1", CVAR_ARCHIVE );
 	cl_forceavidemo = Cvar_Get ("cl_forceavidemo", "0", 0);
 
+#ifdef __EMSCRIPTEN__
+	rcon_client_password = Cvar_Get( "rconPassword", "", CVAR_TEMP | CVAR_PROTECTED, "Password for remote console access" );
+#endif
 	rconAddress = Cvar_Get ("rconAddress", "", 0, "Alternate server address to remotely access via rcon protocol");
 
 	cl_yawspeed = Cvar_Get ("cl_yawspeed", "140", CVAR_ARCHIVE);
