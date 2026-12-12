@@ -822,6 +822,7 @@ def _safe_download_zip_to_temp(
     temp_path: str,
     referer: str = "",
     allow_private: bool = False,
+    progress_cb=None,
 ) -> Tuple[str, int]:
     current_url = url
     ssl_ctx = ssl.create_default_context()
@@ -866,17 +867,26 @@ def _safe_download_zip_to_temp(
             if resp.status != 200:
                 raise FetchPk3Error(f"Upstream returned HTTP {resp.status} for {current_url}", status_code=resp.status if resp.status == 404 else 502)
 
+            expected_total = 0
             cl_hdr = resp.getheader("Content-Length")
             if cl_hdr:
                 try:
                     cl_val = int(cl_hdr)
                     if cl_val <= 0 or cl_val > MAX_PK3_DOWNLOAD_BYTES:
                         raise FetchPk3Error(f"Invalid upstream Content-Length: {cl_val}", status_code=502)
+                    expected_total = cl_val
                 except ValueError:
                     pass
 
             total = 0
             first_chunk = True
+            last_report_time = time.monotonic()
+            last_report_bytes = 0
+            if progress_cb is not None and expected_total > 0:
+                try:
+                    progress_cb(0, expected_total)
+                except Exception:
+                    pass
             with open(temp_path, "wb") as out_f:
                 while True:
                     chunk = resp.read(65536)
@@ -890,9 +900,23 @@ def _safe_download_zip_to_temp(
                     if total > MAX_PK3_DOWNLOAD_BYTES:
                         raise FetchPk3Error("Remote PK3 exceeds 150 MB size limit", status_code=413)
                     out_f.write(chunk)
+                    if progress_cb is not None:
+                        now = time.monotonic()
+                        if (now - last_report_time) >= 0.15 or (total - last_report_bytes) >= 262144:
+                            last_report_time = now
+                            last_report_bytes = total
+                            try:
+                                progress_cb(total, expected_total)
+                            except Exception:
+                                pass
 
             if total < 22:
                 raise FetchPk3Error("Downloaded PK3 is empty or truncated", status_code=502)
+            if progress_cb is not None and total != last_report_bytes:
+                try:
+                    progress_cb(total, expected_total or total)
+                except Exception:
+                    pass
             return current_url, total
         except FetchPk3Error:
             raise
@@ -1173,12 +1197,79 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
             raw_base = (qs.get("base", [""])[0] or "").strip()
             raw_fallback = (qs.get("fallback", [""])[0] or "").strip()
             raw_referer = (qs.get("referer", [""])[0] or "").strip()
+            direct_raw = (qs.get("direct", ["0"])[0] or "0").strip().lower()
+            direct_mode = direct_raw in ("1", "true", "yes")
+            stream_raw = (qs.get("stream", ["0"])[0] or "0").strip().lower()
+            stream_mode = stream_raw in ("1", "true", "yes")
+            if stream_mode and not head_only:
+                self.send_response(200)
+                self._send_cors_and_common_headers()
+                self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Accel-Buffering", "no")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                client_gone = False
+
+                def _emit_ndjson(obj: dict):
+                    nonlocal client_gone
+                    if client_gone:
+                        return
+                    line = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
+                    chunk = f"{len(line):x}\r\n".encode("ascii") + line + b"\r\n"
+                    try:
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                    except OSError:
+                        client_gone = True
+
+                def _on_progress(downloaded: int, total: int):
+                    _emit_ndjson({"phase": "progress", "downloaded": int(downloaded), "total": int(total)})
+
+                try:
+                    result = self.server.fetch_remote_pk3(
+                        raw_file=raw_file,
+                        raw_base=raw_base,
+                        raw_fallback=raw_fallback,
+                        raw_referer=raw_referer,
+                        direct=direct_mode,
+                        progress_cb=_on_progress,
+                    )
+                    done_payload = dict(result)
+                    done_payload["phase"] = "done"
+                    _emit_ndjson(done_payload)
+                except FetchPk3Error as exc:
+                    _emit_ndjson(
+                        {
+                            "phase": "error",
+                            "ok": False,
+                            "status": getattr(exc, "status_code", 502),
+                            "error": str(exc),
+                        }
+                    )
+                except Exception as exc:
+                    _emit_ndjson(
+                        {
+                            "phase": "error",
+                            "ok": False,
+                            "status": 502,
+                            "error": f"PK3 fetch failed: {exc}",
+                        }
+                    )
+                if not client_gone:
+                    try:
+                        self.wfile.write(b"0\r\n\r\n")
+                        self.wfile.flush()
+                    except OSError:
+                        pass
+                return
             try:
                 result = self.server.fetch_remote_pk3(
                     raw_file=raw_file,
                     raw_base=raw_base,
                     raw_fallback=raw_fallback,
                     raw_referer=raw_referer,
+                    direct=direct_mode,
                 )
                 self._send_json(200, result, head_only=head_only)
             except FetchPk3Error as exc:
@@ -2662,6 +2753,8 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         raw_base: str = "",
         raw_fallback: str = "",
         raw_referer: str = "",
+        direct: bool = False,
+        progress_cb=None,
     ) -> dict:
         if not raw_file:
             raise FetchPk3Error("Missing 'file' parameter", status_code=400)
@@ -2685,8 +2778,10 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
                 if norm_u.lower() not in seen_bases:
                     seen_bases.add(norm_u.lower())
                     bases.append(norm_u)
-        if DEFAULT_FASTDL_FALLBACK.lower() not in seen_bases:
+        if not direct and DEFAULT_FASTDL_FALLBACK.lower() not in seen_bases:
             bases.append(DEFAULT_FASTDL_FALLBACK)
+        if not bases:
+            raise FetchPk3Error("Missing download base URL", status_code=400)
 
         # Check existing local/cached PK3s (fast path)
         existing_path = resolve_pk3_path(fname, self.pk3_dirs)
@@ -2719,7 +2814,11 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
             candidate_urls = []
             for base_url in bases:
                 base_lower = base_url.lower()
-                if base_lower.endswith("/base/"):
+                if direct:
+                    candidate_urls.append(f"{base_url}{encoded_file}")
+                    if not base_lower.endswith("/base/"):
+                        candidate_urls.append(f"{base_url}base/{encoded_file}")
+                elif base_lower.endswith("/base/"):
                     candidate_urls.append(f"{base_url}{encoded_file}")
                 elif ".php/" in base_lower:
                     candidate_urls.append(f"{base_url}base/{encoded_file}")
@@ -2737,6 +2836,7 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
                             tmp_path,
                             referer=referer,
                             allow_private=self.allow_private_fetch,
+                            progress_cb=progress_cb,
                         )
                         if not zipfile.is_zipfile(tmp_path):
                             raise FetchPk3Error(f"Downloaded file from {final_url} is not a valid ZIP archive", status_code=502)

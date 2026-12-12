@@ -940,6 +940,169 @@
     }
   };
 
+  window.__jkVChatJobs = {};
+  const vchatJobControllers = new Map();
+
+  window.__jkCancelVChatDownload = function (jobId) {
+    const ctrl = vchatJobControllers.get(jobId);
+    if (ctrl) {
+      try {
+        ctrl.abort();
+      } catch (_) {}
+      vchatJobControllers.delete(jobId);
+    }
+    if (window.__jkVChatJobs && Object.prototype.hasOwnProperty.call(window.__jkVChatJobs, jobId)) {
+      delete window.__jkVChatJobs[jobId];
+    }
+  };
+
+  window.__jkStartVChatDownload = function (jobId, pk3Name, baseUrl) {
+    if (!pk3Name || !baseUrl) return false;
+    window.__jkCancelVChatDownload(jobId);
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const signal = controller ? controller.signal : undefined;
+    if (controller) vchatJobControllers.set(jobId, controller);
+
+    const job = {
+      status: 'downloading',
+      downloaded: 0,
+      total: 0,
+      manifestLine: '',
+      error: '',
+    };
+    window.__jkVChatJobs[jobId] = job;
+    appendConsole(`[VChat] Downloading ${pk3Name}...`);
+
+    (async () => {
+      try {
+        const qs =
+          'file=' +
+          encodeURIComponent(pk3Name) +
+          '&base=' +
+          encodeURIComponent(baseUrl) +
+          '&direct=1&stream=1';
+        const resp = await fetch('/api/fetch-pk3?' + qs, {
+          credentials: 'same-origin',
+          cache: 'no-store',
+          signal,
+        });
+        if (!resp.ok) {
+          let errMsg = `HTTP ${resp.status}`;
+          try {
+            const errObj = await resp.json();
+            if (errObj && errObj.error) errMsg = errObj.error;
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
+
+        let finalResult = null;
+        const handleLine = (rawLine) => {
+          const trimmed = rawLine.trim();
+          if (!trimmed) return;
+          const msg = JSON.parse(trimmed);
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.phase === 'progress') {
+            if (typeof msg.downloaded === 'number') job.downloaded = msg.downloaded;
+            if (typeof msg.total === 'number') job.total = msg.total;
+          } else if (msg.phase === 'done' || (msg.ok === true && msg.pk3)) {
+            finalResult = msg;
+          } else if (msg.phase === 'error' || msg.ok === false) {
+            throw new Error(msg.error || `HTTP ${msg.status || 502}`);
+          }
+        };
+
+        if (resp.body && typeof resp.body.getReader === 'function') {
+          const reader = resp.body.getReader();
+          const decoder = new TextDecoder('utf-8');
+          let buf = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (value) {
+              buf += decoder.decode(value, { stream: !done });
+              let nlIdx = buf.indexOf('\n');
+              while (nlIdx !== -1) {
+                const line = buf.slice(0, nlIdx);
+                buf = buf.slice(nlIdx + 1);
+                handleLine(line);
+                nlIdx = buf.indexOf('\n');
+              }
+            }
+            if (done) break;
+          }
+          if (buf.trim()) handleLine(buf);
+        } else {
+          const fullText = await resp.text();
+          for (const line of fullText.split('\n')) {
+            handleLine(line);
+          }
+        }
+
+        if (!finalResult || !finalResult.ok || !finalResult.pk3 || !finalResult.pk3.name) {
+          throw new Error('Incomplete download response');
+        }
+
+        const p = finalResult.pk3;
+        if (!window.__jkPk3Manifest) window.__jkPk3Manifest = { pk3s: [], demos: [] };
+        if (Array.isArray(window.__jkPk3Manifest.pk3s)) {
+          const nameL = p.name.toLowerCase();
+          const idx = window.__jkPk3Manifest.pk3s.findIndex(
+            (x) => x && x.name && x.name.toLowerCase() === nameL
+          );
+          if (idx >= 0) window.__jkPk3Manifest.pk3s[idx] = p;
+          else window.__jkPk3Manifest.pk3s.push(p);
+        }
+
+        // Prefetch the PK3 Central Directory asynchronously so WasmPK3 mounts with zero sync XHR stall
+        const pSize = Number(p.size || 0);
+        const cdOffRaw = Number(p.cd_offset || 0);
+        let tailOff = cdOffRaw;
+        if (pSize - tailOff < 2048) {
+          tailOff = pSize > 2048 ? pSize - 2048 : 0;
+        }
+        if (pSize > 0 && tailOff < pSize) {
+          try {
+            const cdResp = await fetch('/base/' + encodeURIComponent(p.name), {
+              headers: { Range: `bytes=${tailOff}-${pSize - 1}` },
+              credentials: 'same-origin',
+              signal,
+            });
+            if (cdResp.ok) {
+              const cdBytes = new Uint8Array(await cdResp.arrayBuffer());
+              if (cdBytes.length > 0) {
+                const cdKey = makeCdKey(p.name, tailOff, pSize - 1);
+                memCdCache.set(cdKey, cdBytes);
+                storeChunkInIDB(cdKey, cdBytes);
+              }
+            }
+          } catch (_) {}
+        }
+
+        const base = p.basename || p.name.replace(/[.](?:dis_)?pk_?3?.*$/i, '').toLowerCase();
+        const sum = typeof p.checksum === 'number' ? p.checksum | 0 : 0;
+        const mapsStr = Array.isArray(p.maps) ? p.maps.join(',') : p.maps || '';
+        const line = `${p.name}|${base}|${sum}|${pSize}|${p.cd_offset}|${p.cd_size}|0|${mapsStr}`;
+
+        if ((!signal || !signal.aborted) && window.__jkVChatJobs[jobId] === job) {
+          job.downloaded = pSize;
+          job.total = pSize;
+          job.manifestLine = line;
+          job.status = 'done';
+          appendConsole(`[VChat] Ready: ${p.name}${finalResult.cached ? ' (cached)' : ''}`);
+        }
+      } catch (err) {
+        if ((!signal || !signal.aborted) && window.__jkVChatJobs[jobId] === job) {
+          job.error = String(err && err.message ? err.message : err);
+          job.status = 'error';
+          appendConsole(`[VChat] Failed to fetch ${pk3Name}: ${job.error}`);
+        }
+      } finally {
+        vchatJobControllers.delete(jobId);
+      }
+    })();
+
+    return true;
+  };
+
   // =========================================================================
   // 3. SDL2 Input Gating (allow typing in modals/inputs without game capture)
   // =========================================================================
@@ -8611,7 +8774,7 @@
       _pk3BytesTransferred: 0,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-8' : '?v=live-mvp-13');
+        return '/' + path + (useNewmod ? '?v=live-newmod-9' : '?v=live-mvp-13');
       },
       preRun: [
         function () {
@@ -8724,7 +8887,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-8' : '/openjk.js?v=live-mvp-13';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-9' : '/openjk.js?v=live-mvp-13';
     script.async = true;
     document.body.appendChild(script);
   }
