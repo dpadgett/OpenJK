@@ -1592,14 +1592,16 @@
 
   function execCommand(cmd) {
     if (!cmd) return;
+    const cleanCmd = String(cmd).trim().replace(/^[\\/]+/, '').trim();
+    if (!cleanCmd) return;
     if (!state.engineReady) {
-      state.pendingCommands.push(cmd);
+      state.pendingCommands.push(cleanCmd);
       return;
     }
-    if (/\b(toggleconsole2?|messagemode\d?|togglemenu)\b/i.test(cmd)) {
+    if (/\b(toggleconsole2?|messagemode\d?|togglemenu)\b/i.test(cleanCmd)) {
       state.keyboard.gameplayKeysOnly = false;
     }
-    callWasm('JK_DemoExecCommand', 'number', ['string'], [cmd]);
+    callWasm('JK_DemoExecCommand', 'number', ['string'], [cleanCmd]);
   }
 
   function pushPacketToWasm(ipTuple, port, bytes) {
@@ -8206,9 +8208,13 @@
     if (consoleForm && consoleInput) {
       consoleForm.addEventListener('submit', (ev) => {
         ev.preventDefault();
-        const cmd = consoleInput.value.trim();
-        if (!cmd) return;
-        appendConsole(`] ${cmd}`);
+        const rawCmd = consoleInput.value.trim();
+        const cmd = rawCmd.replace(/^[\\/]+/, '').trim();
+        if (!cmd) {
+          consoleInput.value = '';
+          return;
+        }
+        appendConsole(`] ${rawCmd}`);
         execCommand(cmd);
         consoleInput.value = '';
       });
@@ -8475,7 +8481,7 @@
       _pk3BytesTransferred: 0,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-7' : '?v=live-mvp-13');
+        return '/' + path + (useNewmod ? '?v=live-newmod-8' : '?v=live-mvp-13');
       },
       preRun: [
         function () {
@@ -8588,7 +8594,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-7' : '/openjk.js?v=live-mvp-13';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-8' : '/openjk.js?v=live-mvp-13';
     script.async = true;
     document.body.appendChild(script);
   }
