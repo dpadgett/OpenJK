@@ -49,6 +49,10 @@
     keyboard: {
       gameplayKeysOnly: false,
       repeatDropped: 0,
+      sdlKeypressListener: null,
+      sdlKeypressTarget: null,
+      swallowedPasteCode: '',
+      lastPasteEventMs: 0,
     },
     macDeaccel: {
       enabled: false, // initialized to detectMacPlatform() in loadInitialConfig unless overridden in prefs
@@ -1006,6 +1010,83 @@
     return false;
   }
 
+  function isEngineTextInputActive() {
+    if (!state.engineReady || isModalOrConsoleOpen()) return false;
+    const st = getLiveStatus();
+    // KEYCATCH_CONSOLE (1) | KEYCATCH_UI (2) | KEYCATCH_MESSAGE (4) | KEYCATCH_CGAME (8),
+    // or CA_DISCONNECTED (state === 1) where CL_CharEvent routes directly to g_consoleField.
+    return Boolean(st && ((st.keyCatcher & 0x0f) || st.state === 1));
+  }
+
+  function sanitizeEnginePasteText(raw) {
+    if (typeof raw !== 'string' || !raw) return '';
+    // Strip leading/trailing line breaks (e.g. passwords copied from terminal/managers)
+    // and collapse internal newlines/tabs into single spaces for JKA's 1-line edit fields.
+    const normalized = raw.replace(/^[\r\n]+|[\r\n]+$/g, '').replace(/[\r\n\t]+/g, ' ');
+    let out = '';
+    for (let i = 0; i < normalized.length && out.length < 255; i++) {
+      const code = normalized.charCodeAt(i);
+      if (code >= 32 && code <= 255 && code !== 127) {
+        out += normalized[i];
+      }
+    }
+    return out;
+  }
+
+  function injectTextIntoEngine(rawText) {
+    const listener = state.keyboard.sdlKeypressListener;
+    if (!listener || !isEngineTextInputActive()) return 0;
+    const clean = sanitizeEnginePasteText(rawText);
+    if (!clean) return 0;
+    const target = state.keyboard.sdlKeypressTarget || window;
+    const CHUNK_SIZE = 64;
+    const sendRange = (startIdx) => {
+      if (!state.keyboard.sdlKeypressListener || !isEngineTextInputActive()) return;
+      const endIdx = Math.min(clean.length, startIdx + CHUNK_SIZE);
+      const now = performance.now();
+      for (let i = startIdx; i < endIdx; i++) {
+        const ch = clean[i];
+        const code = clean.charCodeAt(i);
+        listener.call(target, {
+          type: 'keypress',
+          timeStamp: now,
+          location: 0,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          metaKey: false,
+          repeat: false,
+          charCode: code,
+          keyCode: code,
+          which: code,
+          key: ch,
+          code: '',
+          char: ch,
+          locale: '',
+          preventDefault() {},
+        });
+      }
+      if (endIdx < clean.length) {
+        requestAnimationFrame(() => sendRange(endIdx));
+      }
+    };
+    sendRange(0);
+    return clean.length;
+  }
+
+  function isPasteShortcutEvent(ev) {
+    if (!ev) return false;
+    const code = ev.code || '';
+    const key = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+    if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && (code === 'KeyV' || key === 'v')) {
+      return true;
+    }
+    if (ev.shiftKey && !ev.ctrlKey && !ev.metaKey && !ev.altKey && (code === 'Insert' || key === 'insert')) {
+      return true;
+    }
+    return false;
+  }
+
   function wrapEventTargetAdd(origFn, isCanvasProto = false) {
     return function (type, listener, options) {
       if (isCanvasProto && (!this || this.id !== 'canvas')) {
@@ -1102,6 +1183,10 @@
           type === 'touchend' ||
           type === 'touchcancel')
       ) {
+        if (type === 'keypress') {
+          state.keyboard.sdlKeypressListener = listener;
+          state.keyboard.sdlKeypressTarget = this;
+        }
         const wrapped = function (ev) {
           if (shouldBlockSDLInput(ev)) {
             return;
@@ -1113,6 +1198,29 @@
               state.keyboard.gameplayKeysOnly &&
               !state.uiMenuOpen &&
               !isModalOrConsoleOpen();
+            if (!inGameplay && isPasteShortcutEvent(ev) && !isEditableElement(ev.target) && isEngineTextInputActive()) {
+              // Let the browser's native 'paste' event fire without SDL2 calling preventDefault(),
+              // and prevent SDL2 from typing a stray 'v' on macOS Cmd+V or calling empty SDL_GetClipboardText().
+              state.keyboard.swallowedPasteCode = k;
+              if (!ev.repeat) {
+                const shortcutTs = performance.now();
+                setTimeout(() => {
+                  if (state.keyboard.lastPasteEventMs >= shortcutTs - 5) return;
+                  if (!isEngineTextInputActive()) return;
+                  if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+                    navigator.clipboard
+                      .readText()
+                      .then((txt) => {
+                        if (txt && state.keyboard.lastPasteEventMs < shortcutTs - 5) {
+                          injectTextIntoEngine(txt);
+                        }
+                      })
+                      .catch(() => {});
+                  }
+                }, 40);
+              }
+              return;
+            }
             if (inGameplay) {
               // Strictly in gameplay (keyCatcher == 0): drop OS key repeats in JS
               // with zero Wasm re-entry while calling preventDefault() to suppress
@@ -1143,6 +1251,9 @@
                 ev.preventDefault();
               }
             }
+          } else if (type === 'keyup' && state.keyboard.swallowedPasteCode && ev.code === state.keyboard.swallowedPasteCode) {
+            state.keyboard.swallowedPasteCode = '';
+            return;
           } else if (state.pointerLocked && type === 'keyup' && ev.code === 'Space') {
             // Prevent Space keyup from activating any focused button without affecting keypress.
             ev.preventDefault();
@@ -1158,6 +1269,25 @@
   window.addEventListener = wrapEventTargetAdd(origWinAddEventListener);
   document.addEventListener = wrapEventTargetAdd(origDocAddEventListener);
   HTMLCanvasElement.prototype.addEventListener = wrapEventTargetAdd(origCanvasAddEventListener, true);
+
+  origWinAddEventListener.call(window, 'paste', (ev) => {
+    if (
+      !state.engineReady ||
+      isModalOrConsoleOpen() ||
+      isEditableElement(ev.target) ||
+      isEditableElement(document.activeElement)
+    ) {
+      return;
+    }
+    if (!isEngineTextInputActive()) {
+      return;
+    }
+    const text = ev.clipboardData ? ev.clipboardData.getData('text/plain') : '';
+    if (!text) return;
+    state.keyboard.lastPasteEventMs = performance.now();
+    ev.preventDefault();
+    injectTextIntoEngine(text);
+  });
 
   function detectMacPlatform() {
     try {
@@ -8606,6 +8736,7 @@
     probe: probeWtCertificate,
     resolveConnectionPlan,
     exec: execCommand,
+    pasteText: injectTextIntoEngine,
     getStatus: getLiveStatus,
     refreshServers: (force = true) => fetchServerBrowser({ force }),
     getServers: () => state.serverBrowser.servers.slice(),
