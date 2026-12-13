@@ -1992,7 +1992,7 @@
     return { host, port, ipTuple, canonical: `${host}:${port}` };
   }
 
-  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-2';
+  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-3';
   const WT_REDIAL_BACKOFF_MS = [80, 100, 150, 250, 400, 600, 800, 1000, 1250, 1500, 1500, 2000];
   const WT_REDIAL_CONNECT_TIMEOUT_MS = [1200, 1800, 3000];
   const WT_REDIAL_MAX_WINDOW_MS = 15000;
@@ -2305,25 +2305,59 @@
     }
   }
 
-  // Background-tab 1 Hz keepalive:
+  // Background-tab 10 Hz keepalive (with burst drain up to ~50 Hz under heavy RX):
   // Emscripten drives Com_Frame() from requestAnimationFrame, which browsers pause
-  // when a tab/app is backgrounded (document.hidden === true). Ticking _JK_RunSimTick
-  // at ~1 Hz (skip-render, zero WebGL/audio work) drains inbound snapshots, sends fresh
-  // netchan packets so sv_timeout/cl_timeout never fire, and completes live-migration
-  // handoffs even while backgrounded.
-  const BG_KEEPALIVE_INTERVAL_MS = 1000;
-  const BG_KEEPALIVE_MIN_GAP_MS = 900;
+  // when a tab/app is backgrounded (document.hidden === true). At 1 Hz (> 725 ms
+  // PACKET_BACKUP window at 40 Hz), servers fall back to full non-delta snapshots
+  // and smaller paced reliable-command budgets, causing "Server command overflow".
+  // Ticking _JK_RunSimTick at ~10 Hz — driven by both inbound WebTransport RX and
+  // a Dedicated Worker 100 ms heartbeat (exempt from main-thread 1 Hz / 1-per-min
+  // timer clamping) — keeps delta snapshots intact, ACKs reliable commands promptly,
+  // and completes map changes / live-migration handoffs while backgrounded.
+  const BG_KEEPALIVE_INTERVAL_MS = 100;
+  const BG_KEEPALIVE_MIN_GAP_MS = 85;
+  const BG_KEEPALIVE_BURST_MIN_GAP_MS = 20;
+  const BG_KEEPALIVE_BURST_RX_THRESHOLD = 8;
   const bgKeepalive = {
     timerId: null,
+    workerEnabled: false,
     lastTickTs: 0,
     ticksRun: 0,
+    workerTicks: 0,
+    rxTicks: 0,
     redialKicks: 0,
   };
+
+  function syncWorkerBgKeepalive(enabled) {
+    const want = Boolean(enabled);
+    bgKeepalive.workerEnabled = want;
+    if (state.net.worker) {
+      try {
+        state.net.worker.postMessage({
+          type: 'setBgKeepalive',
+          enabled: want,
+          intervalMs: BG_KEEPALIVE_INTERVAL_MS,
+        });
+      } catch (_) {}
+    }
+    if (!state.net.usingWorker && state.net.transport && state.net.transport.datagrams) {
+      const ageMs = want ? 1000 : 100;
+      try {
+        state.net.transport.datagrams.outgoingMaxAge = ageMs;
+      } catch (_) {}
+      try {
+        state.net.transport.datagrams.incomingMaxAge = ageMs;
+      } catch (_) {}
+    }
+  }
 
   function stopBackgroundKeepalive() {
     if (bgKeepalive.timerId !== null) {
       clearInterval(bgKeepalive.timerId);
       bgKeepalive.timerId = null;
+    }
+    if (bgKeepalive.workerEnabled || state.net.worker) {
+      syncWorkerBgKeepalive(false);
     }
   }
 
@@ -2337,7 +2371,9 @@
     if (mod.Asyncify && mod.Asyncify.state !== 0) return false;
 
     const now = performance.now();
-    if (!force && bgKeepalive.lastTickTs > 0 && now - bgKeepalive.lastTickTs < BG_KEEPALIVE_MIN_GAP_MS) {
+    const rxBurst = simSched.rxPacketsSinceTick >= BG_KEEPALIVE_BURST_RX_THRESHOLD;
+    const minGapMs = rxBurst ? BG_KEEPALIVE_BURST_MIN_GAP_MS : BG_KEEPALIVE_MIN_GAP_MS;
+    if (!force && bgKeepalive.lastTickTs > 0 && now - bgKeepalive.lastTickTs < minGapMs) {
       return false;
     }
     try {
@@ -2345,7 +2381,11 @@
       if (ran) {
         bgKeepalive.lastTickTs = now;
         bgKeepalive.ticksRun++;
-        if (source === 'redial') {
+        if (source === 'worker') {
+          bgKeepalive.workerTicks++;
+        } else if (source === 'rx') {
+          bgKeepalive.rxTicks++;
+        } else if (source === 'redial') {
           bgKeepalive.redialKicks++;
         }
         recordRxDwell(now);
@@ -2366,6 +2406,7 @@
       stopBackgroundKeepalive();
       return;
     }
+    syncWorkerBgKeepalive(true);
     if (bgKeepalive.timerId === null) {
       bgKeepalive.timerId = setInterval(() => {
         runBackgroundKeepaliveTick({ source: 'timer' });
@@ -2377,8 +2418,8 @@
     if (document.hidden) {
       simSched.tickDebt = 0;
       cancelSimSubTicks();
-      // Tick once on transition if needed so lastTickTs is anchored cleanly, then 1 Hz interval
       syncBackgroundKeepaliveTimer();
+      runBackgroundKeepaliveTick({ force: true, source: 'hide' });
     } else {
       simSched.tickDebt = 0;
       stopBackgroundKeepalive();
@@ -3115,6 +3156,12 @@
             if (document.hidden) {
               runBackgroundKeepaliveTick({ source: 'rx' });
             }
+          }
+          return;
+        }
+        if (msg.type === 'bgTick') {
+          if (state.net.worker === worker && state.net.workerSessionId === sid && document.hidden) {
+            runBackgroundKeepaliveTick({ source: 'worker' });
           }
           return;
         }
@@ -8774,7 +8821,7 @@
       _pk3BytesTransferred: 0,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-9' : '?v=live-mvp-13');
+        return '/' + path + (useNewmod ? '?v=live-newmod-10' : '?v=live-mvp-14');
       },
       preRun: [
         function () {
@@ -8887,7 +8934,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-9' : '/openjk.js?v=live-mvp-13';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-10' : '/openjk.js?v=live-mvp-14';
     script.async = true;
     document.body.appendChild(script);
   }
@@ -9008,7 +9055,10 @@
       lastCloseCode: state.net.lastCloseCode,
       lastCloseReason: state.net.lastCloseReason,
       bgKeepaliveActive: bgKeepalive.timerId !== null,
+      bgKeepaliveWorkerEnabled: bgKeepalive.workerEnabled,
       bgKeepaliveTicks: bgKeepalive.ticksRun,
+      bgKeepaliveWorkerTicks: bgKeepalive.workerTicks,
+      bgKeepaliveRxTicks: bgKeepalive.rxTicks,
       bgKeepaliveRedialKicks: bgKeepalive.redialKicks,
       wtWorker: Boolean(state.net.usingWorker),
       maxDatagramSize: state.net.maxDatagramSize,

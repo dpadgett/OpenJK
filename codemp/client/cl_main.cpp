@@ -79,6 +79,7 @@ extern int com_frameTime;
 extern void NET_PumpWebPackets( void );
 extern "C" int g_jkCamSimTicks;
 extern "C" void CG_SimTickThirdPersonCamera( int serverTime );
+extern "C" void CG_WasmDrainServerCommands( int latestSequence );
 
 static void CL_WasmRecordTick( qboolean isRender ) {
 	static int s_winStartMs = 0;
@@ -2768,6 +2769,9 @@ void CL_Frame ( int msec ) {
 	if ( g_jkSkipRenderThisFrame ) {
 		if ( cls.state == CA_ACTIVE && !clc.demoplaying && cls.cgameStarted ) {
 			CG_SimTickThirdPersonCamera( cl.serverTime );
+			if ( ( clc.serverCommandSequence - clc.lastExecutedServerCommand ) >= ( MAX_RELIABLE_COMMANDS / 4 ) ) {
+				CG_WasmDrainServerCommands( clc.serverCommandSequence );
+			}
 		}
 		return;
 	}
@@ -5500,7 +5504,8 @@ EMSCRIPTEN_KEEPALIVE int JK_NetPumpNow( void ) {
 }
 
 EMSCRIPTEN_KEEPALIVE int JK_RunSimTick( int minMsec ) {
-	if ( g_jkInComFrame || !com_cl_running || !com_cl_running->integer || clc.demoplaying || cls.state != CA_ACTIVE ) {
+	if ( g_jkInComFrame || !com_cl_running || !com_cl_running->integer || clc.demoplaying ||
+	     cls.state < CA_CONNECTING || cls.state > CA_ACTIVE || cls.state == CA_LOADING ) {
 		return 0;
 	}
 	int guardMs = minMsec < 2 ? 2 : ( minMsec > 33 ? 33 : minMsec );

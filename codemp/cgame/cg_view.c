@@ -1779,6 +1779,22 @@ void CG_SimTickThirdPersonCamera( int serverTime ) {
 	VectorCopy( savedAng, cg.refdef.viewangles );
 	memcpy( cg.refdef.viewaxis, savedAxis, sizeof( savedAxis ) );
 }
+
+/*
+===============
+CG_WasmDrainServerCommands
+
+Drains queued reliable server commands during skip-render background sim ticks
+so cgame consumes them before the 128-slot ring buffer cycles out while rAF is
+paused. Does not touch WebGL / rendering state.
+===============
+*/
+void CG_WasmDrainServerCommands( int latestSequence ) {
+	if ( cg.demoPlayback ) {
+		return;
+	}
+	CG_ExecuteNewServerCommands( latestSequence );
+}
 #endif
 
 

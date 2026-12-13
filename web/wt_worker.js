@@ -15,6 +15,47 @@ let activeId = 0;
 let activeTransport = null;
 let activeWriter = null;
 let activeMaxDatagramSize = 1150;
+let bgKeepaliveTimer = null;
+let bgKeepaliveEnabled = false;
+let bgKeepaliveIntervalMs = 100;
+
+function stopBgKeepaliveTimer() {
+  if (bgKeepaliveTimer !== null) {
+    clearInterval(bgKeepaliveTimer);
+    bgKeepaliveTimer = null;
+  }
+}
+
+function applyDatagramMaxAge(tr, isBackground) {
+  const dg = tr && tr.datagrams;
+  if (!dg) return;
+  const ageMs = isBackground ? 1000 : 100;
+  try {
+    dg.outgoingMaxAge = ageMs;
+  } catch (_) {}
+  try {
+    dg.incomingMaxAge = ageMs;
+  } catch (_) {}
+}
+
+function setBgKeepalive(enabled, intervalMs) {
+  bgKeepaliveEnabled = Boolean(enabled);
+  const parsed = Number(intervalMs);
+  if (Number.isFinite(parsed) && parsed > 0) {
+    bgKeepaliveIntervalMs = Math.max(25, Math.min(1000, Math.round(parsed)));
+  }
+  if (activeTransport) {
+    applyDatagramMaxAge(activeTransport, bgKeepaliveEnabled);
+  }
+  stopBgKeepaliveTimer();
+  if (bgKeepaliveEnabled) {
+    bgKeepaliveTimer = setInterval(() => {
+      if (bgKeepaliveEnabled && activeId > 0) {
+        self.postMessage({ type: 'bgTick', id: activeId });
+      }
+    }, bgKeepaliveIntervalMs);
+  }
+}
 
 function closeCurrent(expectedId) {
   if (expectedId && expectedId !== activeId) return;
@@ -40,12 +81,7 @@ function tuneDatagrams(tr) {
   try {
     dg.incomingHighWaterMark = 32;
   } catch (_) {}
-  try {
-    dg.outgoingMaxAge = 100;
-  } catch (_) {}
-  try {
-    dg.incomingMaxAge = 100;
-  } catch (_) {}
+  applyDatagramMaxAge(tr, bgKeepaliveEnabled);
   return hwmApplied;
 }
 
@@ -311,6 +347,8 @@ self.onmessage = function (ev) {
   if (!msg || !msg.type) return;
   if (msg.type === 'send') {
     handleSend(msg.id, msg.buf);
+  } else if (msg.type === 'setBgKeepalive') {
+    setBgKeepalive(msg.enabled, msg.intervalMs);
   } else if (msg.type === 'connect') {
     handleConnect(msg);
   } else if (msg.type === 'close') {
