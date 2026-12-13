@@ -2769,7 +2769,9 @@ void CL_Frame ( int msec ) {
 
 #ifdef __EMSCRIPTEN__
 	if ( g_jkSkipRenderThisFrame ) {
-		if ( cl_wasmSkipRenderCGame && cl_wasmSkipRenderCGame->integer &&
+		const qboolean needCmdDrain = (qboolean)(
+			( clc.serverCommandSequence - clc.lastExecutedServerCommand ) >= ( MAX_RELIABLE_COMMANDS / 4 ) );
+		if ( ( ( cl_wasmSkipRenderCGame && cl_wasmSkipRenderCGame->integer ) || needCmdDrain ) &&
 		     cls.state == CA_ACTIVE && cls.cgameStarted ) {
 			struct SkipRenderGuard {
 				SkipRenderGuard() {
@@ -5320,7 +5322,8 @@ EMSCRIPTEN_KEEPALIVE int JK_NetPumpNow( void ) {
 
 EMSCRIPTEN_KEEPALIVE int JK_RunSimTick( int minMsec ) {
 #ifdef __EMSCRIPTEN__
-	if ( g_jkInComFrame || !com_cl_running || !com_cl_running->integer || clc.demoplaying || cls.state != CA_ACTIVE ) {
+	if ( g_jkInComFrame || !com_cl_running || !com_cl_running->integer || clc.demoplaying ||
+	     cls.state < CA_CONNECTING || cls.state > CA_ACTIVE || cls.state == CA_LOADING ) {
 		return 0;
 	}
 	int guardMs = minMsec < 2 ? 2 : ( minMsec > 33 ? 33 : minMsec );
