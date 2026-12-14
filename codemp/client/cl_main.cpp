@@ -214,6 +214,24 @@ EM_JS(void, JK_NotifyDemoRecStoppedJS, (int recId, const char *demoName, const c
 	}
 });
 
+EM_JS(void, JK_NotifyDemoSavedFileJS, (const char *qpath, const char *osPath), {
+	if (typeof window !== "undefined" && typeof window.__jkOnDemoSavedFile === "function") {
+		window.__jkOnDemoSavedFile(
+			qpath ? UTF8ToString(qpath) : "",
+			osPath ? UTF8ToString(osPath) : ""
+		);
+	}
+});
+
+void CL_WasmNotifySavedDemoFile( const char *qpath, const char *ospath ) {
+	if ( !qpath || !qpath[0] || !ospath || !ospath[0] ) {
+		return;
+	}
+	JK_NotifyDemoSavedFileJS( qpath, ospath );
+}
+
+extern void FS_MarkHandleAsLiveDemoRec( fileHandle_t f );
+
 static int JK_GetCurrentMapTimeMs( void ) {
 	if ( cls.state != CA_ACTIVE || !cl.snap.valid ) {
 		return 0;
@@ -525,7 +543,12 @@ void CL_StopRecord_f( void ) {
 		const char *reason = g_jkDemoStopReason[0] ? g_jkDemoStopReason : "stoprecord";
 		g_jkDemoStopReason[0] = '\0';
 		JK_NotifyDemoRecStoppedJS( stoppedId, stoppedName, stoppedPath, finalSize, reason );
-		remove( stoppedPath );
+		// Keep NewMod's single fixed LastDemo_recording file in MEMFS so CG_Shutdown /
+		// CG_MapRestart can read and copy it into LastDemo.dm_26 or a saved demo
+		// (the next map's record overwrites it in place).
+		if ( Q_stricmp( stoppedName, "LastDemo/LastDemo_recording" ) ) {
+			remove( stoppedPath );
+		}
 	}
 	Cvar_Set( "cg_demoData", "" );
 #endif
@@ -628,6 +651,9 @@ void CL_Record_f( void ) {
 		Com_Printf ("ERROR: couldn't open.\n");
 		return;
 	}
+#ifdef __EMSCRIPTEN__
+	FS_MarkHandleAsLiveDemoRec( clc.demofile );
+#endif
 	clc.demorecording = qtrue;
 	if (Cvar_VariableValue("ui_recordSPDemo")) {
 	  clc.spDemoRecording = qtrue;
@@ -5438,6 +5464,11 @@ EMSCRIPTEN_KEEPALIVE const char *JK_GetLiveStatusJSON( void ) {
 	int inIntermission = ( cls.state == CA_ACTIVE && cl.snap.valid && cl.snap.ps.pm_type == PM_INTERMISSION ) ? 1 : 0;
 	int demoRecBytes = ( clc.demorecording && clc.demofile ) ? FS_FTell( clc.demofile ) : 0;
 	int autoDemoEnabled = Cvar_VariableIntegerValue( "cg_noAutoDemo" ) ? 0 : 1;
+#if defined(__EMSCRIPTEN__) && defined(OPENJK_WASM_NEWMOD)
+	if ( NewMod_IsCGameActive() ) {
+		autoDemoEnabled = Cvar_VariableIntegerValue( "cg_demoAutoRecord" ) ? 1 : 0;
+	}
+#endif
 
 	JK_JsonEscape( cls.servername, escServer, sizeof( escServer ) );
 	JK_JsonEscape( mapName, escMap, sizeof( escMap ) );

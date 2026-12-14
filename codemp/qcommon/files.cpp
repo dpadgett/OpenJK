@@ -306,6 +306,11 @@ typedef struct fileHandleData_s {
 	qboolean	zipFile;
 	qboolean	zipEntryOpened;
 	char		name[MAX_ZPATH];
+#ifdef __EMSCRIPTEN__
+	qboolean	wasmTempDemoWrite;
+	qboolean	wasmLiveDemoRec;
+	char		wasmTempDemoOsPath[MAX_OSPATH];
+#endif
 } fileHandleData_t;
 
 static fileHandleData_t	fsh[MAX_FILE_HANDLES];
@@ -1246,8 +1251,51 @@ qboolean FS_ResolveDirFile( const char *qpath, char *out, int outSize )
 	return qfalse;
 }
 
+#ifdef __EMSCRIPTEN__
+qboolean FS_FilenameCompare( const char *s1, const char *s2 );
+
+static qboolean FS_IsTempDemoPath( const char *filename ) {
+	if ( !filename ) {
+		return qfalse;
+	}
+	while ( *filename == '/' || *filename == '\\' ) {
+		filename++;
+	}
+	return ( !Q_stricmpn( filename, "demos/", 6 ) || !Q_stricmpn( filename, "demos\\", 6 ) ) ? qtrue : qfalse;
+}
+
+static qboolean FS_IsNewModLastDemoTransient( const char *filename ) {
+	if ( !filename ) {
+		return qfalse;
+	}
+	while ( *filename == '/' || *filename == '\\' ) {
+		filename++;
+	}
+	return ( !FS_FilenameCompare( filename, "demos/LastDemo/LastDemo_recording.dm_26" ) ||
+	         !FS_FilenameCompare( filename, "demos/LastDemo/LastDemo_recording.dm_25" ) ||
+	         !FS_FilenameCompare( filename, "demos/LastDemo/LastDemo.dm_26" ) ||
+	         !FS_FilenameCompare( filename, "demos/LastDemo/LastDemo.dm_25" ) ) ? qtrue : qfalse;
+}
+
+void FS_MarkHandleAsLiveDemoRec( fileHandle_t f ) {
+	if ( f > 0 && f < MAX_FILE_HANDLES ) {
+		fsh[f].wasmLiveDemoRec = qtrue;
+	}
+}
+
+#ifndef DEDICATED
+extern void CL_WasmNotifySavedDemoFile( const char *qpath, const char *ospath );
+#endif
+#endif
+
 qboolean FS_FileExists( const char *file )
 {
+#ifdef __EMSCRIPTEN__
+	if ( FS_IsTempDemoPath( file ) &&
+	     FS_FileInPathExists( FS_BuildOSPath( "/tmp/jkdemos", fs_gamedir, file ) ) ) {
+		return qtrue;
+	}
+#endif
 	return FS_FileInPathExists(FS_BuildOSPath(fs_homepath->string, fs_gamedir, file));
 }
 
@@ -1502,10 +1550,29 @@ void FS_FCloseFile( fileHandle_t f ) {
 	}
 
 	// we didn't find it as a pak, so close it as a unique file
+#ifdef __EMSCRIPTEN__
+	qboolean notifySavedDemo = qfalse;
+	char savedQPath[MAX_ZPATH];
+	char savedOsPath[MAX_OSPATH];
+	if ( fsh[f].wasmTempDemoWrite && !fsh[f].wasmLiveDemoRec &&
+	     fsh[f].wasmTempDemoOsPath[0] && !FS_IsNewModLastDemoTransient( fsh[f].name ) ) {
+		notifySavedDemo = qtrue;
+		Q_strncpyz( savedQPath, fsh[f].name, sizeof( savedQPath ) );
+		Q_strncpyz( savedOsPath, fsh[f].wasmTempDemoOsPath, sizeof( savedOsPath ) );
+	}
+#endif
 	if (fsh[f].handleFiles.file.o) {
 		fclose (fsh[f].handleFiles.file.o);
 	}
 	Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
+#ifdef __EMSCRIPTEN__
+	if ( notifySavedDemo ) {
+#ifndef DEDICATED
+		CL_WasmNotifySavedDemoFile( savedQPath, savedOsPath );
+#endif
+		remove( savedOsPath );
+	}
+#endif
 }
 
 /*
@@ -1526,7 +1593,8 @@ fileHandle_t FS_FOpenFileWrite( const char *filename, qboolean safe ) {
 #ifdef __EMSCRIPTEN__
 	// Keep transient recorded demos in MEMFS (/tmp/jkdemos) rather than /persist (IDBFS)
 	// so unflagged auto-demos never bloat or slow down config IDBFS syncs.
-	if ( !Q_stricmpn( filename, "demos/", 6 ) ) {
+	qboolean isTempDemo = FS_IsTempDemoPath( filename );
+	if ( isTempDemo ) {
 		ospath = FS_BuildOSPath( "/tmp/jkdemos", fs_gamedir, filename );
 	} else
 #endif
@@ -1555,6 +1623,13 @@ fileHandle_t FS_FOpenFileWrite( const char *filename, qboolean safe ) {
 	if (!fsh[f].handleFiles.file.o) {
 		f = 0;
 	}
+#ifdef __EMSCRIPTEN__
+	else if ( isTempDemo ) {
+		fsh[f].wasmTempDemoWrite = qtrue;
+		fsh[f].wasmLiveDemoRec = qfalse;
+		Q_strncpyz( fsh[f].wasmTempDemoOsPath, ospath, sizeof( fsh[f].wasmTempDemoOsPath ) );
+	}
+#endif
 	return f;
 }
 
@@ -1998,6 +2073,27 @@ long FS_FOpenFileRead( const char *filename, fileHandle_t *file, qboolean unique
 
 	*file = FS_HandleForFile();
 	fsh[*file].handleFiles.unique = uniqueFILE;
+
+#ifdef __EMSCRIPTEN__
+	// Recorded/transient demos live in MEMFS (/tmp/jkdemos/<gamedir>/demos/...).
+	// Search there first so cgame (e.g., NewMod CG_StopAndSaveDemo / saveLastDemo)
+	// and /demo playback can read back demos written by FS_FOpenFileWrite.
+	if ( FS_IsTempDemoPath( filename ) ) {
+		for ( int hIdx = 1; hIdx < MAX_FILE_HANDLES; hIdx++ ) {
+			if ( hIdx != *file && fsh[hIdx].wasmTempDemoWrite &&
+			     fsh[hIdx].handleFiles.file.o && !FS_FilenameCompare( fsh[hIdx].name, filename ) ) {
+				fflush( fsh[hIdx].handleFiles.file.o );
+			}
+		}
+		netpath = FS_BuildOSPath( "/tmp/jkdemos", fs_gamedir, filename );
+		fsh[*file].handleFiles.file.o = fopen( netpath, "rb" );
+		if ( fsh[*file].handleFiles.file.o ) {
+			Q_strncpyz( fsh[*file].name, filename, sizeof( fsh[*file].name ) );
+			fsh[*file].zipFile = qfalse;
+			return FS_fplength( fsh[*file].handleFiles.file.o );
+		}
+	}
+#endif
 
 	// this new bool is in for an optimisation, if you (eg) opened a BSP file under fs_copyfiles==2,
 	//	then it triggered a copy operation to update your local HD version, then this will re-open the
