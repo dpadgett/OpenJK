@@ -106,6 +106,8 @@
       dbPromise: null,
       recovered: [],
       lastDownloads: [],
+      lastStopDownloadAt: 0,
+      lastStopDownloadBytes: 0,
       pendingToasts: [],
     },
     wtConfig: {
@@ -5548,6 +5550,8 @@
           const validBytes = ensureValidDm26(raw);
           const filename = buildDemoDownloadFilename(active);
           triggerBrowserDownload(validBytes, filename);
+          state.demo.lastStopDownloadAt = Date.now();
+          state.demo.lastStopDownloadBytes = validBytes.byteLength;
           appendConsole(`[Demo] Saved ${filename} (${formatBytesCompact(validBytes.byteLength)}, trigger: ${reason || 'end'}).`);
 
           // Keep a session-only re-download entry in memory (not IDB) in case browser blocked background download
@@ -5580,7 +5584,10 @@
         setTimeout(() => {
           const cur = getLiveStatus();
           if (cur.state === 8 && !cur.intermission && !cur.demoRecording && cur.autoDemo) {
-            execCommand(`record ${buildFreshRecordName(cur.mapname)}`);
+            const nextRecName = state.useNewmod
+              ? 'LastDemo/LastDemo_recording'
+              : buildFreshRecordName(cur.mapname);
+            execCommand(`record ${nextRecName}`);
           }
         }, 120);
       }
@@ -5589,6 +5596,60 @@
     }
 
     syncAutoDemoHud(getLiveStatus());
+  };
+
+  window.__jkOnDemoSavedFile = function (qpath, osPath) {
+    if (!osPath || !window.Module || !window.Module.FS) return;
+    try {
+      const raw = window.Module.FS.readFile(osPath);
+      if (!raw || raw.byteLength < 16) return;
+      const validBytes = ensureValidDm26(raw);
+      // Avoid double-downloading if the web HUD Save Demo flow just downloaded
+      // the exact same recording on CL_StopRecord_f a moment earlier.
+      if (
+        state.demo.lastStopDownloadAt > 0 &&
+        Date.now() - state.demo.lastStopDownloadAt < 3000 &&
+        Math.abs(validBytes.byteLength - state.demo.lastStopDownloadBytes) <= 16
+      ) {
+        return;
+      }
+      let rel = String(qpath || osPath || '')
+        .replace(/\\/g, '/')
+        .replace(/^\/+/, '')
+        .replace(/^demos\//i, '');
+      const extMatch = rel.match(/(\.dm_\d+)$/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : '.dm_26';
+      const stem = (extMatch ? rel.slice(0, -extMatch[1].length) : rel)
+        .replace(/\//g, '_')
+        .replace(/[^A-Za-z0-9._() -]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 96);
+      const filename = `${stem || buildFreshRecordName(getLiveStatus().mapname)}${ext}`;
+
+      triggerBrowserDownload(validBytes, filename);
+      appendConsole(`[Demo] Saved ${filename} (${formatBytesCompact(validBytes.byteLength)}, via cgame).`);
+
+      state.demo.recovered.unshift({
+        key: `saved:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 6)}`,
+        filename,
+        totalBytes: validBytes.byteLength,
+        marks: [],
+        mapname: getLiveStatus().mapname || '',
+        updatedAt: Date.now(),
+        bytes: validBytes,
+        fromSession: true,
+      });
+      if (state.demo.recovered.length > 5) state.demo.recovered.pop();
+      renderRecoveredDemosPanel();
+
+      showToast({
+        text: `Demo downloaded: ${filename} (${formatBytesCompact(validBytes.byteLength)})`,
+        tone: 'ok',
+        autoHideMs: 6500,
+      });
+    } catch (e) {
+      console.warn('[OpenJK] Failed to read cgame-saved demo:', e);
+    }
   };
 
   let idbfsSyncPromise = Promise.resolve(true);
@@ -8209,10 +8270,16 @@
           localStorage.setItem('openjk_autodemo_v1_migrated', '1');
         } catch (_) {}
         execCommand(`cg_noAutoDemo ${state.autoDemo ? 0 : 1}`);
+        if (state.useNewmod) {
+          execCommand(`cg_demoAutoRecord ${state.autoDemo ? 1 : 0}`);
+        }
         if (state.engineReady) {
           const st = getLiveStatus();
           if (state.autoDemo && st.state === 8 && !st.demoRecording && !st.intermission) {
-            execCommand(`record ${buildFreshRecordName(st.mapname)}`);
+            const nextRecName = state.useNewmod
+              ? 'LastDemo/LastDemo_recording'
+              : buildFreshRecordName(st.mapname);
+            execCommand(`record ${nextRecName}`);
           } else if (!state.autoDemo && st.demoRecording && state.demo.active && !state.demo.active.marked) {
             callWasm('JK_DemoRecStop', 'number', ['string'], ['disabled']);
           }
@@ -8811,6 +8878,7 @@
     if (useNewmod) {
       const vmMode = vmNewmodParam === '0' || vmNewmodParam === '1' || vmNewmodParam === '2' ? vmNewmodParam : '2';
       engineArgs.push('+set', 'vm_newmod', vmMode);
+      engineArgs.push('+set', 'cg_demoAutoRecord', state.autoDemo ? '1' : '0');
       appendConsole(`[OpenJK] Loading NewMod Wasm runtime (vm_newmod=${vmMode}).`);
     }
 
@@ -8821,7 +8889,7 @@
       _pk3BytesTransferred: 0,
       arguments: engineArgs,
       locateFile: function (path) {
-        return '/' + path + (useNewmod ? '?v=live-newmod-10' : '?v=live-mvp-14');
+        return '/' + path + (useNewmod ? '?v=live-newmod-11' : '?v=live-mvp-14');
       },
       preRun: [
         function () {
@@ -8934,7 +9002,7 @@
 
     interceptingSDL = true;
     const script = document.createElement('script');
-    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-10' : '/openjk.js?v=live-mvp-14';
+    script.src = useNewmod ? '/openjk-newmod.js?v=live-newmod-11' : '/openjk.js?v=live-mvp-14';
     script.async = true;
     document.body.appendChild(script);
   }
