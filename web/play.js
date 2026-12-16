@@ -9,6 +9,9 @@
   const DEFAULT_SERVER_PASSWORD = 'ctfpug';
   const RECENT_SERVERS_STORAGE_KEY = 'openjk_recent_servers_v1';
   const LAST_IMPORTED_CFG_KEY = 'openjk_last_cfg_import_v1';
+  const CLIENT_MOD_NEWMOD = 'newmod';
+  const CLIENT_MOD_OPENJK = 'openjk';
+  const MOD_SWITCH_CONNECT_KEY = 'openjk_mod_switch_connect_v1';
 
   const CONN_STATE_NAMES = {
     0: 'Uninitialized',
@@ -87,7 +90,9 @@
     touchSens: 1.3,
     autoDemo: true,
     prefetchEnabled: true,
-    useNewmod: false,
+    clientMod: CLIENT_MOD_NEWMOD,
+    selectedClientMod: CLIENT_MOD_NEWMOD,
+    useNewmod: true,
     thirdPerson: 1,
     appliedGamma: 1.0,
     lastTouchMove: { forward: 0, right: 0 },
@@ -299,7 +304,7 @@
 
   const prefetchState = {
     state: 'idle', // 'idle' | 'fetching-manifest' | 'tier1' | 'tier2' | 'done' | 'paused' | 'disabled' | 'error'
-    mod: 'vanilla',
+    mod: CLIENT_MOD_NEWMOD,
     tier1Done: 0,
     tier1Total: 0,
     tier2Done: 0,
@@ -1023,7 +1028,7 @@
   async function startMpAssetPrefetch({ useNewmod = state.useNewmod } = {}) {
     refreshPk3CacheBudget();
     const prevMod = prefetchState.mod;
-    const modLabel = useNewmod ? 'newmod' : 'vanilla';
+    const modLabel = useNewmod ? CLIENT_MOD_NEWMOD : CLIENT_MOD_OPENJK;
     if (prevMod && prevMod !== modLabel) {
       pinnedTier1Keys.clear();
     }
@@ -1057,7 +1062,7 @@
     updatePrefetchStatusUI();
 
     try {
-      const apiUrl = useNewmod ? '/api/mp-prefetch-ranges?mod=newmod' : '/api/mp-prefetch-ranges';
+      const apiUrl = useNewmod ? '/api/mp-prefetch-ranges?mod=newmod' : '/api/mp-prefetch-ranges?mod=openjk';
       const resp = await fetch(apiUrl, { cache: 'no-store', signal });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
@@ -3909,13 +3914,148 @@
   const STICK_MAX_RADIUS = 46;
   const STICK_DEADZONE = 0.12;
 
-  function savePreferences() {
+  function normalizeClientMod(raw) {
+    const val = String(raw || '').trim().toLowerCase();
+    if (val === 'newmod') return CLIENT_MOD_NEWMOD;
+    if (val === 'openjk' || val === 'vanilla' || val === 'custom' || val === 'client' || val === 'dan' || val === 'base') {
+      return CLIENT_MOD_OPENJK;
+    }
+    return '';
+  }
+
+  function getClientModDisplayName(mod) {
+    return mod === CLIENT_MOD_OPENJK ? "OpenJK (Dan's Mod)" : 'NewMod';
+  }
+
+  function resolveInitialClientMod(urlParams) {
+    const explicitMod = normalizeClientMod(urlParams.get('mod'));
+    if (explicitMod) return explicitMod;
+
+    const legacyNewmod = (urlParams.get('newmod') || '').trim().toLowerCase();
+    if (legacyNewmod === '1' || legacyNewmod === 'true' || legacyNewmod === 'yes') {
+      return CLIENT_MOD_NEWMOD;
+    }
+    if (legacyNewmod === '0' || legacyNewmod === 'false' || legacyNewmod === 'no') {
+      return CLIENT_MOD_OPENJK;
+    }
+
+    try {
+      const saved = JSON.parse(localStorage.getItem('openjk_live_prefs_v1') || 'null');
+      const savedMod = normalizeClientMod(saved && saved.clientMod);
+      if (savedMod) return savedMod;
+    } catch (_) {}
+
+    return CLIENT_MOD_NEWMOD;
+  }
+
+  function peekPendingModSwitchConnect() {
+    try {
+      const raw = sessionStorage.getItem(MOD_SWITCH_CONNECT_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object') return null;
+      if (typeof data.ts === 'number' && Date.now() - data.ts > 45000) {
+        sessionStorage.removeItem(MOD_SWITCH_CONNECT_KEY);
+        return null;
+      }
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function consumePendingModSwitchConnect() {
+    const data = peekPendingModSwitchConnect();
+    try {
+      sessionStorage.removeItem(MOD_SWITCH_CONNECT_KEY);
+    } catch (_) {}
+    return data;
+  }
+
+  function syncClientModUI() {
+    const activeMod = state.clientMod === CLIENT_MOD_OPENJK ? CLIENT_MOD_OPENJK : CLIENT_MOD_NEWMOD;
+    const selectedMod = state.selectedClientMod === CLIENT_MOD_OPENJK ? CLIENT_MOD_OPENJK : CLIENT_MOD_NEWMOD;
+    const optNewmod = document.getElementById('mod-opt-newmod');
+    const optOpenjk = document.getElementById('mod-opt-openjk');
+    if (optNewmod) optNewmod.checked = selectedMod === CLIENT_MOD_NEWMOD;
+    if (optOpenjk) optOpenjk.checked = selectedMod === CLIENT_MOD_OPENJK;
+
+    const badge = document.getElementById('dialog-mod-badge');
+    if (badge) {
+      badge.textContent = getClientModDisplayName(activeMod);
+      badge.classList.toggle('is-openjk', activeMod === CLIENT_MOD_OPENJK);
+    }
+
+    const statusEl = document.getElementById('mod-picker-status');
+    const switchBtn = document.getElementById('btn-switch-mod');
+    const isPendingSwitch = selectedMod !== activeMod;
+    if (statusEl) {
+      statusEl.textContent = isPendingSwitch ? 'Reloads client, or click Join' : 'Active runtime';
+      statusEl.classList.toggle('is-active', !isPendingSwitch);
+      statusEl.classList.toggle('is-pending', isPendingSwitch);
+    }
+    if (switchBtn) {
+      switchBtn.hidden = !isPendingSwitch;
+      switchBtn.textContent =
+        selectedMod === CLIENT_MOD_OPENJK ? 'Switch to OpenJK' : 'Switch to NewMod';
+    }
+  }
+
+  function switchClientMod(
+    targetMod,
+    { autoConnect = false, serverAddr = '', wtUrl = '', certHashBase64 = '' } = {}
+  ) {
+    const nextMod = normalizeClientMod(targetMod) || CLIENT_MOD_NEWMOD;
+    state.selectedClientMod = nextMod;
+    savePreferences({ clientMod: nextMod });
+
+    try {
+      if (autoConnect) {
+        sessionStorage.setItem(
+          MOD_SWITCH_CONNECT_KEY,
+          JSON.stringify({
+            serverAddr: String(serverAddr || state.wtConfig.serverAddr || '').trim(),
+            wtUrl: String(wtUrl || state.wtConfig.wtUrl || '').trim(),
+            certHashBase64: String(certHashBase64 || state.wtConfig.certHashBase64 || '').trim(),
+            ts: Date.now(),
+          })
+        );
+      } else {
+        sessionStorage.removeItem(MOD_SWITCH_CONNECT_KEY);
+      }
+    } catch (_) {}
+
+    try {
+      checkpointActiveDemo({ sync: true });
+      scheduleIdbfsFlush();
+    } catch (_) {}
+
+    const nextUrl = new URL(window.location.href);
+    nextUrl.searchParams.delete('newmod');
+    nextUrl.searchParams.delete('autoconnect');
+    if (nextMod === CLIENT_MOD_NEWMOD) {
+      nextUrl.searchParams.delete('mod');
+    } else {
+      nextUrl.searchParams.set('mod', CLIENT_MOD_OPENJK);
+      nextUrl.searchParams.delete('vm_newmod');
+    }
+
+    const nextHref = nextUrl.toString();
+    if (nextHref === window.location.href) {
+      window.location.reload();
+    } else {
+      window.location.assign(nextHref);
+    }
+  }
+
+  function savePreferences({ clientMod } = {}) {
     try {
       const wtUrl = (document.getElementById('input-wt-url')?.value || state.wtConfig.wtUrl || '').trim();
       const serverAddr = (document.getElementById('input-server-addr')?.value || state.wtConfig.serverAddr || '').trim();
       const playerName = (document.getElementById('input-player-name')?.value || state.wtConfig.playerName || 'WebPadawan').trim();
       const passEl = document.getElementById('input-password');
       const password = passEl ? passEl.value.trim() : state.wtConfig.password;
+      const savedMod = normalizeClientMod(clientMod) || state.clientMod || CLIENT_MOD_NEWMOD;
       state.wtConfig.wtUrl = wtUrl;
       state.wtConfig.serverAddr = serverAddr;
       state.wtConfig.playerName = playerName;
@@ -3928,6 +4068,7 @@
           serverAddr,
           playerName,
           password,
+          clientMod: savedMod,
           touchSens: state.touchSens,
           autoDemo: state.autoDemo,
           prefetchEnabled: state.prefetchEnabled,
@@ -7903,6 +8044,7 @@
     dlg.showModal();
     updateOrientationUI();
     updateMobileControlsVisibility();
+    syncClientModUI();
     updateSelectedServerSummary();
     loadAutoexecIntoEditor({ force: false });
     fetchServerBrowser({ force: false });
@@ -8553,6 +8695,23 @@
       });
     }
 
+    for (const radio of document.querySelectorAll('input[name="clientMod"]')) {
+      radio.addEventListener('change', () => {
+        if (!radio.checked) return;
+        state.selectedClientMod = normalizeClientMod(radio.value) || CLIENT_MOD_NEWMOD;
+        syncClientModUI();
+      });
+    }
+
+    const btnSwitchMod = document.getElementById('btn-switch-mod');
+    if (btnSwitchMod) {
+      btnSwitchMod.addEventListener('click', () => {
+        if (state.selectedClientMod === state.clientMod) return;
+        btnSwitchMod.disabled = true;
+        switchClientMod(state.selectedClientMod, { autoConnect: false });
+      });
+    }
+
     for (const btn of document.querySelectorAll('.server-filter-btn[data-server-filter]')) {
       btn.addEventListener('click', () => {
         const nextFilter = btn.dataset.serverFilter || 'ctf';
@@ -8744,6 +8903,21 @@
           }
           return;
         }
+        if (state.selectedClientMod !== state.clientMod) {
+          if (errEl) {
+            errEl.textContent = `Switching to ${getClientModDisplayName(state.selectedClientMod)} and connecting…`;
+          }
+          const connectBtnEl = document.getElementById('btn-connect');
+          if (connectBtnEl) connectBtnEl.disabled = true;
+          switchClientMod(state.selectedClientMod, {
+            autoConnect: true,
+            serverAddr,
+            wtUrl,
+            certHashBase64,
+          });
+          return;
+        }
+
         if (errEl) errEl.textContent = 'Connecting to server…';
         const connectBtnEl = document.getElementById('btn-connect');
         if (connectBtnEl) connectBtnEl.disabled = true;
@@ -8773,6 +8947,8 @@
       dlg.addEventListener('close', () => {
         abortClientPings();
         dlg.returnValue = '';
+        state.selectedClientMod = state.clientMod;
+        syncClientModUI();
         updateOrientationUI();
         updateResumeBanner();
         flushSuppressedToasts();
@@ -8974,6 +9150,15 @@
     if (params.get('name')) state.wtConfig.playerName = params.get('name');
     if (params.get('password')) state.wtConfig.password = params.get('password');
 
+    const pendingModConnect = consumePendingModSwitchConnect();
+    if (pendingModConnect) {
+      if (pendingModConnect.serverAddr) state.wtConfig.serverAddr = pendingModConnect.serverAddr;
+      if (pendingModConnect.wtUrl) state.wtConfig.wtUrl = pendingModConnect.wtUrl;
+      if (typeof pendingModConnect.certHashBase64 === 'string') {
+        state.wtConfig.certHashBase64 = pendingModConnect.certHashBase64;
+      }
+    }
+
     const wtInput = document.getElementById('input-wt-url');
     const srvInput = document.getElementById('input-server-addr');
     const hashInput = document.getElementById('input-cert-hash');
@@ -8987,7 +9172,7 @@
     updateSelectedServerSummary();
     fetchServerBrowser({ force: false });
 
-    return params.get('autoconnect') === '1';
+    return params.get('autoconnect') === '1' || Boolean(pendingModConnect);
   }
 
   async function preloadNewModManifest() {
@@ -9016,14 +9201,21 @@
     }
     const urlParams = new URLSearchParams(window.location.search);
     const autoConnectParam = urlParams.get('autoconnect') === '1';
-    const modParam = (urlParams.get('mod') || '').trim().toLowerCase();
-    const useNewmod = modParam === 'newmod' || urlParams.get('newmod') === '1';
+    const willAutoConnect = autoConnectParam || Boolean(peekPendingModSwitchConnect());
+    const clientMod = resolveInitialClientMod(urlParams);
+    const useNewmod = clientMod === CLIENT_MOD_NEWMOD;
+    state.clientMod = clientMod;
+    state.selectedClientMod = clientMod;
     state.useNewmod = useNewmod;
+    syncClientModUI();
+    document.title = useNewmod
+      ? 'OpenJK Web Client — NewMod'
+      : "OpenJK Web Client — Dan's Mod";
     const vmNewmodParam = urlParams.get('vm_newmod');
     const [autoConnect] = await Promise.all([
       loadInitialConfig(),
       hydratePk3CacheFromIDB(),
-      recoverPendingDemosOnBoot({ willOpenModal: !autoConnectParam }),
+      recoverPendingDemosOnBoot({ willOpenModal: !willAutoConnect }),
       useNewmod ? preloadNewModManifest() : Promise.resolve(),
     ]);
 
@@ -9031,7 +9223,7 @@
     if (state.prefetchEnabled) {
       startMpAssetPrefetch({ useNewmod });
     } else {
-      prefetchState.mod = useNewmod ? 'newmod' : 'vanilla';
+      prefetchState.mod = useNewmod ? CLIENT_MOD_NEWMOD : CLIENT_MOD_OPENJK;
       stopMpAssetPrefetch('disabled');
       hydrateRemainingIdbChunks();
     }
@@ -9370,6 +9562,13 @@
     cancelDemoQueue: cancelQueuedDemo,
     checkpointDemoSync: () => checkpointActiveDemo({ sync: true }),
     getConsoleLog: () => state.consoleLines.slice(),
+    getClientMod: () => ({
+      active: state.clientMod,
+      selected: state.selectedClientMod,
+      useNewmod: state.useNewmod,
+      displayName: getClientModDisplayName(state.clientMod),
+    }),
+    switchClientMod,
     lockPointer: requestPointerLockOnCanvas,
     openConnectDialog,
     toggleInGameMenu,
