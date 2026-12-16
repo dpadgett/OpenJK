@@ -285,11 +285,12 @@
   const IDB_NAME = 'openjk_pk3_cache_v1';
   const IDB_STORE_CHUNKS = 'pk3_chunks';
   const PK3_CHUNK_SIZE = 262144;
-  const PK3_MEM_CAP_DESKTOP = 1280; // ~320 MiB (fits Tier 1 + Tier 2 + active maps)
+  const PK3_MEM_CAP_DESKTOP = 1792; // ~448 MiB (fits pinned Tier 1 + Tier 2 + several full maps)
   const PK3_MEM_CAP_CONSTRAINED = 384; // ~96 MiB safe budget for mobile / <=4 GiB devices
   const memCdCache = new Map();
   const memChunkCache = new Map();
-  const idbKnownChunkKeys = new Set();
+  const pinnedTier1Keys = new Set(); // Combat-critical Tier 1 chunks protected from map-chunk LRU eviction
+  const idbKnownChunkKeys = new Map(); // normKey -> raw IDB key (supports legacy mixed-case stored keys)
   const pk3CacheBudget = {
     memCapChunks: PK3_MEM_CAP_DESKTOP,
     mobileConstrained: false,
@@ -305,6 +306,7 @@
     tier2Total: 0,
     bytesFetched: 0,
     bytesSkippedCached: 0,
+    idbHydratedChunks: 0,
     spansCompleted: 0,
     syncRangeBefore: 0,
     syncRangeDuringPlay: 0,
@@ -345,12 +347,36 @@
     return k;
   }
 
+  function evictOneChunkFromMemCache() {
+    for (const key of memChunkCache.keys()) {
+      if (!pinnedTier1Keys.has(key)) {
+        memChunkCache.delete(key);
+        return true;
+      }
+    }
+    const oldestKey = memChunkCache.keys().next().value;
+    if (oldestKey === undefined) return false;
+    memChunkCache.delete(oldestKey);
+    pinnedTier1Keys.delete(oldestKey);
+    return true;
+  }
+
   function trimMemChunkCacheToCap() {
     const cap = Math.max(64, pk3CacheBudget.memCapChunks);
+    const maxPins = Math.max(0, cap - 96);
+    if (pinnedTier1Keys.size > maxPins) {
+      // On constrained/mobile budgets, keep earliest pinned (hot combat) keys and unpin excess
+      let keep = maxPins;
+      for (const k of pinnedTier1Keys) {
+        if (keep > 0) {
+          keep -= 1;
+        } else {
+          pinnedTier1Keys.delete(k);
+        }
+      }
+    }
     while (memChunkCache.size > cap) {
-      const oldestKey = memChunkCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      memChunkCache.delete(oldestKey);
+      if (!evictOneChunkFromMemCache()) break;
     }
   }
 
@@ -387,16 +413,26 @@
     return pk3CacheBudget;
   }
 
-  function lruPutChunkByKey(normKey, bytes) {
+  function pinChunkKey(normKey) {
+    if (!normKey) return;
+    const cap = Math.max(64, pk3CacheBudget.memCapChunks);
+    const maxPins = Math.max(0, cap - 96);
+    if (pinnedTier1Keys.has(normKey) || pinnedTier1Keys.size < maxPins) {
+      pinnedTier1Keys.add(normKey);
+    }
+  }
+
+  function lruPutChunkByKey(normKey, bytes, { pin = false } = {}) {
     if (!normKey || !bytes) return;
+    if (pin) {
+      pinChunkKey(normKey);
+    }
     if (memChunkCache.has(normKey)) {
       memChunkCache.delete(normKey);
     }
     const cap = Math.max(64, pk3CacheBudget.memCapChunks);
     while (memChunkCache.size >= cap) {
-      const oldestKey = memChunkCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      memChunkCache.delete(oldestKey);
+      if (!evictOneChunkFromMemCache()) break;
     }
     memChunkCache.set(normKey, bytes);
   }
@@ -457,36 +493,34 @@
     });
   }
 
+  function toUint8Bytes(val) {
+    if (val instanceof Uint8Array) return val;
+    if (val instanceof ArrayBuffer) return new Uint8Array(val);
+    if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+    return null;
+  }
+
   async function hydratePk3CacheFromIDB() {
     refreshPk3CacheBudget();
     const db = await openCacheDB();
     if (!db) return;
+    const cdKeys = [];
+    // Fast metadata-only key scan (~15-30 ms even with thousands of cached map chunks)
+    // so boot doesn't stall loading stale maps ahead of Tier 1 weapons/sounds/effects.
     await new Promise((resolve) => {
       try {
         const tx = db.transaction(IDB_STORE_CHUNKS, 'readonly');
         const store = tx.objectStore(IDB_STORE_CHUNKS);
-        const req = store.openCursor();
+        const req = typeof store.openKeyCursor === 'function' ? store.openKeyCursor() : store.openCursor();
         req.onsuccess = (ev) => {
           const cursor = ev.target.result;
           if (cursor) {
             const rawKey = String(cursor.key);
             const normKey = normalizeStoredPk3Key(rawKey);
-            const val = cursor.value;
-            let bytes = null;
-            if (val instanceof Uint8Array) {
-              bytes = val;
-            } else if (val instanceof ArrayBuffer) {
-              bytes = new Uint8Array(val);
-            }
-            if (bytes) {
-              if (normKey.startsWith('cd:')) {
-                memCdCache.set(normKey, bytes);
-              } else if (normKey.startsWith('ck:')) {
-                idbKnownChunkKeys.add(normKey);
-                if (memChunkCache.size < pk3CacheBudget.memCapChunks) {
-                  lruPutChunkByKey(normKey, bytes);
-                }
-              }
+            if (normKey.startsWith('cd:')) {
+              cdKeys.push([rawKey, normKey]);
+            } else if (normKey.startsWith('ck:')) {
+              idbKnownChunkKeys.set(normKey, rawKey);
             }
             cursor.continue();
           }
@@ -497,13 +531,90 @@
         resolve();
       }
     });
+
+    // Hydrate all small ZIP Central Directory headers immediately so WasmPK3 opens pk3s with 0 XHRs
+    if (cdKeys.length > 0) {
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction(IDB_STORE_CHUNKS, 'readonly');
+          const store = tx.objectStore(IDB_STORE_CHUNKS);
+          for (const [rawKey, normKey] of cdKeys) {
+            const gReq = store.get(rawKey);
+            gReq.onsuccess = () => {
+              const bytes = toUint8Bytes(gReq.result);
+              if (bytes) memCdCache.set(normKey, bytes);
+            };
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        } catch (_) {
+          resolve();
+        }
+      });
+    }
+  }
+
+  function loadChunksFromIDB(normKeys) {
+    if (!cacheDb || !Array.isArray(normKeys) || normKeys.length === 0) {
+      return Promise.resolve(new Map());
+    }
+    return new Promise((resolve) => {
+      const results = new Map();
+      try {
+        const tx = cacheDb.transaction(IDB_STORE_CHUNKS, 'readonly');
+        const store = tx.objectStore(IDB_STORE_CHUNKS);
+        for (const normKey of normKeys) {
+          const rawKey = idbKnownChunkKeys.get(normKey) || normKey;
+          const req = store.get(rawKey);
+          req.onsuccess = () => {
+            const bytes = toUint8Bytes(req.result);
+            if (bytes && bytes.length > 0) {
+              results.set(normKey, bytes);
+            }
+          };
+        }
+        tx.oncomplete = () => resolve(results);
+        tx.onerror = () => resolve(results);
+        tx.onabort = () => resolve(results);
+      } catch (_) {
+        resolve(results);
+      }
+    });
+  }
+
+  async function hydrateRemainingIdbChunks(signal, gen) {
+    if (!cacheDb || idbKnownChunkKeys.size === 0) return;
+    const cap = Math.max(64, pk3CacheBudget.memCapChunks);
+    if (memChunkCache.size >= cap) return;
+    const toLoad = [];
+    for (const normKey of idbKnownChunkKeys.keys()) {
+      if (memChunkCache.size + toLoad.length >= cap) break;
+      if (!memChunkCache.has(normKey)) {
+        toLoad.push(normKey);
+      }
+    }
+    // Load in 32-chunk batches (8 MiB each) so previously played maps also warm into RAM
+    for (let i = 0; i < toLoad.length; i += 32) {
+      if (signal && signal.aborted) return;
+      if (typeof gen === 'number' && gen !== prefetchState.runGen) return;
+      if (memChunkCache.size >= cap) return;
+      const batchKeys = toLoad.slice(i, i + 32);
+      const loaded = await loadChunksFromIDB(batchKeys);
+      for (const [k, bytes] of loaded.entries()) {
+        if (memChunkCache.size >= cap) break;
+        if (!memChunkCache.has(k)) {
+          lruPutChunkByKey(k, bytes, { pin: false });
+          prefetchState.idbHydratedChunks += 1;
+        }
+      }
+    }
   }
 
   function storeChunksInIDB(entries) {
     if (!entries || entries.length === 0) return Promise.resolve();
     for (const [key] of entries) {
       if (key && key.startsWith('ck:')) {
-        idbKnownChunkKeys.add(key);
+        idbKnownChunkKeys.set(key, key);
       }
     }
     if (!cacheDb) return Promise.resolve();
@@ -527,6 +638,22 @@
 
   function storeChunkInIDB(key, bytes) {
     return storeChunksInIDB([[key, bytes]]);
+  }
+
+  const pendingIdbWrites = new Set();
+
+  function enqueueIdbStore(entries) {
+    if (!entries || entries.length === 0) return Promise.resolve();
+    const p = storeChunksInIDB(entries);
+    pendingIdbWrites.add(p);
+    p.finally(() => pendingIdbWrites.delete(p));
+    return p;
+  }
+
+  async function flushPendingIdbWrites() {
+    while (pendingIdbWrites.size > 0) {
+      await Promise.all(Array.from(pendingIdbWrites));
+    }
   }
 
   function findManifestPk3Size(name) {
@@ -620,6 +747,9 @@
       syncRangeTotal: (window.Module && Number(window.Module._pk3RangeRequests)) || 0,
       syncBytesTotal: (window.Module && Number(window.Module._pk3BytesTransferred)) || 0,
       memChunks: memChunkCache.size,
+      pinnedTier1Chunks: pinnedTier1Keys.size,
+      idbKnownChunks: idbKnownChunkKeys.size,
+      idbHydratedChunks: prefetchState.idbHydratedChunks,
       memCapChunks: pk3CacheBudget.memCapChunks,
       mobileConstrained: pk3CacheBudget.mobileConstrained,
     };
@@ -713,34 +843,66 @@
   }
 
   async function fetchAndCachePrefetchSpan(span, tierNum, gen, signal) {
-    if (!span || !span.pk3) return;
+    if (!span || !span.pk3) return false;
+    const isTier1 = tierNum === 1;
     const sC = Number(span.startChunk);
     const eC = Number(span.endChunk);
     const spanEndByte = Number(span.endByte);
 
-    // Split span around chunks already present in memory or IndexedDB
-    const missingRanges = [];
-    let curStart = -1;
-    let curEnd = -1;
+    // 1. Classify chunks: in-RAM (pin if Tier 1) vs in-IDB (hydrate to RAM) vs missing (HTTP Range)
+    const idbToHydrate = []; // [chunkIdx, normKey]
+    const missingSet = new Set();
     let skippedChunks = 0;
     let skippedBytes = 0;
 
+    const countCachedChunk = (c) => {
+      const cStartB = c * PK3_CHUNK_SIZE;
+      const cEndB = Math.min(spanEndByte, (c + 1) * PK3_CHUNK_SIZE - 1);
+      skippedChunks += 1;
+      skippedBytes += Math.max(0, cEndB - cStartB + 1);
+    };
+
     for (let c = sC; c <= eC; c++) {
       const key = makeChunkKey(span.pk3, c);
-      const isCached = lruHasChunk(span.pk3, c) || idbKnownChunkKeys.has(key);
-      if (isCached) {
-        if (curStart !== -1) {
-          missingRanges.push([curStart, curEnd]);
-          curStart = -1;
-          curEnd = -1;
-        }
-        const cStartB = c * PK3_CHUNK_SIZE;
-        const cEndB = Math.min(spanEndByte, (c + 1) * PK3_CHUNK_SIZE - 1);
-        skippedChunks += 1;
-        skippedBytes += Math.max(0, cEndB - cStartB + 1);
+      if (lruHasChunk(span.pk3, c)) {
+        if (isTier1) pinChunkKey(key);
+        countCachedChunk(c);
+      } else if (idbKnownChunkKeys.has(key)) {
+        idbToHydrate.push([c, key]);
       } else {
+        missingSet.add(c);
+      }
+    }
+
+    // 2. Hydrate IDB-resident chunks directly into memChunkCache (0 network bytes)
+    if (idbToHydrate.length > 0) {
+      const loaded = await loadChunksFromIDB(idbToHydrate.map(([, key]) => key));
+      if (signal.aborted || gen !== prefetchState.runGen) return false;
+      for (const [c, key] of idbToHydrate) {
+        const bytes = loaded.get(key);
+        if (bytes && bytes.length > 0) {
+          lruPutChunkByKey(key, bytes, { pin: isTier1 });
+          prefetchState.idbHydratedChunks += 1;
+          countCachedChunk(c);
+        } else {
+          idbKnownChunkKeys.delete(key);
+          missingSet.add(c);
+        }
+      }
+    }
+
+    // 3. Coalesce truly missing chunks into contiguous HTTP Range sub-spans
+    const missingRanges = [];
+    let curStart = -1;
+    let curEnd = -1;
+    for (let c = sC; c <= eC; c++) {
+      if (missingSet.has(c)) {
         if (curStart === -1) curStart = c;
         curEnd = c;
+      } else if (curStart !== -1) {
+        missingRanges.push([curStart, curEnd]);
+        curStart = -1;
+        curEnd = -1;
       }
     }
     if (curStart !== -1) {
@@ -749,24 +911,26 @@
 
     if (skippedChunks > 0) {
       prefetchState.bytesSkippedCached += skippedBytes;
-      if (tierNum === 1) prefetchState.tier1Done += skippedChunks;
+      if (isTier1) prefetchState.tier1Done += skippedChunks;
       else prefetchState.tier2Done += skippedChunks;
     }
 
     if (missingRanges.length === 0) {
       prefetchState.spansCompleted += 1;
       updatePrefetchStatusUI();
-      return;
+      return false;
     }
 
     const encodedPk3 = encodeURIComponent(span.pk3);
+    let didNetworkFetch = false;
     for (const [subStart, subEnd] of missingRanges) {
-      if (signal.aborted || gen !== prefetchState.runGen) return;
-      await waitWhileDocumentHidden(signal, tierNum === 1 ? 'tier1' : 'tier2');
-      if (signal.aborted || gen !== prefetchState.runGen) return;
+      if (signal.aborted || gen !== prefetchState.runGen) return didNetworkFetch;
+      await waitWhileDocumentHidden(signal, isTier1 ? 'tier1' : 'tier2');
+      if (signal.aborted || gen !== prefetchState.runGen) return didNetworkFetch;
 
       const reqStart = subStart * PK3_CHUNK_SIZE;
       const reqEnd = Math.min(spanEndByte, (subEnd + 1) * PK3_CHUNK_SIZE - 1);
+      didNetworkFetch = true;
       const resp = await fetch(`/base/${encodedPk3}`, {
         headers: { Range: `bytes=${reqStart}-${reqEnd}` },
         signal,
@@ -775,7 +939,7 @@
         throw new Error(`HTTP ${resp.status} for ${span.pk3} (${reqStart}-${reqEnd})`);
       }
       const arrBuf = await resp.arrayBuffer();
-      if (signal.aborted || gen !== prefetchState.runGen) return;
+      if (signal.aborted || gen !== prefetchState.runGen) return didNetworkFetch;
 
       const raw = new Uint8Array(arrBuf);
       const batch = [];
@@ -786,20 +950,24 @@
         const endOff = Math.min(off + PK3_CHUNK_SIZE, raw.length);
         const slice = raw.slice(off, endOff);
         const key = makeChunkKey(span.pk3, c);
-        lruPutChunkByKey(key, slice);
+        lruPutChunkByKey(key, slice, { pin: isTier1 });
         batch.push([key, slice]);
         chunksStored += 1;
       }
-      await storeChunksInIDB(batch);
+      enqueueIdbStore(batch);
+      if (pendingIdbWrites.size >= 6) {
+        await Promise.race(Array.from(pendingIdbWrites));
+      }
 
       prefetchState.bytesFetched += raw.byteLength;
-      if (tierNum === 1) prefetchState.tier1Done += chunksStored;
+      if (isTier1) prefetchState.tier1Done += chunksStored;
       else prefetchState.tier2Done += chunksStored;
       updatePrefetchStatusUI();
     }
 
     prefetchState.spansCompleted += 1;
     updatePrefetchStatusUI();
+    return didNetworkFetch;
   }
 
   async function runPrefetchTier(spans, tierNum, baseConcurrency, gen, signal) {
@@ -814,9 +982,12 @@
         await waitWhileDocumentHidden(signal, tierStateName);
         if (signal.aborted || gen !== prefetchState.runGen) return;
 
-        // While actively connected in-game, throttle to concurrency=1 to protect ping & frame pacing
-        if (state.net && state.net.ready && activeCount >= 1) {
-          await sleepAbortable(40, signal);
+        // While actively connected in-game, throttle background fetches to protect ping & frame pacing,
+        // while keeping Tier 1 combat assets moving fast enough for cold-start joins.
+        const inGame = Boolean(state.net && state.net.ready);
+        const maxInGameConcurrency = tierNum === 1 ? 2 : 1;
+        if (inGame && activeCount >= maxInGameConcurrency) {
+          await sleepAbortable(tierNum === 1 ? 15 : 40, signal);
           continue;
         }
 
@@ -824,8 +995,9 @@
         if (idx >= spans.length) return;
 
         activeCount += 1;
+        let didNetworkFetch = false;
         try {
-          await fetchAndCachePrefetchSpan(spans[idx], tierNum, gen, signal);
+          didNetworkFetch = await fetchAndCachePrefetchSpan(spans[idx], tierNum, gen, signal);
         } catch (err) {
           if (signal.aborted || gen !== prefetchState.runGen) return;
           // Non-fatal: continue remaining spans even if one span hits a transient network error
@@ -834,8 +1006,8 @@
           activeCount -= 1;
         }
 
-        if (state.net && state.net.ready && !signal.aborted) {
-          await sleepAbortable(40, signal);
+        if (didNetworkFetch && state.net && state.net.ready && !signal.aborted) {
+          await sleepAbortable(tierNum === 1 ? 15 : 40, signal);
         }
       }
     }
@@ -850,7 +1022,11 @@
 
   async function startMpAssetPrefetch({ useNewmod = state.useNewmod } = {}) {
     refreshPk3CacheBudget();
+    const prevMod = prefetchState.mod;
     const modLabel = useNewmod ? 'newmod' : 'vanilla';
+    if (prevMod && prevMod !== modLabel) {
+      pinnedTier1Keys.clear();
+    }
     prefetchState.mod = modLabel;
 
     if (!state.prefetchEnabled) {
@@ -875,6 +1051,7 @@
     prefetchState.tier2Total = 0;
     prefetchState.bytesFetched = 0;
     prefetchState.bytesSkippedCached = 0;
+    prefetchState.idbHydratedChunks = 0;
     prefetchState.spansCompleted = 0;
     prefetchState.error = '';
     updatePrefetchStatusUI();
@@ -896,7 +1073,7 @@
       prefetchState.tier1Total = Number((data.tier1 && data.tier1.totalChunks) || 0);
       prefetchState.tier2Total = Number((data.tier2 && data.tier2.totalChunks) || 0);
 
-      // Tier 1: Core MP sounds, weapons, humanoid & default models (+ NewMod assets)
+      // Tier 1: Combat-first MP weapons, sounds, effects, decals, core models (+ NewMod assets), pinned in RAM
       prefetchState.state = 'tier1';
       updatePrefetchStatusUI();
       await runPrefetchTier(t1Spans, 1, 4, gen, signal);
@@ -911,15 +1088,21 @@
         if (signal.aborted || gen !== prefetchState.runGen) return;
       }
 
+      await flushPendingIdbWrites();
+      if (signal.aborted || gen !== prefetchState.runGen) return;
+
       prefetchState.state = 'done';
       updatePrefetchStatusUI();
       const fetchedMb = (prefetchState.bytesFetched / 1048576).toFixed(1);
       const cachedMb = (prefetchState.bytesSkippedCached / 1048576).toFixed(1);
       appendConsole(
-        `[Prefetch] Ready (${modLabel}): T1=${prefetchState.tier1Done}/${prefetchState.tier1Total}, ` +
+        `[Prefetch] Ready (${modLabel}): T1=${prefetchState.tier1Done}/${prefetchState.tier1Total} (pinned=${pinnedTier1Keys.size}), ` +
           `T2=${prefetchState.tier2Done}/${prefetchState.tier2Total}, fetched=${fetchedMb} MiB, cached=${cachedMb} MiB, ` +
-          `mem=${memChunkCache.size}/${pk3CacheBudget.memCapChunks} chunks`
+          `hydrated=${prefetchState.idbHydratedChunks}, mem=${memChunkCache.size}/${pk3CacheBudget.memCapChunks} chunks`
       );
+
+      // Warm any remaining cached map chunks from IndexedDB into leftover RAM slots in the background
+      hydrateRemainingIdbChunks(signal, gen);
     } catch (err) {
       if (signal.aborted || gen !== prefetchState.runGen) return;
       prefetchState.error = String(err && err.message ? err.message : err);
@@ -8850,6 +9033,7 @@
     } else {
       prefetchState.mod = useNewmod ? 'newmod' : 'vanilla';
       stopMpAssetPrefetch('disabled');
+      hydrateRemainingIdbChunks();
     }
 
     const canvas = document.getElementById('canvas');

@@ -437,33 +437,50 @@ WASM_PK3_CHUNK_SIZE = 262144
 MP_PREFETCH_MAX_SPAN_CHUNKS = 8
 MP_PREFETCH_CORE_MODELS = frozenset({"kyle", "luke", "reborn", "stormtrooper", "jedi_hm", "jedi_hf"})
 MP_PREFETCH_EXCLUDED_PREFIXES = ("video/", "music/", "maps/", "sound/chr_")
-MP_PREFETCH_TIER1_ASSETS0_PREFIXES = (
+MP_PREFETCH_TIER1_HOT_ASSETS0_PREFIXES = (
     "sound/weapons/",
-    "sound/movers/",
     "sound/effects/",
+    "sound/items/",
     "sound/player/",
     "sound/interface/",
     "sound/teamplay/",
     "sound/misc/",
-    "sound/items/",
+    "sound/vehicles/weapons/",
+    "sound/ambience/spark",
+    "sound/ambience/artus/dirt",
+)
+MP_PREFETCH_TIER1_ASSETS0_PREFIXES = MP_PREFETCH_TIER1_HOT_ASSETS0_PREFIXES + (
+    "sound/movers/",
     "sound/chars/turret/",
     "sound/chars/seeker/misc/",
+    "strings/english/",
 )
-MP_PREFETCH_TIER1_ASSETS1_PREFIXES = (
+MP_PREFETCH_TIER1_HOT_ASSETS1_PREFIXES = (
     "models/weapons2/",
     "models/items/",
     "models/flags/",
-    "models/players/_humanoid/",
+    "models/map_objects/mp/",
+    "effects/",
+    "shaders/",
+    "ext_data/",
+    "textures/decals/",
+    "textures/flares/",
     "gfx/effects/",
+    "gfx/exp/",
+    "gfx/damage/",
+    "gfx/decals/",
+    "gfx/chunks/",
+    "gfx/colors/",
+    "gfx/sprites/",
     "gfx/2d/",
     "gfx/hud/",
     "gfx/mp/",
     "gfx/misc/",
-    "gfx/exp/",
-    "gfx/damage/",
-    "effects/",
-    "ext_data/",
-    "shaders/",
+    "gfx/interface/",
+    "gfx/mp_automap/",
+)
+MP_PREFETCH_TIER1_ASSETS1_PREFIXES = MP_PREFETCH_TIER1_HOT_ASSETS1_PREFIXES + (
+    "models/players/_humanoid/",
 )
 MP_PREFETCH_TIER1_PATCH_PREFIXES = (
     "configs/",
@@ -476,14 +493,33 @@ MP_PREFETCH_TIER1_PATCH_PREFIXES = (
     "models/weapons2/",
     "models/players/",
 )
-MP_PREFETCH_TIER1_NEWMOD_PREFIXES = (
-    "sound/announcer/",
+MP_PREFETCH_TIER1_HOT_NEWMOD_PREFIXES = (
+    "effects/",
+    "shaders/",
     "sound/weapons/",
-    "sound/chars/",
-    "newmod_soundfixes/",
-    "models/players/",
+    "sound/newmod/",
+    "sound/interface/",
+    "sound/movers/",
+    "sound/frag/",
     "gfx/hud/",
+    "gfx/2d/",
+    "gfx/mp/",
+    "gfx/interface/",
+    "menu/medals/",
+    "fonts/",
+    "ui/",
+    "strings/english/",
+)
+MP_PREFETCH_TIER1_NEWMOD_PREFIXES = MP_PREFETCH_TIER1_HOT_NEWMOD_PREFIXES + (
+    "sound/announcer/",
+    "sound/chars/",
+    "sound/vchat/",
+    "newmod_soundfixes/",
+    "newmod_assets_misc/",
+    "models/players/",
     "gfx/newmod/",
+    "gfx/menus/",
+    "menu/",
 )
 
 
@@ -628,7 +664,8 @@ def build_mp_prefetch_ranges(resolved_pk3s: List[Tuple[str, str, int, int]], ena
         if v:
             all_mp_voice_dirs.add(v)
 
-    # Pass 2: Classify matched ZIP entries into Tier 1 and Tier 2 chunk sets
+    # Pass 2: Classify matched ZIP entries into Tier 1 (hot combat first, then core) and Tier 2 chunk sets
+    tier1_hot_chunks: Dict[str, set] = {name: set() for name, _, _, _ in resolved_pk3s}
     tier1_chunks: Dict[str, set] = {name: set() for name, _, _, _ in resolved_pk3s}
     tier2_chunks: Dict[str, set] = {name: set() for name, _, _, _ in resolved_pk3s}
 
@@ -646,7 +683,11 @@ def build_mp_prefetch_ranges(resolved_pk3s: List[Tuple[str, str, int, int]], ena
                         continue
 
                     if name_l == "assets0.pk3":
-                        if fn.startswith(MP_PREFETCH_TIER1_ASSETS0_PREFIXES):
+                        if fn.startswith(MP_PREFETCH_TIER1_HOT_ASSETS0_PREFIXES):
+                            chs = _zip_entry_chunk_range(info, pk3_size)
+                            tier1_hot_chunks[name].update(chs)
+                            tier1_chunks[name].update(chs)
+                        elif fn.startswith(MP_PREFETCH_TIER1_ASSETS0_PREFIXES):
                             tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
                         elif fn.startswith("sound/chars/"):
                             parts = fn.split("/")
@@ -659,7 +700,11 @@ def build_mp_prefetch_ranges(resolved_pk3s: List[Tuple[str, str, int, int]], ena
                                 elif vdir in all_mp_voice_dirs:
                                     tier2_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
                     elif name_l == "assets1.pk3":
-                        if fn.startswith(MP_PREFETCH_TIER1_ASSETS1_PREFIXES):
+                        if fn.startswith(MP_PREFETCH_TIER1_HOT_ASSETS1_PREFIXES):
+                            chs = _zip_entry_chunk_range(info, pk3_size)
+                            tier1_hot_chunks[name].update(chs)
+                            tier1_chunks[name].update(chs)
+                        elif fn.startswith(MP_PREFETCH_TIER1_ASSETS1_PREFIXES):
                             tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
                         elif fn.startswith("models/players/"):
                             parts = fn.split("/")
@@ -675,14 +720,23 @@ def build_mp_prefetch_ranges(resolved_pk3s: List[Tuple[str, str, int, int]], ena
                         if fn.endswith(".dll"):
                             continue
                         if fn.startswith(MP_PREFETCH_TIER1_PATCH_PREFIXES):
-                            tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
+                            chs = _zip_entry_chunk_range(info, pk3_size)
+                            tier1_hot_chunks[name].update(chs)
+                            tier1_chunks[name].update(chs)
                     elif name_l == "assetsnewmod.pk3" and enable_newmod:
-                        if fn.startswith(MP_PREFETCH_TIER1_NEWMOD_PREFIXES):
+                        if fn.startswith(MP_PREFETCH_TIER1_HOT_NEWMOD_PREFIXES):
+                            chs = _zip_entry_chunk_range(info, pk3_size)
+                            tier1_hot_chunks[name].update(chs)
+                            tier1_chunks[name].update(chs)
+                        elif fn.startswith(MP_PREFETCH_TIER1_NEWMOD_PREFIXES):
                             tier1_chunks[name].update(_zip_entry_chunk_range(info, pk3_size))
         except Exception:
             pass
 
-    # Strictly disjoint tiers: Tier 2 never repeats any chunk already in Tier 1
+    # Strictly disjoint sets: Tier 1 rest excludes Tier 1 hot; Tier 2 excludes all of Tier 1
+    tier1_rest_chunks: Dict[str, set] = {}
+    for name in tier1_chunks:
+        tier1_rest_chunks[name] = tier1_chunks[name] - tier1_hot_chunks[name]
     for name in tier2_chunks:
         tier2_chunks[name] -= tier1_chunks[name]
 
@@ -693,11 +747,19 @@ def build_mp_prefetch_ranges(resolved_pk3s: List[Tuple[str, str, int, int]], ena
     t2_bytes = 0
     t2_total_chunks = 0
 
+    # Emit combat-critical Tier 1 spans FIRST (weapons, sounds, effects, decals, flares, NewMod combat)
+    # so cold-start players who join immediately get zero weapon/firing hitching first.
     for name, _, pk3_size, _ in resolved_pk3s:
-        s1, b1, c1 = _coalesce_chunk_spans(name, pk3_size, tier1_chunks[name])
-        t1_spans.extend(s1)
-        t1_bytes += b1
-        t1_total_chunks += c1
+        s1h, b1h, c1h = _coalesce_chunk_spans(name, pk3_size, tier1_hot_chunks[name])
+        t1_spans.extend(s1h)
+        t1_bytes += b1h
+        t1_total_chunks += c1h
+
+    for name, _, pk3_size, _ in resolved_pk3s:
+        s1r, b1r, c1r = _coalesce_chunk_spans(name, pk3_size, tier1_rest_chunks[name])
+        t1_spans.extend(s1r)
+        t1_bytes += b1r
+        t1_total_chunks += c1r
 
         s2, b2, c2 = _coalesce_chunk_spans(name, pk3_size, tier2_chunks[name])
         t2_spans.extend(s2)
