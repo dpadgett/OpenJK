@@ -2182,7 +2182,9 @@
     return { host, port, ipTuple, canonical: `${host}:${port}` };
   }
 
-  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-3';
+  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-4';
+  const WT_CONNECT_TIMEOUT_MS = 12000;
+  const WT_PROBE_TIMEOUT_MS = 8000;
   const WT_REDIAL_BACKOFF_MS = [80, 100, 150, 250, 400, 600, 800, 1000, 1250, 1500, 1500, 2000];
   const WT_REDIAL_CONNECT_TIMEOUT_MS = [1200, 1800, 3000];
   const WT_REDIAL_MAX_WINDOW_MS = 15000;
@@ -2209,17 +2211,43 @@
     }
   }
 
+  function openDatagramWriter(tr) {
+    const dg = tr && tr.datagrams;
+    if (!dg) {
+      throw new Error('WebTransport datagrams interface unavailable');
+    }
+    const writable =
+      typeof dg.createWritable === 'function' ? dg.createWritable() : dg.writable;
+    if (!writable || typeof writable.getWriter !== 'function') {
+      throw new Error('WebTransport datagram writable stream unavailable');
+    }
+    return writable.getWriter();
+  }
+
   function applyDatagramTuning(tr) {
     let hwmApplied = false;
     const dg = tr && tr.datagrams;
     if (!dg) return false;
-    try {
-      dg.outgoingHighWaterMark = 32;
-      hwmApplied = true;
-    } catch (_) {}
-    try {
-      dg.incomingHighWaterMark = 32;
-    } catch (_) {}
+    if ('outgoingMaxBufferedDatagrams' in dg) {
+      try {
+        dg.outgoingMaxBufferedDatagrams = 32;
+        hwmApplied = true;
+      } catch (_) {}
+    } else {
+      try {
+        dg.outgoingHighWaterMark = 32;
+        hwmApplied = true;
+      } catch (_) {}
+    }
+    if ('incomingMaxBufferedDatagrams' in dg) {
+      try {
+        dg.incomingMaxBufferedDatagrams = 32;
+      } catch (_) {}
+    } else {
+      try {
+        dg.incomingHighWaterMark = 32;
+      } catch (_) {}
+    }
     try {
       dg.outgoingMaxAge = 100;
     } catch (_) {}
@@ -3228,7 +3256,22 @@
     const params = new URLSearchParams();
     params.set('url', wtUrl);
     if (refresh) params.set('refresh', '1');
-    const resp = await fetch(`/api/wt-probe?${params.toString()}`, { cache: 'no-store' });
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = ac ? setTimeout(() => ac.abort(), WT_PROBE_TIMEOUT_MS) : null;
+    let resp;
+    try {
+      resp = await fetch(`/api/wt-probe?${params.toString()}`, {
+        cache: 'no-store',
+        signal: ac ? ac.signal : undefined,
+      });
+    } catch (err) {
+      if (ac && ac.signal.aborted) {
+        throw new Error(`Certificate probe timed out after ${WT_PROBE_TIMEOUT_MS}ms`);
+      }
+      throw err;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
     let data = null;
     try {
       data = await resp.json();
@@ -3505,15 +3548,27 @@
       throw new Error('WebTransport session superseded');
     }
 
-    readySettled = true;
-    const hwmApplied = applyDatagramTuning(tr);
-    const maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
-    state.net.maxDatagramSize = maxDgram;
-    state.net.hwmApplied = hwmApplied;
-    state.net.writer = tr.datagrams.writable.getWriter();
-
-    readDatagramsLoop(tr, ipTuple, port);
-    readIncomingUniStreamsLoop(tr, ipTuple, port);
+    let hwmApplied = false;
+    let maxDgram = 1150;
+    try {
+      hwmApplied = applyDatagramTuning(tr);
+      maxDgram = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
+      state.net.maxDatagramSize = maxDgram;
+      state.net.hwmApplied = hwmApplied;
+      state.net.writer = openDatagramWriter(tr);
+      readySettled = true;
+      readDatagramsLoop(tr, ipTuple, port);
+      readIncomingUniStreamsLoop(tr, ipTuple, port);
+    } catch (err) {
+      if (state.net.transport === tr) {
+        state.net.transport = null;
+        state.net.writer = null;
+      }
+      try {
+        tr.close();
+      } catch (_) {}
+      throw err;
+    }
 
     return {
       handle: tr,
@@ -3806,7 +3861,7 @@
         manualHash,
         parsed,
         plan.viaProxy,
-        hasFallback ? 3500 : 0
+        hasFallback ? 3500 : WT_CONNECT_TIMEOUT_MS
       );
     } catch (primaryErr) {
       if (!hasFallback) {
@@ -3829,7 +3884,7 @@
           manualHash,
           parsed,
           plan.viaProxy,
-          0
+          WT_CONNECT_TIMEOUT_MS
         );
       } catch (fallbackErr) {
         state.net.connecting = false;
@@ -6181,7 +6236,7 @@
   }
 
   // --- Browser-Side Direct WebTransport Ping Measurement ---
-  const WT_PING_WORKER_URL = '/wt_ping_worker.js?v=live-ping-1';
+  const WT_PING_WORKER_URL = '/wt_ping_worker.js?v=live-ping-2';
   const CLIENT_PING_TTL_MS = 30000;
   const CLIENT_PING_TIMEOUT_MS = 2500;
   const CLIENT_PING_DIRECT_CONCURRENCY = 4;
@@ -6545,7 +6600,7 @@
       }
 
       reader = tr.datagrams.readable.getReader();
-      writer = tr.datagrams.writable.getWriter();
+      writer = openDatagramWriter(tr);
 
       const samples = [];
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -8039,7 +8094,10 @@
     exitPointerLockSafe();
     callWasm('JK_ClearKeyStates', null, [], []);
     const errEl = document.getElementById('connect-error');
-    if (errEl) errEl.textContent = state.net.lastError || '';
+    if (errEl) {
+      errEl.classList.remove('is-status');
+      errEl.textContent = state.net.lastError || '';
+    }
     suppressActiveToastsForModal();
     dlg.showModal();
     updateOrientationUI();
@@ -8905,6 +8963,7 @@
         }
         if (state.selectedClientMod !== state.clientMod) {
           if (errEl) {
+            errEl.classList.add('is-status');
             errEl.textContent = `Switching to ${getClientModDisplayName(state.selectedClientMod)} and connecting…`;
           }
           const connectBtnEl = document.getElementById('btn-connect');
@@ -8918,7 +8977,10 @@
           return;
         }
 
-        if (errEl) errEl.textContent = 'Connecting to server…';
+        if (errEl) {
+          errEl.classList.add('is-status');
+          errEl.textContent = 'Connecting to server…';
+        }
         const connectBtnEl = document.getElementById('btn-connect');
         if (connectBtnEl) connectBtnEl.disabled = true;
 
@@ -8927,7 +8989,10 @@
 
         try {
           await connectToServer({ wtUrl, serverAddr, certHashBase64, playerName, password });
-          if (errEl) errEl.textContent = '';
+          if (errEl) {
+            errEl.classList.remove('is-status');
+            errEl.textContent = '';
+          }
           dlg.close('connect');
           if (state.mobileMode) {
             tryLockLandscapeFullscreen();
@@ -8937,7 +9002,10 @@
         } catch (err) {
           const msg = String(err && err.message ? err.message : err);
           state.net.lastError = msg;
-          if (errEl) errEl.textContent = `Connection failed: ${msg}`;
+          if (errEl) {
+            errEl.classList.remove('is-status');
+            errEl.textContent = `Connection failed: ${msg}`;
+          }
         } finally {
           if (connectBtnEl) connectBtnEl.disabled = false;
         }

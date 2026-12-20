@@ -134,6 +134,19 @@ function abortAll(nextGen) {
   activeTransports.clear();
 }
 
+function openDatagramWriter(tr) {
+  const dg = tr && tr.datagrams;
+  if (!dg) {
+    throw new Error('WebTransport datagrams interface unavailable');
+  }
+  const writable =
+    typeof dg.createWritable === 'function' ? dg.createWritable() : dg.writable;
+  if (!writable || typeof writable.getWriter !== 'function') {
+    throw new Error('WebTransport datagram writable stream unavailable');
+  }
+  return writable.getWriter();
+}
+
 async function runPing(reqId, gen, wtUrl, hashBytesBuf, timeoutMs) {
   if (gen < currentGen) {
     self.postMessage({ type: 'pingResult', reqId, gen, aborted: true, ok: false, handshakeFailed: false, rtt: null });
@@ -148,6 +161,7 @@ async function runPing(reqId, gen, wtUrl, hashBytesBuf, timeoutMs) {
   let tr = null;
   let reader = null;
   let writer = null;
+  let readyCompleted = false;
   try {
     const wtOptions = {};
     if (hashBytesBuf && hashBytesBuf.byteLength === 32) {
@@ -173,6 +187,7 @@ async function runPing(reqId, gen, wtUrl, hashBytesBuf, timeoutMs) {
       self.postMessage({ type: 'pingResult', reqId, gen, aborted, ok: false, handshakeFailed: !aborted, rtt: null });
       return;
     }
+    readyCompleted = true;
 
     if (gen < currentGen) {
       self.postMessage({ type: 'pingResult', reqId, gen, aborted: true, ok: false, handshakeFailed: false, rtt: null });
@@ -180,7 +195,7 @@ async function runPing(reqId, gen, wtUrl, hashBytesBuf, timeoutMs) {
     }
 
     reader = tr.datagrams.readable.getReader();
-    writer = tr.datagrams.writable.getWriter();
+    writer = openDatagramWriter(tr);
 
     const samples = [];
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -256,7 +271,15 @@ async function runPing(reqId, gen, wtUrl, hashBytesBuf, timeoutMs) {
     }
   } catch (_) {
     const aborted = gen < currentGen;
-    self.postMessage({ type: 'pingResult', reqId, gen, aborted, ok: false, handshakeFailed: !aborted, rtt: null });
+    self.postMessage({
+      type: 'pingResult',
+      reqId,
+      gen,
+      aborted,
+      ok: false,
+      handshakeFailed: !aborted && !readyCompleted,
+      rtt: null,
+    });
   } finally {
     if (reader) {
       try {

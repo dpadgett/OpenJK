@@ -70,28 +70,60 @@ function closeCurrent(expectedId) {
   }
 }
 
+function openDatagramWriter(tr) {
+  const dg = tr && tr.datagrams;
+  if (!dg) {
+    throw new Error('WebTransport datagrams interface unavailable');
+  }
+  const writable =
+    typeof dg.createWritable === 'function' ? dg.createWritable() : dg.writable;
+  if (!writable || typeof writable.getWriter !== 'function') {
+    throw new Error('WebTransport datagram writable stream unavailable');
+  }
+  return writable.getWriter();
+}
+
 function tuneDatagrams(tr) {
   let hwmApplied = false;
   const dg = tr && tr.datagrams;
   if (!dg) return false;
-  try {
-    dg.outgoingHighWaterMark = 32;
-    hwmApplied = true;
-  } catch (_) {}
-  try {
-    dg.incomingHighWaterMark = 32;
-  } catch (_) {}
+  if ('outgoingMaxBufferedDatagrams' in dg) {
+    try {
+      dg.outgoingMaxBufferedDatagrams = 32;
+      hwmApplied = true;
+    } catch (_) {}
+  } else {
+    try {
+      dg.outgoingHighWaterMark = 32;
+      hwmApplied = true;
+    } catch (_) {}
+  }
+  if ('incomingMaxBufferedDatagrams' in dg) {
+    try {
+      dg.incomingMaxBufferedDatagrams = 32;
+    } catch (_) {}
+  } else {
+    try {
+      dg.incomingHighWaterMark = 32;
+    } catch (_) {}
+  }
   applyDatagramMaxAge(tr, bgKeepaliveEnabled);
   return hwmApplied;
 }
 
 function transferRxBytes(u8, sessionId, viaStream) {
   if (!u8 || u8.byteLength === 0 || sessionId !== activeId) return;
+  const view =
+    u8 instanceof Uint8Array
+      ? u8
+      : ArrayBuffer.isView(u8)
+        ? new Uint8Array(u8.buffer, u8.byteOffset, u8.byteLength)
+        : new Uint8Array(u8);
   let ab;
-  if (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) {
-    ab = u8.buffer;
+  if (view.byteOffset === 0 && view.byteLength === view.buffer.byteLength) {
+    ab = view.buffer;
   } else {
-    ab = u8.slice().buffer;
+    ab = view.slice().buffer;
   }
   self.postMessage(
     {
@@ -326,13 +358,30 @@ async function handleConnect(msg) {
     return;
   }
 
-  readySettled = true;
-  const hwmApplied = tuneDatagrams(tr);
-  activeMaxDatagramSize = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
-  activeWriter = tr.datagrams.writable.getWriter();
-
-  readDatagramsLoop(tr, sessionId);
-  readIncomingUniStreamsLoop(tr, sessionId);
+  let hwmApplied = false;
+  try {
+    hwmApplied = tuneDatagrams(tr);
+    activeMaxDatagramSize = (tr.datagrams && tr.datagrams.maxDatagramSize) || 1150;
+    activeWriter = openDatagramWriter(tr);
+    readySettled = true;
+    readDatagramsLoop(tr, sessionId);
+    readIncomingUniStreamsLoop(tr, sessionId);
+  } catch (err) {
+    if (activeTransport === tr && sessionId === activeId) {
+      activeTransport = null;
+      activeWriter = null;
+      try {
+        tr.close();
+      } catch (_) {}
+      self.postMessage({
+        type: 'error',
+        id: sessionId,
+        phase: 'connect',
+        message: String(err && err.message ? err.message : err),
+      });
+    }
+    return;
+  }
 
   self.postMessage({
     type: 'ready',
@@ -350,7 +399,17 @@ self.onmessage = function (ev) {
   } else if (msg.type === 'setBgKeepalive') {
     setBgKeepalive(msg.enabled, msg.intervalMs);
   } else if (msg.type === 'connect') {
-    handleConnect(msg);
+    handleConnect(msg).catch((err) => {
+      if (msg.id === activeId) {
+        closeCurrent(msg.id);
+        self.postMessage({
+          type: 'error',
+          id: msg.id,
+          phase: 'connect',
+          message: String(err && err.message ? err.message : err),
+        });
+      }
+    });
   } else if (msg.type === 'close') {
     closeCurrent(msg.id || 0);
   }
