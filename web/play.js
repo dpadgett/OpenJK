@@ -101,6 +101,24 @@
     audioContexts: [],
     consoleLines: [],
     pendingCommands: [],
+    joinUi: {
+      mode: 'boot', // 'boot' | 'joining' | 'mapchange' | 'hidden'
+      gen: 0,
+      startedAt: typeof performance !== 'undefined' ? performance.now() : Date.now(),
+      abortCtrl: null,
+      serverName: '',
+      serverAddr: '',
+      mapName: '',
+      step: 'transport', // 'transport' | 'mapcache' | 'handshake' | 'loading' | 'entering'
+      pct: 10,
+      statusText: 'Initializing…',
+      subdetail: '',
+      fastDlFile: '',
+      syncBytesAtStart: 0,
+      rafId: 0,
+      lastPollMs: 0,
+      lastElapsedText: '',
+    },
     demo: {
       sessionId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       active: null,
@@ -1120,12 +1138,29 @@
   window.__jkOnPk3DownloadStatus = function (phase, pk3Name, detail) {
     if (!pk3Name) return;
     if (phase === 'start') {
+      state.joinUi.fastDlFile = pk3Name;
+      if (state.joinUi.mode === 'joining' || state.joinUi.mode === 'mapchange') {
+        state.joinUi.step = 'loading';
+        state.joinUi.pct = Math.max(state.joinUi.pct || 0, 80);
+        state.joinUi.statusText = `Downloading ${pk3Name} from server FastDL…`;
+        renderJoinOverlay();
+      }
       appendConsole(`[FastDL] Downloading ${pk3Name}...`);
       showToast(`Downloading map ${pk3Name}...`, 'info', 2500);
     } else if (phase === 'done') {
+      if (state.joinUi.fastDlFile === pk3Name) {
+        state.joinUi.fastDlFile = '';
+      }
+      if (state.joinUi.mode === 'joining' || state.joinUi.mode === 'mapchange') {
+        state.joinUi.statusText = `Loaded ${pk3Name} — initializing map & shaders…`;
+        renderJoinOverlay();
+      }
       appendConsole(`[FastDL] Ready: ${pk3Name}${detail ? ` (${detail})` : ''}`);
       showToast(`Map ready: ${pk3Name}`, 'ok', 2200);
     } else if (phase === 'error') {
+      if (state.joinUi.fastDlFile === pk3Name) {
+        state.joinUi.fastDlFile = '';
+      }
       appendConsole(`[FastDL] Failed to fetch ${pk3Name}: ${detail || 'unavailable'}`);
     }
   };
@@ -3810,6 +3845,560 @@
     }
   }
 
+  const JOIN_STEP_ORDER = ['transport', 'mapcache', 'handshake', 'loading', 'entering'];
+
+  function waitNextPaint() {
+    return new Promise((resolve) => {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => setTimeout(resolve, 0));
+      } else {
+        setTimeout(resolve, 16);
+      }
+    });
+  }
+
+  function formatMbShort(bytes) {
+    const mb = Math.max(0, Number(bytes) || 0) / 1048576;
+    return mb >= 10 ? `${mb.toFixed(1)} MB` : `${mb.toFixed(2)} MB`;
+  }
+
+  function buildJoinSubdetail(st) {
+    const j = state.joinUi;
+    const parts = [];
+    if (j.subdetail) {
+      parts.push(j.subdetail);
+    } else if (j.mode === 'boot') {
+      if (prefetchState.tier1Total > 0) {
+        parts.push(`Core assets: ${prefetchState.tier1Done}/${prefetchState.tier1Total}`);
+      } else if (idbKnownChunkKeys.size > 0) {
+        parts.push(`Local cache: ${idbKnownChunkKeys.size} chunks`);
+      }
+    } else {
+      const modBytesNow = (window.Module && Number(window.Module._pk3BytesTransferred)) || 0;
+      const deltaBytes = Math.max(0, modBytesNow - (j.syncBytesAtStart || 0));
+      if (deltaBytes > 0) {
+        parts.push(`Streamed ${formatMbShort(deltaBytes)}`);
+      } else if (prefetchState.tier1Total > 0) {
+        parts.push(`Core assets: ${prefetchState.tier1Done}/${prefetchState.tier1Total}`);
+      }
+      if (state.net.packetsSent > 0 || state.net.packetsRecv > 0) {
+        parts.push(`WT TX:${state.net.packetsSent} RX:${state.net.packetsRecv}`);
+      }
+    }
+    if (j.mode !== 'boot' && state.pointerLocked) {
+      parts.push('Press Esc to unlock & cancel');
+    }
+    return parts.join(' · ');
+  }
+
+  function renderJoinOverlay(stOpt) {
+    const overlay = document.getElementById('join-overlay');
+    if (!overlay) return;
+    const j = state.joinUi;
+    const visible = j.mode !== 'hidden';
+    overlay.hidden = !visible;
+    if (!visible) return;
+
+    const titleEl = document.getElementById('join-overlay-title');
+    const subEl = document.getElementById('join-overlay-subtitle');
+    const modPill = document.getElementById('join-mod-pill');
+    const barEl = document.getElementById('join-progress-bar');
+    const statusEl = document.getElementById('join-status-text');
+    const pctEl = document.getElementById('join-pct-text');
+    const elapsedEl = document.getElementById('join-elapsed-text');
+    const stepsEl = document.getElementById('join-steps');
+    const subdetailEl = document.getElementById('join-subdetail');
+    const cancelBtn = document.getElementById('btn-join-cancel');
+
+    if (modPill) {
+      const activeMod = state.clientMod === CLIENT_MOD_OPENJK ? CLIENT_MOD_OPENJK : CLIENT_MOD_NEWMOD;
+      modPill.textContent = getClientModDisplayName(activeMod);
+      modPill.classList.toggle('is-openjk', activeMod === CLIENT_MOD_OPENJK);
+    }
+
+    if (titleEl) {
+      titleEl.textContent = '';
+      if (j.mode === 'boot') {
+        titleEl.textContent = `Loading ${getClientModDisplayName(state.clientMod)}`;
+      } else if (j.mode === 'mapchange') {
+        titleEl.textContent = j.mapName ? `Loading ${j.mapName}` : 'Loading Next Map';
+      } else if (j.serverName) {
+        appendJkaColoredText(titleEl, j.serverName);
+      } else if (j.serverAddr) {
+        titleEl.textContent = j.serverAddr;
+      } else {
+        titleEl.textContent = 'Joining Server';
+      }
+    }
+
+    if (subEl) {
+      if (j.mode === 'boot') {
+        subEl.textContent = 'Preparing WebAssembly engine & cached assets';
+      } else {
+        const subParts = [];
+        if (j.mapName) subParts.push(`Map: ${j.mapName}`);
+        if (j.serverAddr) subParts.push(j.serverAddr);
+        subEl.textContent = subParts.join(' · ') || 'Connecting via WebTransport…';
+      }
+    }
+
+    if (barEl) {
+      if (typeof j.pct === 'number' && Number.isFinite(j.pct)) {
+        const clamped = Math.max(0, Math.min(100, Math.round(j.pct)));
+        barEl.value = clamped;
+        if (pctEl) pctEl.textContent = `${clamped}%`;
+      } else {
+        barEl.removeAttribute('value');
+        if (pctEl) pctEl.textContent = '';
+      }
+    }
+
+    if (statusEl) {
+      statusEl.textContent = j.statusText || 'Loading…';
+    }
+
+    if (elapsedEl) {
+      const sec = Math.max(0, (performance.now() - j.startedAt) / 1000).toFixed(1);
+      const txt = `${sec}s`;
+      if (j.lastElapsedText !== txt) {
+        j.lastElapsedText = txt;
+        elapsedEl.textContent = txt;
+      }
+    }
+
+    if (stepsEl) {
+      const showSteps = j.mode === 'joining' || j.mode === 'mapchange';
+      stepsEl.hidden = !showSteps;
+      if (showSteps) {
+        const curIdx = JOIN_STEP_ORDER.indexOf(j.step);
+        for (const li of stepsEl.querySelectorAll('li[data-join-step]')) {
+          const stepId = li.getAttribute('data-join-step') || '';
+          const idx = JOIN_STEP_ORDER.indexOf(stepId);
+          li.classList.toggle('is-done', idx >= 0 && curIdx >= 0 && idx < curIdx);
+          li.classList.toggle('is-active', idx >= 0 && idx === curIdx);
+        }
+      }
+    }
+
+    if (subdetailEl) {
+      subdetailEl.textContent = buildJoinSubdetail(stOpt);
+    }
+
+    if (cancelBtn) {
+      cancelBtn.hidden = j.mode === 'boot';
+      cancelBtn.textContent = j.mode === 'mapchange' ? 'Disconnect' : 'Cancel';
+    }
+  }
+
+  function stopJoinOverlayLoop() {
+    if (state.joinUi.rafId) {
+      cancelAnimationFrame(state.joinUi.rafId);
+      state.joinUi.rafId = 0;
+    }
+  }
+
+  function syncJoinOverlayWithEngine(st) {
+    const j = state.joinUi;
+    if (!st || (j.mode !== 'joining' && j.mode !== 'mapchange')) return;
+
+    if (st.mapname && st.state >= 5) {
+      j.mapName = st.mapname;
+    }
+
+    // Only let engine states drive progress once transport + map pre-cache have handed off
+    // to JK_ConnectServer (or during mid-match map changes).
+    const engineDriven =
+      j.mode === 'mapchange' ||
+      j.step === 'handshake' ||
+      j.step === 'loading' ||
+      j.step === 'entering';
+    if (!engineDriven) {
+      renderJoinOverlay(st);
+      return;
+    }
+
+    if (st.state === 3) {
+      j.step = 'handshake';
+      j.pct = Math.max(j.pct || 0, 64);
+      const tries = st.connectPacketCount > 1 ? ` (attempt #${st.connectPacketCount})` : '';
+      j.statusText = `Connecting to server${tries}…`;
+      j.subdetail = '';
+    } else if (st.state === 4) {
+      j.step = 'handshake';
+      j.pct = Math.max(j.pct || 0, 70);
+      j.statusText = 'Authenticating server challenge…';
+      j.subdetail = '';
+    } else if (st.state === 5) {
+      j.step = 'loading';
+      j.pct = Math.max(j.pct || 0, 76);
+      j.statusText = j.mapName
+        ? `Connected — receiving gamestate & loading ${j.mapName}…`
+        : 'Connected — receiving gamestate & loading map…';
+      j.subdetail = '';
+    } else if (st.state === 6) {
+      j.step = 'loading';
+      j.pct = Math.max(j.pct || 0, j.fastDlFile ? 80 : 86);
+      j.statusText = j.fastDlFile
+        ? `Downloading ${j.fastDlFile} from server FastDL…`
+        : j.mapName
+          ? `Loading ${j.mapName}, textures & WebGL shaders…`
+          : 'Loading map, textures & WebGL shaders…';
+      j.subdetail = '';
+    } else if (st.state === 7) {
+      j.step = 'entering';
+      j.pct = Math.max(j.pct || 0, 94);
+      j.statusText = 'Entering match — waiting for first snapshot…';
+      j.subdetail = '';
+    } else if (st.state === 8 && (st.snapValid || st.frameCount > 0)) {
+      j.step = 'entering';
+      j.pct = 100;
+      j.statusText = 'In match!';
+      hideJoinOverlay();
+      updateResumeBanner(st);
+      return;
+    }
+
+    renderJoinOverlay(st);
+  }
+
+  function startJoinOverlayLoop() {
+    if (state.joinUi.rafId) return;
+    const tick = (now) => {
+      const j = state.joinUi;
+      if (j.mode === 'hidden') {
+        j.rafId = 0;
+        return;
+      }
+      const elapsedEl = document.getElementById('join-elapsed-text');
+      if (elapsedEl) {
+        const txt = `${Math.max(0, (now - j.startedAt) / 1000).toFixed(1)}s`;
+        if (j.lastElapsedText !== txt) {
+          j.lastElapsedText = txt;
+          elapsedEl.textContent = txt;
+        }
+      }
+      if ((j.mode === 'joining' || j.mode === 'mapchange') && state.engineReady) {
+        if (now - j.lastPollMs >= 60) {
+          j.lastPollMs = now;
+          const st = getLiveStatus();
+          syncJoinOverlayWithEngine(st);
+        }
+      }
+      if (state.joinUi.mode !== 'hidden') {
+        j.rafId = requestAnimationFrame(tick);
+      } else {
+        j.rafId = 0;
+      }
+    };
+    state.joinUi.rafId = requestAnimationFrame(tick);
+  }
+
+  function showBootProgress(pct, statusText, subdetail = '') {
+    const j = state.joinUi;
+    if (j.mode === 'joining' || j.mode === 'mapchange') return;
+    if (j.mode !== 'boot') {
+      j.mode = 'boot';
+      j.startedAt = performance.now();
+    }
+    j.pct = pct;
+    j.statusText = statusText;
+    j.subdetail = subdetail;
+    renderJoinOverlay();
+    startJoinOverlayLoop();
+  }
+
+  function beginJoinOverlay({ mode = 'joining', serverName = '', serverAddr = '', mapName = '', step = 'transport', pct = 6, statusText = 'Connecting…' } = {}) {
+    const j = state.joinUi;
+    j.mode = mode;
+    j.startedAt = performance.now();
+    j.lastPollMs = 0;
+    j.lastElapsedText = '';
+    j.serverName = serverName || '';
+    j.serverAddr = serverAddr || '';
+    j.mapName = mapName || '';
+    j.step = step;
+    j.pct = pct;
+    j.statusText = statusText;
+    j.subdetail = '';
+    j.fastDlFile = '';
+    j.syncBytesAtStart = (window.Module && Number(window.Module._pk3BytesTransferred)) || 0;
+    renderJoinOverlay();
+    startJoinOverlayLoop();
+    updateResumeBanner();
+  }
+
+  function updateJoinOverlay(patch) {
+    const j = state.joinUi;
+    if (j.mode === 'hidden') return;
+    if (patch && typeof patch === 'object') {
+      if (patch.step !== undefined) j.step = patch.step;
+      if (patch.pct !== undefined) j.pct = patch.pct;
+      if (patch.statusText !== undefined) j.statusText = patch.statusText;
+      if (patch.subdetail !== undefined) j.subdetail = patch.subdetail;
+      if (patch.mapName !== undefined) j.mapName = patch.mapName;
+      if (patch.serverName !== undefined) j.serverName = patch.serverName;
+      if (patch.serverAddr !== undefined) j.serverAddr = patch.serverAddr;
+    }
+    renderJoinOverlay();
+  }
+
+  function hideJoinOverlay() {
+    const j = state.joinUi;
+    j.mode = 'hidden';
+    j.fastDlFile = '';
+    j.subdetail = '';
+    stopJoinOverlayLoop();
+    const overlay = document.getElementById('join-overlay');
+    if (overlay) overlay.hidden = true;
+  }
+
+  async function cancelActiveJoin() {
+    const j = state.joinUi;
+    j.gen += 1;
+    if (j.abortCtrl) {
+      try {
+        j.abortCtrl.abort();
+      } catch (_) {}
+      j.abortCtrl = null;
+    }
+    hideJoinOverlay();
+    state.net.lastError = '';
+    try {
+      await disconnectFromServer();
+    } catch (_) {}
+    openConnectDialog();
+  }
+
+  async function prefetchMapBeforeJoin(mapName, signal, joinGen) {
+    const cleanMap = String(mapName || '').trim();
+    if (!cleanMap || (signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+
+    updateJoinOverlay({
+      step: 'mapcache',
+      pct: 22,
+      statusText: `Checking cache for ${cleanMap}…`,
+      subdetail: '',
+    });
+    await waitNextPaint();
+    if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+
+    const ac = typeof AbortController === 'function' ? new AbortController() : null;
+    const onParentAbort = () => {
+      if (ac) ac.abort();
+    };
+    if (signal && ac) signal.addEventListener('abort', onParentAbort, { once: true });
+    const metaTimer = ac ? setTimeout(() => ac.abort(), 2500) : null;
+
+    let data = null;
+    try {
+      const resp = await fetch(`/api/map-prefetch-ranges?map=${encodeURIComponent(cleanMap)}`, {
+        cache: 'no-store',
+        signal: ac ? ac.signal : signal,
+      });
+      if (resp.ok) {
+        data = await resp.json();
+      }
+    } catch (_) {
+      data = null;
+    } finally {
+      if (metaTimer !== null) clearTimeout(metaTimer);
+      if (signal && ac) signal.removeEventListener('abort', onParentAbort);
+    }
+
+    if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+
+    if (!data || !data.ok || !data.found || !Array.isArray(data.spans) || data.spans.length === 0) {
+      updateJoinOverlay({
+        step: 'mapcache',
+        pct: 58,
+        statusText: `Map ${cleanMap} will stream from server on join`,
+        subdetail: '',
+      });
+      return;
+    }
+
+    const pk3Name = String(data.pk3 || '');
+    const totalChunksAll = Number(data.totalChunks || 0);
+    const totalBytesAll = Number(data.totalBytes || 0);
+    const mapLabel = data.isCustomPk3 ? pk3Name : `${data.map || cleanMap}`;
+
+    // 1. Pre-cache the PK3 Central Directory if not yet in memCdCache (saves a sync XHR on open)
+    if (pk3Name && data.cdSize > 0 && data.cdOffset >= 0) {
+      const cdStart = Number(data.cdOffset);
+      const cdEnd = cdStart + Number(data.cdSize) - 1;
+      const cdKey = makeCdKey(pk3Name, cdStart, cdEnd);
+      if (!memCdCache.has(cdKey)) {
+        try {
+          const cdResp = await fetch(`/base/${encodeURIComponent(pk3Name)}`, {
+            headers: { Range: `bytes=${cdStart}-${cdEnd}` },
+            signal,
+          });
+          if (cdResp.ok || cdResp.status === 206) {
+            const cdBytes = new Uint8Array(await cdResp.arrayBuffer());
+            if (cdBytes.length > 0) {
+              memCdCache.set(cdKey, cdBytes);
+              enqueueIdbStore([[cdKey, cdBytes]]);
+            }
+          }
+        } catch (_) {}
+      }
+    }
+    if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+
+    // 2. Respect unpinned RAM headroom so we never evict pinned Tier 1 combat chunks
+    const maxMapChunks = Math.max(48, pk3CacheBudget.memCapChunks - pinnedTier1Keys.size - 8);
+    const idbKeys = [];
+    const missingByPk3 = new Map(); // pk3 -> [{ startChunk, endChunk, endByte }]
+    let inRamChunks = 0;
+    let plannedChunks = 0;
+
+    for (const sp of data.spans) {
+      if (!sp || !sp.pk3) continue;
+      const sC = Number(sp.startChunk);
+      const eC = Number(sp.endChunk);
+      const spEndByte = Number(sp.endByte);
+      let runStart = -1;
+      let runEnd = -1;
+      const flushRun = () => {
+        if (runStart === -1) return;
+        let arr = missingByPk3.get(sp.pk3);
+        if (!arr) {
+          arr = [];
+          missingByPk3.set(sp.pk3, arr);
+        }
+        arr.push({ pk3: sp.pk3, startChunk: runStart, endChunk: runEnd, endByte: spEndByte });
+        runStart = -1;
+        runEnd = -1;
+      };
+
+      for (let c = sC; c <= eC; c++) {
+        if (plannedChunks >= maxMapChunks) break;
+        plannedChunks += 1;
+        const key = makeChunkKey(sp.pk3, c);
+        if (lruHasChunk(sp.pk3, c)) {
+          flushRun();
+          inRamChunks += 1;
+        } else if (idbKnownChunkKeys.has(key)) {
+          flushRun();
+          idbKeys.push(key);
+        } else {
+          if (runStart === -1) runStart = c;
+          runEnd = c;
+        }
+      }
+      flushRun();
+      if (plannedChunks >= maxMapChunks) break;
+    }
+
+    const totalWorkChunks = Math.max(1, plannedChunks);
+    let doneChunks = inRamChunks;
+    let fetchedBytes = 0;
+    let hydratedCount = 0;
+
+    const reportMapPct = (verb) => {
+      const frac = Math.min(1, doneChunks / totalWorkChunks);
+      const pct = 22 + frac * 36; // 22% -> 58%
+      const doneBytesEst = Math.min(totalBytesAll, Math.round(frac * totalBytesAll));
+      const detail =
+        totalBytesAll > 0
+          ? `${formatMbShort(doneBytesEst)} / ${formatMbShort(totalBytesAll)} (${Math.round(frac * 100)}%)`
+          : `${doneChunks}/${totalWorkChunks} chunks`;
+      updateJoinOverlay({
+        step: 'mapcache',
+        pct,
+        statusText: `${verb} ${mapLabel}…`,
+        subdetail: detail,
+      });
+    };
+
+    // 3. Hydrate IDB-resident map chunks into RAM
+    if (idbKeys.length > 0) {
+      reportMapPct('Loading cached');
+      for (let i = 0; i < idbKeys.length; i += 16) {
+        if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+        const sliceKeys = idbKeys.slice(i, i + 16);
+        const loaded = await loadChunksFromIDB(sliceKeys);
+        if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+        for (const k of sliceKeys) {
+          const bytes = loaded.get(k);
+          if (bytes && bytes.length > 0) {
+            lruPutChunkByKey(k, bytes, { pin: false });
+            hydratedCount += 1;
+          }
+          doneChunks += 1;
+        }
+        reportMapPct('Loading cached');
+      }
+    }
+
+    // 4. Download missing map spans in 4-way parallel async fetch()
+    const downloadJobs = [];
+    for (const spansArr of missingByPk3.values()) {
+      for (const item of spansArr) {
+        downloadJobs.push(item);
+      }
+    }
+
+    if (downloadJobs.length > 0) {
+      reportMapPct('Downloading');
+      let nextIdx = 0;
+      const workerFn = async () => {
+        while (true) {
+          if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+          const idx = nextIdx++;
+          if (idx >= downloadJobs.length) return;
+          const job = downloadJobs[idx];
+          const reqStart = job.startChunk * PK3_CHUNK_SIZE;
+          const reqEnd = Math.min(job.endByte, (job.endChunk + 1) * PK3_CHUNK_SIZE - 1);
+          try {
+            const resp = await fetch(`/base/${encodeURIComponent(job.pk3)}`, {
+              headers: { Range: `bytes=${reqStart}-${reqEnd}` },
+              signal,
+            });
+            if (!resp.ok && resp.status !== 206) continue;
+            const raw = new Uint8Array(await resp.arrayBuffer());
+            if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+            const batch = [];
+            for (let c = job.startChunk; c <= job.endChunk; c++) {
+              const off = (c - job.startChunk) * PK3_CHUNK_SIZE;
+              if (off >= raw.length) break;
+              const slice = raw.slice(off, Math.min(off + PK3_CHUNK_SIZE, raw.length));
+              const key = makeChunkKey(job.pk3, c);
+              lruPutChunkByKey(key, slice, { pin: false });
+              batch.push([key, slice]);
+              doneChunks += 1;
+            }
+            fetchedBytes += raw.byteLength;
+            enqueueIdbStore(batch);
+            reportMapPct('Downloading');
+          } catch (_) {
+            if (signal && signal.aborted) return;
+          }
+        }
+      };
+      const workers = [];
+      const conc = Math.min(4, downloadJobs.length);
+      for (let i = 0; i < conc; i++) workers.push(workerFn());
+      await Promise.all(workers);
+    }
+
+    if ((signal && signal.aborted) || state.joinUi.gen !== joinGen) return;
+
+    const summary =
+      fetchedBytes > 0
+        ? `Downloaded ${formatMbShort(fetchedBytes)} for ${mapLabel}`
+        : hydratedCount > 0 || inRamChunks > 0
+          ? `${mapLabel} ready from cache (${totalChunksAll} chunks)`
+          : `${mapLabel} ready`;
+    appendConsole(`[MapCache] ${summary}`);
+    updateJoinOverlay({
+      step: 'mapcache',
+      pct: 58,
+      statusText: summary,
+      subdetail: '',
+    });
+  }
+
   async function connectToServer(opts) {
     abortClientPings();
     const merged = Object.assign({}, state.wtConfig, opts || {});
@@ -3817,11 +4406,41 @@
       throw new Error('This browser does not support WebTransport.');
     }
 
+    const joinGen = ++state.joinUi.gen;
+    if (state.joinUi.abortCtrl) {
+      try {
+        state.joinUi.abortCtrl.abort();
+      } catch (_) {}
+    }
+    const joinAbortCtrl = typeof AbortController === 'function' ? new AbortController() : null;
+    state.joinUi.abortCtrl = joinAbortCtrl;
+    const joinSignal = joinAbortCtrl ? joinAbortCtrl.signal : null;
+
     await closeTransport();
 
     const plan = resolveConnectionPlan(merged.wtUrl, merged.serverAddr);
     let activeWtUrl = plan.wtUrl;
     const parsed = plan.parsedServer;
+    const knownSrv = state.serverBrowser.servers.find(
+      (s) => s.address.toLowerCase() === parsed.canonical.toLowerCase()
+    );
+    const displayServerName = (opts && opts.serverName) || (knownSrv && (knownSrv.name || knownSrv.cleanName)) || parsed.canonical;
+    const initialMapName = (opts && opts.mapName) || (knownSrv && knownSrv.map) || '';
+
+    beginJoinOverlay({
+      mode: 'joining',
+      serverName: displayServerName,
+      serverAddr: parsed.canonical,
+      mapName: initialMapName,
+      step: 'transport',
+      pct: 8,
+      statusText: `Probing TLS certificate for ${parsed.canonical}…`,
+    });
+    await waitNextPaint();
+    if ((joinSignal && joinSignal.aborted) || state.joinUi.gen !== joinGen) {
+      throw Object.assign(new Error('Join cancelled'), { cancelled: true });
+    }
+
     const manualHash = (opts && typeof opts.certHashBase64 === 'string')
       ? opts.certHashBase64.trim()
       : (state.wtConfig.certHashBase64 || '').trim();
@@ -3856,6 +4475,11 @@
     let session;
     const hasFallback = Boolean(plan.fallbackWtUrl && plan.fallbackWtUrl !== activeWtUrl);
     try {
+      updateJoinOverlay({
+        step: 'transport',
+        pct: 14,
+        statusText: `Opening WebTransport session…`,
+      });
       session = await openTransportWithProbe(
         activeWtUrl,
         manualHash,
@@ -3866,10 +4490,16 @@
     } catch (primaryErr) {
       if (!hasFallback) {
         state.net.connecting = false;
+        hideJoinOverlay();
         throw primaryErr;
       }
       const reason = primaryErr && primaryErr.message ? primaryErr.message : String(primaryErr);
       appendConsole(`[WT] LAN gateway unreachable (${activeWtUrl}: ${reason}); falling back to ${plan.fallbackWtUrl}...`);
+      updateJoinOverlay({
+        step: 'transport',
+        pct: 16,
+        statusText: 'LAN gateway unreachable; trying public gateway…',
+      });
       await closeTransport();
       state.net.manualClose = false;
       state.net.wasReady = false;
@@ -3888,14 +4518,21 @@
         );
       } catch (fallbackErr) {
         state.net.connecting = false;
+        hideJoinOverlay();
         throw fallbackErr;
       }
+    }
+
+    if ((joinSignal && joinSignal.aborted) || state.joinUi.gen !== joinGen) {
+      await closeTransport();
+      throw Object.assign(new Error('Join cancelled'), { cancelled: true });
     }
 
     const stillCurrent = session.usingWorker
       ? state.net.worker === session.handle && state.net.workerSessionId === session.sid
       : state.net.transport === session.handle;
     if (!stillCurrent) {
+      hideJoinOverlay();
       return;
     }
 
@@ -3909,6 +4546,29 @@
     appendConsole(
       `[WT] Session ready (${modeTag}, maxDatagramSize=${session.maxDatagramSize}B, hwm=${session.hwmApplied ? '32' : 'default'}). Connecting OpenJK to ${parsed.canonical}...`
     );
+
+    // Pre-cache the target server's map PK3 / BSP chunks asynchronously in parallel before
+    // JK_ConnectServer triggers CG_Init so the progress bar animates smoothly and CG_Init
+    // avoids blocking sequential sync XHRs.
+    await prefetchMapBeforeJoin(initialMapName, joinSignal, joinGen);
+
+    if ((joinSignal && joinSignal.aborted) || state.joinUi.gen !== joinGen) {
+      await closeTransport();
+      throw Object.assign(new Error('Join cancelled'), { cancelled: true });
+    }
+
+    state.joinUi.syncBytesAtStart = (window.Module && Number(window.Module._pk3BytesTransferred)) || 0;
+    updateJoinOverlay({
+      step: 'handshake',
+      pct: 62,
+      statusText: `Connecting to ${parsed.canonical}…`,
+      subdetail: '',
+    });
+    await waitNextPaint();
+    if ((joinSignal && joinSignal.aborted) || state.joinUi.gen !== joinGen) {
+      await closeTransport();
+      throw Object.assign(new Error('Join cancelled'), { cancelled: true });
+    }
 
     // Flush any queued packets
     const queued = state.net.outboundQueue.splice(0);
@@ -3931,9 +4591,6 @@
     callWasm('JK_ConnectServer', 'number', ['string'], [parsed.canonical]);
 
     // Remember server in Recent Servers list
-    const knownSrv = state.serverBrowser.servers.find(
-      (s) => s.address.toLowerCase() === parsed.canonical.toLowerCase()
-    );
     recordRecentServer({
       address: parsed.canonical,
       name: knownSrv ? knownSrv.name : parsed.canonical,
@@ -3953,6 +4610,7 @@
     // "disconnect" commands to the server before tearing down the QUIC session.
     await new Promise((resolve) => setTimeout(resolve, 90));
     await closeTransport();
+    hideJoinOverlay();
     exitPointerLockSafe();
     updateHud();
   }
@@ -4740,6 +5398,9 @@
       syncGameplayKeysOnly(true);
       updateResumeBanner();
     }
+    if (state.joinUi.mode !== 'hidden') {
+      renderJoinOverlay();
+    }
   }
 
   let lastWasmViewportW = 0;
@@ -4796,7 +5457,7 @@
     const dlg = document.getElementById('connect-dialog');
     const st = statusOpt || (state.engineReady ? getLiveStatus() : { state: 0, keyCatcher: 0 });
     if (banner) {
-      if (state.mobileMode) {
+      if (state.mobileMode || state.joinUi.mode !== 'hidden') {
         banner.hidden = true;
       } else {
         const show =
@@ -5020,6 +5681,7 @@
       state.net.ready &&
       Date.now() - (state.net.sessionStartedAt || 0) > 3000;
     if (!state.net.connecting && (droppedFromActive || staleIdleTransport)) {
+      hideJoinOverlay();
       releaseAllTouchInputs();
       closeTransport();
       exitPointerLockSafe();
@@ -5028,6 +5690,29 @@
         state.net.lastError = reason;
       }
       openConnectDialog();
+    } else if (
+      state.joinUi.mode === 'hidden' &&
+      state.net.ready &&
+      !state.net.manualClose &&
+      (st.state === 6 || st.state === 7)
+    ) {
+      // Mid-match map change (CA_LOADING / CA_PRIMED) — show map loading overlay instead of black screen
+      beginJoinOverlay({
+        mode: 'mapchange',
+        serverName: state.joinUi.serverName || state.net.targetAddr,
+        serverAddr: state.net.targetAddr,
+        mapName: st.mapname || '',
+        step: st.state === 7 ? 'entering' : 'loading',
+        pct: st.state === 7 ? 94 : 84,
+        statusText:
+          st.state === 7
+            ? 'Entering match — waiting for first snapshot…'
+            : st.mapname
+              ? `Loading ${st.mapname}, textures & WebGL shaders…`
+              : 'Loading next map…',
+      });
+    } else if (state.joinUi.mode === 'joining' || state.joinUi.mode === 'mapchange') {
+      syncJoinOverlayWithEngine(st);
     }
 
     if (!state.pointerLocked) {
@@ -8089,6 +8774,9 @@
   function openConnectDialog() {
     const dlg = document.getElementById('connect-dialog');
     if (!dlg || dlg.open) return;
+    if (state.joinUi.mode === 'boot') {
+      hideJoinOverlay();
+    }
     state.pendingConnectDialog = false;
     releaseAllTouchInputs();
     exitPointerLockSafe();
@@ -8682,6 +9370,13 @@
       });
     }
 
+    const btnJoinCancel = document.getElementById('btn-join-cancel');
+    if (btnJoinCancel) {
+      btnJoinCancel.addEventListener('click', () => {
+        cancelActiveJoin();
+      });
+    }
+
     if (btnDisconnect) {
       btnDisconnect.addEventListener('click', async () => {
         await disconnectFromServer();
@@ -8978,34 +9673,30 @@
         }
 
         if (errEl) {
-          errEl.classList.add('is-status');
-          errEl.textContent = 'Connecting to server…';
+          errEl.classList.remove('is-status');
+          errEl.textContent = '';
         }
         const connectBtnEl = document.getElementById('btn-connect');
         if (connectBtnEl) connectBtnEl.disabled = true;
 
         unlockAudio();
         savePreferences();
+        dlg.close('joining');
 
         try {
           await connectToServer({ wtUrl, serverAddr, certHashBase64, playerName, password });
-          if (errEl) {
-            errEl.classList.remove('is-status');
-            errEl.textContent = '';
-          }
-          dlg.close('connect');
           if (state.mobileMode) {
             tryLockLandscapeFullscreen();
           } else {
             requestPointerLockOnCanvas();
           }
         } catch (err) {
-          const msg = String(err && err.message ? err.message : err);
-          state.net.lastError = msg;
-          if (errEl) {
-            errEl.classList.remove('is-status');
-            errEl.textContent = `Connection failed: ${msg}`;
+          hideJoinOverlay();
+          if (!(err && err.cancelled)) {
+            const msg = String(err && err.message ? err.message : err);
+            state.net.lastError = `Connection failed: ${msg}`;
           }
+          openConnectDialog();
         } finally {
           if (connectBtnEl) connectBtnEl.disabled = false;
         }
@@ -9276,6 +9967,7 @@
     state.selectedClientMod = clientMod;
     state.useNewmod = useNewmod;
     syncClientModUI();
+    showBootProgress(18, 'Checking cached assets in IndexedDB…');
     document.title = useNewmod
       ? 'OpenJK Web Client — NewMod'
       : "OpenJK Web Client — Dan's Mod";
@@ -9286,6 +9978,7 @@
       recoverPendingDemosOnBoot({ willOpenModal: !willAutoConnect }),
       useNewmod ? preloadNewModManifest() : Promise.resolve(),
     ]);
+    showBootProgress(42, `Downloading & compiling ${getClientModDisplayName(clientMod)} WebAssembly…`);
 
     // Kick off non-blocking Tier 1 + Tier 2 MP model & sound prefetching in the background
     if (state.prefetchEnabled) {
@@ -9337,6 +10030,7 @@
       },
       preRun: [
         function () {
+          showBootProgress(76, 'Mounting persistent config & starting OpenJK…');
           const mod = window.Module;
           if (!mod || !mod.FS) return;
           try {
@@ -9423,10 +10117,14 @@
 
         if (autoConnect) {
           connectToServer(state.wtConfig).catch((err) => {
-            state.net.lastError = String(err && err.message ? err.message : err);
+            hideJoinOverlay();
+            if (!(err && err.cancelled)) {
+              state.net.lastError = String(err && err.message ? err.message : err);
+            }
             openConnectDialog();
           });
         } else {
+          hideJoinOverlay();
           openConnectDialog();
         }
       },
@@ -9636,6 +10334,17 @@
       useNewmod: state.useNewmod,
       displayName: getClientModDisplayName(state.clientMod),
     }),
+    getJoinOverlayState: () => ({
+      mode: state.joinUi.mode,
+      step: state.joinUi.step,
+      pct: state.joinUi.pct,
+      statusText: state.joinUi.statusText,
+      subdetail: state.joinUi.subdetail,
+      serverAddr: state.joinUi.serverAddr,
+      mapName: state.joinUi.mapName,
+      hidden: Boolean(document.getElementById('join-overlay')?.hidden),
+    }),
+    cancelJoin: cancelActiveJoin,
     switchClientMod,
     lockPointer: requestPointerLockOnCanvas,
     openConnectDialog,

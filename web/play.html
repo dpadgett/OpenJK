@@ -2206,6 +2206,413 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       font-size: 14px;
     }
+
+    /* =====================================================================
+       Full-Viewport Boot / Join / Map-Load Progress Overlay
+       (modern-web-guidance: native <progress> bar + conic-gradient spinner)
+       ===================================================================== */
+    @property --arc-start {
+      syntax: "<angle>";
+      inherits: false;
+      initial-value: 0deg;
+    }
+
+    @property --arc-end {
+      syntax: "<angle>";
+      inherits: false;
+      initial-value: 0deg;
+    }
+
+    @property --progress-dash-animation {
+      syntax: "*";
+      inherits: false;
+      initial-value: , progress-dash 3s ease-in-out infinite;
+    }
+
+    @keyframes progress-spin {
+      to {
+        rotate: 1turn;
+      }
+    }
+
+    @keyframes progress-dash {
+      from {
+        --arc-start: 0deg;
+        --arc-end: 3deg;
+      }
+      50% {
+        --arc-start: 100deg;
+        --arc-end: 358deg;
+      }
+      to {
+        --arc-start: 360deg;
+        --arc-end: 363deg;
+      }
+    }
+
+    @keyframes progress-bar-indeterminate {
+      from, to {
+        inline-size: var(--progress-bar-indeterminate-size);
+        margin-right: auto;
+      }
+      from {
+        translate: -100%;
+      }
+      to {
+        translate: 100cqi;
+      }
+    }
+
+    #join-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 28;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: max(16px, var(--safe-top)) max(16px, var(--safe-right)) max(16px, var(--safe-bottom)) max(16px, var(--safe-left));
+      background: radial-gradient(circle at 50% 32%, rgba(19, 30, 48, 0.9), rgba(7, 10, 15, 0.96));
+      backdrop-filter: blur(8px);
+    }
+
+    #join-overlay[hidden] {
+      display: none;
+    }
+
+    .join-card {
+      inline-size: min(480px, 100%);
+      max-block-size: calc(100dvh - 32px);
+      overflow-y: auto;
+      padding: 18px 20px;
+      border-radius: 12px;
+      border: 1px solid var(--border-subtle);
+      background: rgba(19, 25, 34, 0.95);
+      box-shadow: 0 22px 56px rgba(0, 0, 0, 0.68);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .join-card-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      min-inline-size: 0;
+    }
+
+    .join-card-titles {
+      flex: 1 1 auto;
+      min-inline-size: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    #join-overlay-title {
+      margin: 0;
+      font-size: clamp(1rem, 0.92rem + 0.5vw, 1.15rem);
+      font-weight: 600;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .join-subtitle {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--text-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    progress.loading-spinner:indeterminate::-webkit-progress-bar {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate::-webkit-progress-value {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate::-moz-progress-bar {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate::slider-fill {
+      display: none;
+      background: none;
+    }
+
+    progress.loading-spinner:indeterminate {
+      --_from: calc(90deg + var(--arc-start, 0deg));
+      --_to: calc(90deg + var(--arc-end, 158deg));
+      --size: 32px;
+      --thickness: 3px;
+      --spinner-color: #60a5fa;
+      --track-color: rgba(148, 163, 184, 0.22);
+      --spinner-duration: 1.4s;
+      --_used-spinner-duration: var(--spinner-duration);
+
+      flex: none;
+      position: relative;
+      inline-size: var(--size);
+      block-size: var(--size);
+      border-radius: 50%;
+      appearance: none;
+      border: 0;
+      background: conic-gradient(
+          from var(--_from),
+          var(--spinner-color) calc(var(--_to) - var(--_from)),
+          transparent 0
+        )
+        var(--track-color);
+      animation:
+        progress-spin var(--_used-spinner-duration) linear infinite
+        var(--progress-dash-animation, );
+    }
+
+    @supports (background-clip: border-area) {
+      progress.loading-spinner:indeterminate {
+        background-clip: border-area;
+        border: var(--thickness) solid transparent;
+        background-origin: border-box;
+      }
+    }
+
+    @supports not (background-clip: border-area) {
+      progress.loading-spinner:indeterminate {
+        --clip-boundary: calc(100% - var(--thickness));
+        mask-image: radial-gradient(
+          farthest-side,
+          transparent var(--clip-boundary),
+          black var(--clip-boundary)
+        );
+        border: 0;
+      }
+    }
+
+    @media (forced-colors: active) {
+      progress.loading-spinner:indeterminate {
+        forced-color-adjust: none;
+        --spinner-color: CanvasText;
+        --track-color: Canvas;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      progress.loading-spinner:indeterminate {
+        --_used-spinner-duration: 6s;
+        --progress-dash-animation: ;
+        --arc-end: 158deg;
+      }
+    }
+
+    .join-progress-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    #join-progress-bar {
+      appearance: none;
+      border: 0 solid;
+      overflow: clip;
+      inline-size: 100%;
+      block-size: 8px;
+      container-type: inline-size;
+      --progress-bar-radius: 1e5px;
+      --progress-bar-track: rgba(148, 163, 184, 0.18);
+      --progress-bar-fill: linear-gradient(90deg, #3b82f6, #38bdf8);
+      --progress-bar-indeterminate-size: 32%;
+      --progress-bar-indeterminate-animation-duration: 1.5s;
+      border-radius: var(--progress-bar-radius);
+      background: var(--progress-bar-track);
+      box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.25);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      #join-progress-bar {
+        --progress-bar-indeterminate-animation-duration: 10s;
+      }
+    }
+
+    #join-progress-bar:dir(rtl) {
+      --progress-bar-indeterminate-animation: progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+    }
+
+    #join-progress-bar:indeterminate {
+      --progress-bar-animation: var(
+        --progress-bar-indeterminate-animation,
+        progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+      );
+    }
+
+    #join-progress-bar::-webkit-progress-bar {
+      background: transparent;
+    }
+
+    #join-progress-bar::-webkit-progress-value {
+      background: var(--progress-bar-fill);
+      border-radius: var(--progress-bar-radius);
+      transition: inline-size 0.22s ease;
+      animation: var(--progress-bar-animation, revert-rule);
+    }
+
+    #join-progress-bar::-moz-progress-bar {
+      background: var(--progress-bar-fill);
+      border-radius: var(--progress-bar-radius);
+      transition: inline-size 0.22s ease;
+      animation: var(--progress-bar-animation, revert-rule);
+    }
+
+    .join-progress-meta {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12.5px;
+    }
+
+    #join-status-text {
+      color: var(--text-primary);
+      font-weight: 500;
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .join-progress-right {
+      flex: none;
+      display: inline-flex;
+      align-items: baseline;
+      gap: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+      color: var(--text-muted);
+    }
+
+    #join-pct-text {
+      color: #93c5fd;
+      font-weight: 600;
+    }
+
+    .join-steps {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 6px;
+    }
+
+    .join-steps[hidden] {
+      display: none;
+    }
+
+    .join-steps li {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid rgba(43, 54, 70, 0.85);
+      background: rgba(11, 15, 20, 0.6);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      min-inline-size: 0;
+    }
+
+    .join-steps li span:last-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .join-step-icon {
+      flex: none;
+      inline-size: 14px;
+      block-size: 14px;
+      border-radius: 999px;
+      border: 1.5px solid rgba(148, 163, 184, 0.45);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 9px;
+      font-weight: 700;
+      line-height: 1;
+    }
+
+    .join-steps li.is-active {
+      border-color: rgba(59, 130, 246, 0.65);
+      background: rgba(59, 130, 246, 0.16);
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .join-steps li.is-active .join-step-icon {
+      border-color: var(--accent-hover);
+      background: var(--accent-hover);
+      box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.25);
+    }
+
+    .join-steps li.is-done {
+      border-color: rgba(34, 197, 94, 0.4);
+      background: rgba(34, 197, 94, 0.1);
+      color: #bbf7d0;
+    }
+
+    .join-steps li.is-done .join-step-icon {
+      border-color: #4ade80;
+      background: #22c55e;
+      color: #052e16;
+    }
+
+    .join-steps li.is-done .join-step-icon::after {
+      content: "✓";
+    }
+
+    .join-card-footer {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-block-start: 4px;
+      border-block-start: 1px solid rgba(43, 54, 70, 0.65);
+    }
+
+    #join-subdetail {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      min-inline-size: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .join-card-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      margin-inline-start: auto;
+    }
+
+    .join-card-actions button {
+      padding: 4px 10px;
+      min-block-size: max(30px, var(--target-size));
+      font-size: 12px;
+    }
+
+    .join-card-actions button[hidden] {
+      display: none;
+    }
   </style>
 </head>
 <body>
@@ -2239,6 +2646,47 @@
     <div id="resume-banner" hidden>
       <strong>Click to Resume &amp; Lock Mouse</strong>
       <span>Press Esc again for JKA Game Menu, or click to resume</span>
+    </div>
+
+    <!-- Full-Viewport Boot / Server Join / Map-Load Progress Overlay -->
+    <div id="join-overlay" role="region" aria-labelledby="join-overlay-title">
+      <div class="join-card">
+        <div class="join-card-header">
+          <progress id="join-spinner" class="loading-spinner" aria-label="Loading"></progress>
+          <div class="join-card-titles">
+            <h2 id="join-overlay-title">Loading OpenJK Engine</h2>
+            <p id="join-overlay-subtitle" class="join-subtitle">Preparing WebAssembly runtime…</p>
+          </div>
+          <span id="join-mod-pill" class="mod-active-badge">NewMod</span>
+        </div>
+
+        <div class="join-progress-wrap">
+          <progress id="join-progress-bar" max="100" value="10" aria-labelledby="join-overlay-title"></progress>
+          <div class="join-progress-meta">
+            <span id="join-status-text" role="status" aria-live="polite">Initializing…</span>
+            <span class="join-progress-right">
+              <span id="join-pct-text">10%</span>
+              <span id="join-elapsed-text">0.0s</span>
+            </span>
+          </div>
+        </div>
+
+        <ol id="join-steps" class="join-steps" hidden aria-label="Connection stages">
+          <li data-join-step="transport"><span class="join-step-icon" aria-hidden="true"></span><span>WebTransport</span></li>
+          <li data-join-step="mapcache"><span class="join-step-icon" aria-hidden="true"></span><span>Map Assets</span></li>
+          <li data-join-step="handshake"><span class="join-step-icon" aria-hidden="true"></span><span>Server Handshake</span></li>
+          <li data-join-step="loading"><span class="join-step-icon" aria-hidden="true"></span><span>Map &amp; Shaders</span></li>
+          <li data-join-step="entering"><span class="join-step-icon" aria-hidden="true"></span><span>Enter Match</span></li>
+        </ol>
+
+        <div class="join-card-footer">
+          <span id="join-subdetail">Starting up…</span>
+          <div class="join-card-actions">
+            <button id="btn-join-console" type="button" popovertarget="console-panel">Console</button>
+            <button id="btn-join-cancel" type="button" class="danger" hidden>Cancel</button>
+          </div>
+        </div>
+      </div>
     </div>
 
     <!-- Mobile Dual-Thumb Touch Controls (shown only on coarse-pointer phones when in-game) -->
@@ -2735,6 +3183,6 @@
     </defs>
   </svg>
 
-  <script src="/play.js?v=live-mvp-44"></script>
+  <script src="/play.js?v=live-mvp-45"></script>
 </body>
 </html>

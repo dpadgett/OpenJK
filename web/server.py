@@ -797,6 +797,144 @@ def build_mp_prefetch_ranges(resolved_pk3s: List[Tuple[str, str, int, int]], ena
     }
 
 
+STOCK_ASSET_PK3S = {"assets0.pk3", "assets1.pk3", "assets2.pk3", "assets3.pk3"}
+MAP_PREFETCH_MAX_CUSTOM_BYTES = 64 * 1024 * 1024  # Cap full-PK3 pre-cache at 64 MiB
+
+
+def normalize_map_query(raw_map: str) -> str:
+    s = (raw_map or "").strip().replace("\\", "/")
+    if not s or len(s) > 96 or ".." in s or "\x00" in s:
+        return ""
+    s_l = s.lower().lstrip("/")
+    if s_l.startswith("maps/"):
+        s_l = s_l[5:]
+    if s_l.endswith(".bsp"):
+        s_l = s_l[:-4]
+    s_l = s_l.strip("/")
+    if not s_l or not re.match(r"^[a-z0-9_./-]+$", s_l):
+        return ""
+    return s_l
+
+
+def build_map_prefetch_ranges(
+    raw_map: str, manifest_pk3s: list, pk3_dirs: list
+) -> Tuple[dict, Optional[tuple]]:
+    """Compute exact 256 KiB chunk spans to pre-cache a specific map before/during join."""
+    norm_map = normalize_map_query(raw_map)
+    if not norm_map:
+        return {"ok": True, "found": False, "map": ""}, None
+
+    candidates = [norm_map]
+    if "/" not in norm_map:
+        candidates.append(f"mp/{norm_map}")
+    elif norm_map.startswith("mp/"):
+        candidates.append(norm_map[3:])
+    cand_set = set(candidates)
+
+    matched_entry = None
+    matched_map_key = norm_map
+    # Prefer custom map PK3s over stock assets*.pk3, and later PK3s alphabetically (Q3 pak order)
+    def _sort_key(entry: dict):
+        name_l = (entry.get("name") or "").lower()
+        is_custom = 1 if name_l not in STOCK_ASSET_PK3S else 0
+        return (is_custom, name_l)
+
+    for entry in sorted(manifest_pk3s, key=_sort_key):
+        maps_list = entry.get("maps") or []
+        for m in maps_list:
+            ml = str(m or "").strip().replace("\\", "/").lower()
+            if ml in cand_set:
+                matched_entry = entry
+                matched_map_key = ml
+                break
+
+    if not matched_entry:
+        return {"ok": True, "found": False, "map": norm_map}, None
+
+    pk3_name = str(matched_entry.get("name") or "")
+    pk3_path = resolve_pk3_path(pk3_name, pk3_dirs)
+    if not pk3_path or not os.path.isfile(pk3_path):
+        return {"ok": True, "found": False, "map": norm_map}, None
+
+    try:
+        st = os.stat(pk3_path)
+    except OSError:
+        return {"ok": True, "found": False, "map": norm_map}, None
+
+    pk3_size = int(st.st_size)
+    cache_key = (matched_map_key, pk3_name.lower(), pk3_size, int(st.st_mtime_ns))
+    if pk3_size <= 0:
+        return {"ok": True, "found": False, "map": matched_map_key}, cache_key
+
+    is_custom = pk3_name.lower() not in STOCK_ASSET_PK3S
+    cd_offset = int(matched_entry.get("cd_offset") or 0)
+    cd_size = int(matched_entry.get("cd_size") or 0)
+
+    spans: List[dict] = []
+    total_bytes = 0
+    total_chunks = 0
+
+    if is_custom:
+        if pk3_size <= MAP_PREFETCH_MAX_CUSTOM_BYTES:
+            n_chunks = (pk3_size + WASM_PK3_CHUNK_SIZE - 1) // WASM_PK3_CHUNK_SIZE
+            spans, total_bytes, total_chunks = _coalesce_chunk_spans(
+                pk3_name, pk3_size, set(range(n_chunks))
+            )
+    else:
+        # Stock map inside assets0..3.pk3: gather exact BSP/AAS/arena/levelshot chunks
+        chunk_sets: Dict[str, Tuple[int, set]] = {}
+        target_prefixes = tuple(
+            p
+            for c in cand_set
+            for p in (f"maps/{c}.", f"levelshots/{c}.")
+        )
+        scan_names = [pk3_name]
+        if pk3_name.lower() != "assets1.pk3":
+            scan_names.append("assets1.pk3")
+        for sname in scan_names:
+            spath = resolve_pk3_path(sname, pk3_dirs)
+            if not spath or not os.path.isfile(spath):
+                continue
+            try:
+                ssize = int(os.stat(spath).st_size)
+                if ssize <= 0:
+                    continue
+                with zipfile.ZipFile(spath, "r") as zf:
+                    matched_chunks = set()
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        fn = info.filename.replace("\\", "/").lower()
+                        if fn.startswith(target_prefixes):
+                            matched_chunks.update(_zip_entry_chunk_range(info, ssize))
+                    if matched_chunks:
+                        chunk_sets[sname] = (ssize, matched_chunks)
+            except Exception:
+                pass
+        for sname, (ssize, cset) in chunk_sets.items():
+            s_list, s_bytes, s_chunks = _coalesce_chunk_spans(sname, ssize, cset)
+            spans.extend(s_list)
+            total_bytes += s_bytes
+            total_chunks += s_chunks
+
+    payload = {
+        "ok": True,
+        "found": True,
+        "map": matched_map_key,
+        "pk3": pk3_name,
+        "isCustomPk3": is_custom,
+        "pk3Size": pk3_size,
+        "cdOffset": cd_offset,
+        "cdSize": cd_size,
+        "chunkSize": WASM_PK3_CHUNK_SIZE,
+        "totalChunks": total_chunks,
+        "totalBytes": total_bytes,
+        "spanCount": len(spans),
+        "spans": spans,
+    }
+    return payload, cache_key
+
+
 def is_safe_filename(name: str) -> bool:
     if not name or name in (".", ".."):
         return False
@@ -1354,6 +1492,16 @@ class OpenJKRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(200, payload, head_only=head_only)
             except Exception as exc:
                 self._send_json(500, {"ok": False, "error": f"Failed to compute MP prefetch ranges: {exc}"}, head_only=head_only)
+            return
+
+        if path == "/api/map-prefetch-ranges":
+            qs = urllib.parse.parse_qs(parsed.query)
+            map_q = (qs.get("map", [""])[0] or "").strip()
+            try:
+                payload = self.server.get_map_prefetch_ranges(map_q)
+                self._send_json(200, payload, head_only=head_only)
+            except Exception as exc:
+                self._send_json(500, {"ok": False, "error": f"Failed to compute map prefetch ranges: {exc}"}, head_only=head_only)
             return
 
         if path in ("/base/manifest.json", "/api/manifest"):
@@ -2749,6 +2897,7 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
         self.newmod_manifest_pk3s = build_newmod_pk3_entries(self.newmod_pk3_dirs)
         self._mp_prefetch_lock = threading.Lock()
         self._mp_prefetch_cache: Dict[tuple, dict] = {}
+        self._map_prefetch_cache: Dict[tuple, dict] = {}
         self.server_browser = ServerBrowserCache(
             default_server=self.wt_server,
             default_wt_url=self.wt_url,
@@ -2782,6 +2931,31 @@ class OpenJKHTTPServer(ThreadingHTTPServer):
             for k in stale:
                 del self._mp_prefetch_cache[k]
             self._mp_prefetch_cache[cache_key] = computed
+        return computed
+
+    def get_map_prefetch_ranges(self, raw_map: str) -> dict:
+        norm_map = normalize_map_query(raw_map)
+        if not norm_map:
+            return {"ok": True, "found": False, "map": ""}
+        with self._mp_prefetch_lock:
+            cached_pair = self._map_prefetch_cache.get(norm_map)
+        if cached_pair is not None:
+            cached_key, cached_payload = cached_pair
+            _, pk3_name_l, cached_size, cached_mtime = cached_key
+            pk3_path = resolve_pk3_path(cached_payload.get("pk3", ""), self.pk3_dirs)
+            if pk3_path:
+                try:
+                    st = os.stat(pk3_path)
+                    if int(st.st_size) == cached_size and int(st.st_mtime_ns) == cached_mtime:
+                        return cached_payload
+                except OSError:
+                    pass
+        with self.manifest_lock:
+            pk3s_snapshot = list(self.manifest.get("pk3s", []))
+        computed, cache_key = build_map_prefetch_ranges(norm_map, pk3s_snapshot, self.pk3_dirs)
+        if cache_key is not None:
+            with self._mp_prefetch_lock:
+                self._map_prefetch_cache[norm_map] = (cache_key, computed)
         return computed
 
     def _get_dl_lock(self, key: str) -> threading.Lock:
