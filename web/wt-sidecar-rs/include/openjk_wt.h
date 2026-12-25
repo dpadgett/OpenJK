@@ -152,6 +152,25 @@ int openjk_wt_import_reset_dcids(
 );
 
 /*
+ * 1 if (ipv4, port) (port in HOST byte order) is an active WebTransport session, else 0.
+ */
+int openjk_wt_is_session(
+    const OpenJkWtHandle *handle,
+    const uint8_t ipv4[4],
+    uint16_t port
+);
+
+/*
+ * 1 if (ipv4, port) (port in HOST byte order) is an active WebTransport session whose
+ * browser client opted into datagram fragmentation (?frag=1), else 0.
+ */
+int openjk_wt_supports_dgram_frag(
+    const OpenJkWtHandle *handle,
+    const uint8_t ipv4[4],
+    uint16_t port
+);
+
+/*
  * Control live-migration WebTransport freeze state:
  * - frozen != 0: reject new WebTransport CONNECTs and immediately close all
  *   active WebTransport sessions with error code 0x4D4947 ("MIGRATE").

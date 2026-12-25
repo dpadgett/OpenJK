@@ -1,4 +1,4 @@
-use crate::backend::{BrowserSendOutcome, BrowserSink};
+use crate::backend::{path_requests_dgram_frag, BrowserSendOutcome, BrowserSink};
 use crate::cert::{
     cert_sha256_base64_from_pem, ensure_self_signed_ecdsa_cert, file_stat_sig, format_iso_utc,
     load_tls_server_config_from_pem,
@@ -391,7 +391,12 @@ async fn handle_embedded_incoming(
         }
     });
 
-    let sink = Arc::new(BrowserSink::new(Arc::clone(&conn), uni_tx));
+    let dgram_frag = path_requests_dgram_frag(&path);
+    let sink = Arc::new(BrowserSink::with_dgram_frag(
+        Arc::clone(&conn),
+        uni_tx,
+        dgram_frag,
+    ));
     let session_entry = Arc::new(EmbeddedSession {
         sink: Arc::clone(&sink),
     });
@@ -400,8 +405,9 @@ async fn handle_embedded_incoming(
         .insert((client_ipv4, session_port), Arc::clone(&session_entry));
 
     println!(
-        "[WT-DED] Session {sid} connected: {}:{session_port} (init_max_dgram={init_max_dgram}B) path={path}",
-        Ipv4Addr::from(client_ipv4)
+        "[WT-DED] Session {sid} connected: {}:{session_port} (init_max_dgram={init_max_dgram}B, frag={}) path={path}",
+        Ipv4Addr::from(client_ipv4),
+        if dgram_frag { "on" } else { "off" }
     );
 
     // 6. Browser -> Server unidirectional stream fallback RX loop
@@ -481,9 +487,11 @@ async fn handle_embedded_incoming(
     }
 
     println!(
-        "[WT-DED] Session {sid} closed: {}:{session_port} (rx={rx_count}, tx={}, streams_out={}, max_dgram={final_max_dgram}B)",
+        "[WT-DED] Session {sid} closed: {}:{session_port} (rx={rx_count}, tx={}, frag_msgs={}, frags={}, streams_out={}, max_dgram={final_max_dgram}B)",
         Ipv4Addr::from(client_ipv4),
         sink.packets_out.load(Ordering::Relaxed),
+        sink.frag_msgs_out.load(Ordering::Relaxed),
+        sink.frags_out.load(Ordering::Relaxed),
         sink.streams_out.load(Ordering::Relaxed),
     );
 }
@@ -792,6 +800,16 @@ impl EmbeddedWtServer {
 
     pub fn import_reset_dcids(&self, dcids: &[[u8; SERVER_CID_LEN]]) {
         self.demux_state.import_reset_dcids(dcids);
+    }
+
+    pub fn is_session(&self, ipv4: [u8; 4], port: u16) -> bool {
+        self.sessions.contains_key(&(ipv4, port))
+    }
+
+    pub fn supports_dgram_frag(&self, ipv4: [u8; 4], port: u16) -> bool {
+        self.sessions
+            .get(&(ipv4, port))
+            .is_some_and(|s| s.sink.dgram_frag_enabled)
     }
 
     pub fn set_migrate_frozen(&self, frozen: bool) {
@@ -1206,6 +1224,138 @@ mod tests {
             srv.set_migrate_frozen(false);
             let conn2 = ep.connect(opts).await.unwrap();
             conn2.close(0u32.into(), b"done");
+        });
+
+        srv.stop();
+    }
+
+    #[test]
+    fn test_dgram_frag_end_to_end_and_gamestate_unistream() {
+        use crate::backend::{WT_FRAG_HEADER_LEN, WT_FRAG_MAGIC};
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use base64::Engine as _;
+        use tempfile::tempdir;
+        use tokio::runtime::Builder as RuntimeBuilder;
+        use wtransport::tls::Sha256Digest;
+        use wtransport::{ClientConfig, Endpoint};
+
+        let dir = tempdir().unwrap();
+        let cfg = EmbeddedWtConfig {
+            bind_ip: "127.0.0.1".to_string(),
+            port: 0,
+            dev_cert_path: dir.path().join("cert.pem").to_string_lossy().into_owned(),
+            dev_key_path: dir.path().join("key.pem").to_string_lossy().into_owned(),
+            dev_hash_file: dir.path().join("hash.json").to_string_lossy().into_owned(),
+            allow_origins: vec!["http://127.0.0.1:9999".to_string()],
+            max_sessions: 16,
+            ..Default::default()
+        };
+        let srv = EmbeddedWtServer::start(cfg).unwrap();
+        let snap = srv.snapshot_stats();
+        let port = snap.bound_port;
+        let hash_bytes = BASE64.decode(&snap.cert_sha256_b64).unwrap();
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(&hash_bytes);
+
+        let client_rt = RuntimeBuilder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        client_rt.block_on(async {
+            let client_cfg = ClientConfig::builder()
+                .with_bind_default()
+                .with_server_certificate_hashes([Sha256Digest::new(digest)])
+                .build();
+            let ep = Endpoint::client(client_cfg).unwrap();
+
+            // Connect WITH ?frag=1 opt-in
+            let opts = wtransport::endpoint::ConnectOptions::builder(format!(
+                "https://127.0.0.1:{port}/jk/{port}?frag=1"
+            ))
+            .add_header("origin", "http://127.0.0.1:9999")
+            .build();
+            let conn = ep.connect(opts).await.unwrap();
+
+            conn.send_datagram(b"\xff\xff\xff\xffgetinfo\n").unwrap();
+            let rx_pkt = loop {
+                if let Some(p) = srv.recv_packet() {
+                    break p;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            };
+            let wt_ip = rx_pkt.ipv4;
+            let wt_port = rx_pkt.port;
+            assert!(srv.is_session(wt_ip, wt_port));
+            assert!(srv.supports_dgram_frag(wt_ip, wt_port));
+
+            // 1. Small packet -> raw datagram (no WT_FRAG_MAGIC)
+            srv.send_packet(wt_ip, wt_port, b"\xff\xff\xff\xffinfoResponse\n")
+                .unwrap();
+            let small = tokio::time::timeout(Duration::from_secs(2), conn.receive_datagram())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&small[..], b"\xff\xff\xff\xffinfoResponse\n");
+
+            // 2. Medium packets (3324B map_restart + 6144B max) -> fragmented QUIC datagrams, 0 uni-streams!
+            for &(len, expected_msg_id) in &[(3324usize, 1u16), (6144usize, 2u16)] {
+                let payload: Vec<u8> = (0..len).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+                srv.send_packet(wt_ip, wt_port, &payload).unwrap();
+
+                let mut parts: Vec<Option<Vec<u8>>> = Vec::new();
+                let mut total_frags: usize = 0;
+                let mut got_frags: usize = 0;
+                loop {
+                    let dg = tokio::time::timeout(Duration::from_secs(2), conn.receive_datagram())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert!(dg.len() > WT_FRAG_HEADER_LEN);
+                    assert_eq!(&dg[0..4], &WT_FRAG_MAGIC);
+                    let msg_id = u16::from_be_bytes([dg[4], dg[5]]);
+                    let idx = dg[6] as usize;
+                    let count = dg[7] as usize;
+                    assert_eq!(msg_id, expected_msg_id);
+                    assert!(count >= 2 && idx < count);
+                    if parts.is_empty() {
+                        total_frags = count;
+                        parts = vec![None; count];
+                    }
+                    assert_eq!(count, total_frags);
+                    assert!(parts[idx].is_none());
+                    parts[idx] = Some(dg[WT_FRAG_HEADER_LEN..].to_vec());
+                    got_frags += 1;
+                    if got_frags == total_frags {
+                        break;
+                    }
+                }
+                let mut reassembled = Vec::with_capacity(len);
+                for p in parts {
+                    reassembled.extend_from_slice(&p.unwrap());
+                }
+                assert_eq!(reassembled, payload);
+            }
+
+            // Still zero uni-streams sent!
+            assert_eq!(srv.snapshot_stats().wt_streams_out, 0);
+
+            // 3. Huge 10000B GAMESTATE (> MAX_DGRAM_FRAG_PAYLOAD) -> single reliable uni-stream!
+            let gamestate: Vec<u8> = (0..10000).map(|i| ((i * 23 + 11) & 0xff) as u8).collect();
+            srv.send_packet(wt_ip, wt_port, &gamestate).unwrap();
+            let mut uni_rx = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut got_gs = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while let Some(n) = uni_rx.read(&mut tmp).await.unwrap() {
+                got_gs.extend_from_slice(&tmp[..n]);
+            }
+            assert_eq!(got_gs, gamestate);
+            assert_eq!(srv.snapshot_stats().wt_streams_out, 1);
+
+            conn.close(0u32.into(), b"done");
         });
 
         srv.stop();

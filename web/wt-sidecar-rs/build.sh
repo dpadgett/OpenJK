@@ -64,12 +64,14 @@ else
 fi
 
 if [[ "$build_bin" -eq 1 ]]; then
-  cp -f "$SCRIPT_DIR/target/release/wt-sidecar-rs" "$SCRIPT_DIR/wt-sidecar-rs"
-  chmod +x "$SCRIPT_DIR/wt-sidecar-rs"
+  cp -f "$SCRIPT_DIR/target/release/wt-sidecar-rs" "$SCRIPT_DIR/wt-sidecar-rs.tmp.$$"
+  chmod +x "$SCRIPT_DIR/wt-sidecar-rs.tmp.$$"
+  mv -f "$SCRIPT_DIR/wt-sidecar-rs.tmp.$$" "$SCRIPT_DIR/wt-sidecar-rs"
   ls -lh "$SCRIPT_DIR/wt-sidecar-rs"
 fi
 
 if [[ "$build_staticlib" -eq 1 ]]; then
-  cp -f "$SCRIPT_DIR/target/release/libopenjk_wt.a" "$SCRIPT_DIR/libopenjk_wt.a"
+  cp -f "$SCRIPT_DIR/target/release/libopenjk_wt.a" "$SCRIPT_DIR/libopenjk_wt.a.tmp.$$"
+  mv -f "$SCRIPT_DIR/libopenjk_wt.a.tmp.$$" "$SCRIPT_DIR/libopenjk_wt.a"
   ls -lh "$SCRIPT_DIR/libopenjk_wt.a"
 fi

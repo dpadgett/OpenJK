@@ -19,6 +19,106 @@ let bgKeepaliveTimer = null;
 let bgKeepaliveEnabled = false;
 let bgKeepaliveIntervalMs = 100;
 
+const WT_FRAG_HEADER_LEN = 8;
+const WT_FRAG_MAX_PARTS = 16;
+const WT_FRAG_MAX_BYTES = 16384;
+const WT_FRAG_MAX_INFLIGHT = 16;
+const WT_FRAG_TTL_MS = 1000;
+
+function createDatagramFragReassembler() {
+  const inflight = new Map();
+
+  function evictStale(now, maxAllowed) {
+    for (const [key, entry] of inflight) {
+      if (now - entry.ts > WT_FRAG_TTL_MS) {
+        inflight.delete(key);
+      }
+    }
+    while (inflight.size > maxAllowed) {
+      const oldestKey = inflight.keys().next().value;
+      inflight.delete(oldestKey);
+    }
+  }
+
+  return {
+    clear() {
+      inflight.clear();
+    },
+    feed(raw) {
+      if (!raw || raw.byteLength === 0) return null;
+      const u8 =
+        raw instanceof Uint8Array
+          ? raw
+          : ArrayBuffer.isView(raw)
+            ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+            : new Uint8Array(raw);
+      if (
+        u8.byteLength < WT_FRAG_HEADER_LEN ||
+        u8[0] !== 0xfe ||
+        u8[1] !== 0xff ||
+        u8[2] !== 0xff ||
+        u8[3] !== 0xff
+      ) {
+        return u8;
+      }
+      const msgId = (u8[4] << 8) | u8[5];
+      const fragIdx = u8[6];
+      const fragCount = u8[7];
+      const payloadLen = u8.byteLength - WT_FRAG_HEADER_LEN;
+      if (
+        fragCount < 2 ||
+        fragCount > WT_FRAG_MAX_PARTS ||
+        fragIdx >= fragCount ||
+        payloadLen <= 0
+      ) {
+        return null;
+      }
+      const now = performance.now();
+      let entry = inflight.get(msgId);
+      if (!entry || entry.fragCount !== fragCount || now - entry.ts > WT_FRAG_TTL_MS) {
+        if (entry) {
+          inflight.delete(msgId);
+        }
+        if (inflight.size >= WT_FRAG_MAX_INFLIGHT) {
+          evictStale(now, WT_FRAG_MAX_INFLIGHT - 1);
+        }
+        entry = {
+          fragCount,
+          parts: new Array(fragCount),
+          received: 0,
+          totalBytes: 0,
+          ts: now,
+        };
+        inflight.set(msgId, entry);
+      }
+      if (entry.parts[fragIdx] === undefined) {
+        const chunk = u8.slice(WT_FRAG_HEADER_LEN);
+        entry.parts[fragIdx] = chunk;
+        entry.received++;
+        entry.totalBytes += chunk.byteLength;
+        if (entry.totalBytes > WT_FRAG_MAX_BYTES) {
+          inflight.delete(msgId);
+          return null;
+        }
+      }
+      if (entry.received < entry.fragCount) {
+        return null;
+      }
+      inflight.delete(msgId);
+      const assembled = new Uint8Array(entry.totalBytes);
+      let off = 0;
+      for (let i = 0; i < entry.fragCount; i++) {
+        const part = entry.parts[i];
+        assembled.set(part, off);
+        off += part.byteLength;
+      }
+      return assembled;
+    },
+  };
+}
+
+const fragReassembler = createDatagramFragReassembler();
+
 function stopBgKeepaliveTimer() {
   if (bgKeepaliveTimer !== null) {
     clearInterval(bgKeepaliveTimer);
@@ -63,6 +163,7 @@ function closeCurrent(expectedId) {
   activeTransport = null;
   activeWriter = null;
   activeMaxDatagramSize = 1150;
+  fragReassembler.clear();
   if (tr) {
     try {
       tr.close();
@@ -144,7 +245,10 @@ async function readDatagramsLoop(tr, sessionId) {
       const { value, done } = await reader.read();
       if (done) break;
       if (value && value.byteLength > 0) {
-        transferRxBytes(value, sessionId, false);
+        const pkt = fragReassembler.feed(value);
+        if (pkt && pkt.byteLength > 0) {
+          transferRxBytes(pkt, sessionId, false);
+        }
       }
     }
   } catch (_) {

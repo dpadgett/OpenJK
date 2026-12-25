@@ -2217,7 +2217,116 @@
     return { host, port, ipTuple, canonical: `${host}:${port}` };
   }
 
-  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-4';
+  const WT_WORKER_URL = '/wt_worker.js?v=live-wt-5';
+  const WT_FRAG_HEADER_LEN = 8;
+  const WT_FRAG_MAX_PARTS = 16;
+  const WT_FRAG_MAX_BYTES = 16384;
+  const WT_FRAG_MAX_INFLIGHT = 16;
+  const WT_FRAG_TTL_MS = 1000;
+
+  function createDatagramFragReassembler() {
+    const inflight = new Map();
+
+    function evictStale(now, maxAllowed) {
+      for (const [key, entry] of inflight) {
+        if (now - entry.ts > WT_FRAG_TTL_MS) {
+          inflight.delete(key);
+        }
+      }
+      while (inflight.size > maxAllowed) {
+        const oldestKey = inflight.keys().next().value;
+        inflight.delete(oldestKey);
+      }
+    }
+
+    return {
+      clear() {
+        inflight.clear();
+      },
+      feed(raw) {
+        if (!raw || raw.byteLength === 0) return null;
+        const u8 =
+          raw instanceof Uint8Array
+            ? raw
+            : ArrayBuffer.isView(raw)
+              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+              : new Uint8Array(raw);
+        if (
+          u8.byteLength < WT_FRAG_HEADER_LEN ||
+          u8[0] !== 0xfe ||
+          u8[1] !== 0xff ||
+          u8[2] !== 0xff ||
+          u8[3] !== 0xff
+        ) {
+          return u8;
+        }
+        const msgId = (u8[4] << 8) | u8[5];
+        const fragIdx = u8[6];
+        const fragCount = u8[7];
+        const payloadLen = u8.byteLength - WT_FRAG_HEADER_LEN;
+        if (
+          fragCount < 2 ||
+          fragCount > WT_FRAG_MAX_PARTS ||
+          fragIdx >= fragCount ||
+          payloadLen <= 0
+        ) {
+          return null;
+        }
+        const now = performance.now();
+        let entry = inflight.get(msgId);
+        if (!entry || entry.fragCount !== fragCount || now - entry.ts > WT_FRAG_TTL_MS) {
+          if (entry) {
+            inflight.delete(msgId);
+          }
+          if (inflight.size >= WT_FRAG_MAX_INFLIGHT) {
+            evictStale(now, WT_FRAG_MAX_INFLIGHT - 1);
+          }
+          entry = {
+            fragCount,
+            parts: new Array(fragCount),
+            received: 0,
+            totalBytes: 0,
+            ts: now,
+          };
+          inflight.set(msgId, entry);
+        }
+        if (entry.parts[fragIdx] === undefined) {
+          const chunk = u8.slice(WT_FRAG_HEADER_LEN);
+          entry.parts[fragIdx] = chunk;
+          entry.received++;
+          entry.totalBytes += chunk.byteLength;
+          if (entry.totalBytes > WT_FRAG_MAX_BYTES) {
+            inflight.delete(msgId);
+            return null;
+          }
+        }
+        if (entry.received < entry.fragCount) {
+          return null;
+        }
+        inflight.delete(msgId);
+        const assembled = new Uint8Array(entry.totalBytes);
+        let off = 0;
+        for (let i = 0; i < entry.fragCount; i++) {
+          const part = entry.parts[i];
+          assembled.set(part, off);
+          off += part.byteLength;
+        }
+        return assembled;
+      },
+    };
+  }
+
+  const mainFragReassembler = createDatagramFragReassembler();
+
+  function appendWtFragParam(wtUrl) {
+    try {
+      const u = new URL(wtUrl);
+      u.searchParams.set('frag', '1');
+      return u.toString();
+    } catch (_) {
+      return wtUrl;
+    }
+  }
   const WT_CONNECT_TIMEOUT_MS = 12000;
   const WT_PROBE_TIMEOUT_MS = 8000;
   const WT_REDIAL_BACKOFF_MS = [80, 100, 150, 250, 400, 600, 800, 1000, 1250, 1500, 1500, 2000];
@@ -2314,6 +2423,7 @@
     state.net.connecting = false;
     state.net.writer = null;
     state.net.outboundQueue = [];
+    mainFragReassembler.clear();
     if (worker) {
       try {
         worker.postMessage({ type: 'close', id: prevSid });
@@ -2935,11 +3045,14 @@
         const { value, done } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
-          state.net.packetsRecv++;
-          state.net.bytesRecv += value.byteLength;
-          pushPacketToWasm(ipTuple, port, value);
-          if (document.hidden) {
-            runBackgroundKeepaliveTick({ source: 'rx' });
+          const pkt = mainFragReassembler.feed(value);
+          if (pkt && pkt.byteLength > 0) {
+            state.net.packetsRecv++;
+            state.net.bytesRecv += pkt.byteLength;
+            pushPacketToWasm(ipTuple, port, pkt);
+            if (document.hidden) {
+              runBackgroundKeepaliveTick({ source: 'rx' });
+            }
           }
         }
       }
@@ -3591,6 +3704,7 @@
       state.net.maxDatagramSize = maxDgram;
       state.net.hwmApplied = hwmApplied;
       state.net.writer = openDatagramWriter(tr);
+      mainFragReassembler.clear();
       readySettled = true;
       readDatagramsLoop(tr, ipTuple, port);
       readIncomingUniStreamsLoop(tr, ipTuple, port);
@@ -3615,10 +3729,11 @@
   }
 
   async function openWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs = 0, reuseWorker = null) {
+    const connectUrl = appendWtFragParam(wtUrl);
     const wantWorker = typeof Worker === 'function' && !state.net.workerUnsupported;
     if (wantWorker) {
       try {
-        return await openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs, reuseWorker);
+        return await openWorkerWebTransportSession(connectUrl, certHashBase64, ipTuple, port, timeoutMs, reuseWorker);
       } catch (err) {
         if (err && err.workerUnsupported) {
           appendConsole('[WT] Dedicated WebTransport worker unavailable; falling back to main thread.');
@@ -3627,7 +3742,7 @@
         }
       }
     }
-    return openMainWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs);
+    return openMainWebTransportSession(connectUrl, certHashBase64, ipTuple, port, timeoutMs);
   }
 
   function maybeStartTransportRedial(triggerType, detail) {

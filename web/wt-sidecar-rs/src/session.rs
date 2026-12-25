@@ -1,6 +1,6 @@
 use crate::backend::{
-    create_raw_udp_socket, write_jkwt_header, BrowserSink, DynamicSessionLimiter, EnvelopeBackend,
-    JKWT_HEADER_LEN,
+    create_raw_udp_socket, path_requests_dgram_frag, write_jkwt_header, BrowserSink,
+    DynamicSessionLimiter, EnvelopeBackend, JKWT_HEADER_LEN,
 };
 use crate::config::RouteTarget;
 use crate::policy::{
@@ -181,9 +181,12 @@ pub async fn handle_incoming_session(incoming: IncomingSession, state: Arc<Sidec
         "jkwt-envelope"
     };
     let init_max_dgram = conn.max_datagram_size().unwrap_or(0);
+    let dgram_frag = path_requests_dgram_frag(&path);
     println!(
-        "[WT] Session {sid} connected: {peer_ip}:{session_port} -> {}:{} ({mode_tag}, init_max_dgram={init_max_dgram}B) path={path}",
-        target.host, target.port
+        "[WT] Session {sid} connected: {peer_ip}:{session_port} -> {}:{} ({mode_tag}, init_max_dgram={init_max_dgram}B, frag={}) path={path}",
+        target.host,
+        target.port,
+        if dgram_frag { "on" } else { "off" }
     );
 
     // 8. Spawn per-session Server -> Browser unidirectional stream fallback worker
@@ -204,7 +207,11 @@ pub async fn handle_incoming_session(incoming: IncomingSession, state: Arc<Sidec
         }
     });
 
-    let sink = Arc::new(BrowserSink::new(Arc::clone(&conn), uni_tx));
+    let sink = Arc::new(BrowserSink::with_dgram_frag(
+        Arc::clone(&conn),
+        uni_tx,
+        dgram_frag,
+    ));
     let packets_in = Arc::new(AtomicU64::new(0));
 
     // 9. Attach backend transport (either per-session connected raw UDP or shared JKWT envelope)
@@ -324,9 +331,11 @@ pub async fn handle_incoming_session(incoming: IncomingSession, state: Arc<Sidec
     let ip_v4_str = Ipv4Addr::from(client_ipv4);
     let final_max_dgram = conn.max_datagram_size().unwrap_or(0);
     println!(
-        "[WT] Session {sid} closed: {ip_v4_str}:{session_port} (in={}, out={}, streams_out={}, max_dgram={final_max_dgram}B)",
+        "[WT] Session {sid} closed: {ip_v4_str}:{session_port} (in={}, out={}, frag_msgs={}, frags={}, streams_out={}, max_dgram={final_max_dgram}B)",
         packets_in.load(Ordering::Relaxed),
         sink.packets_out.load(Ordering::Relaxed),
+        sink.frag_msgs_out.load(Ordering::Relaxed),
+        sink.frags_out.load(Ordering::Relaxed),
         sink.streams_out.load(Ordering::Relaxed),
     );
 }

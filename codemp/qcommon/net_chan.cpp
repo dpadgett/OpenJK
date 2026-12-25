@@ -158,7 +158,8 @@ A 0 length will still generate a packet.
 */
 void Netchan_Transmit( netchan_t *chan, int length, const byte *data ) {
 	msg_t		send;
-	byte		send_buf[MAX_PACKETLEN];
+	static byte	send_buf[MAX_MSGLEN + 16];
+	qboolean	bypassFrag = qfalse;
 
 	if ( length > MAX_MSGLEN ) {
 		Com_Error( ERR_DROP, "Netchan_Transmit: length = %i", length );
@@ -169,8 +170,20 @@ void Netchan_Transmit( netchan_t *chan, int length, const byte *data ) {
 	{
 		Com_Printf("[ISM] Stomping Unsent Fragments %s\n",netsrcString[ chan->sock ]);
 	}
+
+#if defined(DEDICATED)
+	// WebTransport peers that handle transport-layer datagram fragmentation (and
+	// reliable uni-stream delivery for huge packets like GAMESTATE) skip JKA's
+	// fixed 1300-byte netchan fragmentation to avoid double fragmentation.
+	if ( chan->sock == NS_SERVER && length <= MAX_MSGLEN - 8
+		&& NET_WTBypassNetchanFrag( &chan->remoteAddress ) )
+	{
+		bypassFrag = qtrue;
+	}
+#endif
+
 	// fragment large reliable messages
-	if ( length >= FRAGMENT_SIZE )
+	if ( !bypassFrag && length >= FRAGMENT_SIZE )
 	{
 		chan->unsentFragments = qtrue;
 		chan->unsentLength = length;
