@@ -2317,16 +2317,6 @@
   }
 
   const mainFragReassembler = createDatagramFragReassembler();
-
-  function appendWtFragParam(wtUrl) {
-    try {
-      const u = new URL(wtUrl);
-      u.searchParams.set('frag', '1');
-      return u.toString();
-    } catch (_) {
-      return wtUrl;
-    }
-  }
   const WT_CONNECT_TIMEOUT_MS = 12000;
   const WT_PROBE_TIMEOUT_MS = 8000;
   const WT_REDIAL_BACKOFF_MS = [80, 100, 150, 250, 400, 600, 800, 1000, 1250, 1500, 1500, 2000];
@@ -3729,11 +3719,10 @@
   }
 
   async function openWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs = 0, reuseWorker = null) {
-    const connectUrl = appendWtFragParam(wtUrl);
     const wantWorker = typeof Worker === 'function' && !state.net.workerUnsupported;
     if (wantWorker) {
       try {
-        return await openWorkerWebTransportSession(connectUrl, certHashBase64, ipTuple, port, timeoutMs, reuseWorker);
+        return await openWorkerWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs, reuseWorker);
       } catch (err) {
         if (err && err.workerUnsupported) {
           appendConsole('[WT] Dedicated WebTransport worker unavailable; falling back to main thread.');
@@ -3742,7 +3731,7 @@
         }
       }
     }
-    return openMainWebTransportSession(connectUrl, certHashBase64, ipTuple, port, timeoutMs);
+    return openMainWebTransportSession(wtUrl, certHashBase64, ipTuple, port, timeoutMs);
   }
 
   function maybeStartTransportRedial(triggerType, detail) {

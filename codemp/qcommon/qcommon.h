@@ -149,8 +149,6 @@ qboolean	NET_StringToAdr ( const char *s, netadr_t *a);
 qboolean	NET_GetLoopPacket (netsrc_t sock, netadr_t *net_from, msg_t *net_message);
 void		NET_Sleep(int msec);
 qboolean	NET_IsWebTransportAdr( const netadr_t *adr );
-qboolean	NET_WTClientSupportsDgramFrag( const netadr_t *adr );
-qboolean	NET_WTBypassNetchanFrag( const netadr_t *adr );
 #ifdef __EMSCRIPTEN__
 void		NET_PumpWebPackets( void );
 #endif

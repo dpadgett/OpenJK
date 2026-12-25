@@ -1,4 +1,4 @@
-use crate::backend::{path_requests_dgram_frag, BrowserSendOutcome, BrowserSink};
+use crate::backend::{BrowserSendOutcome, BrowserSink};
 use crate::cert::{
     cert_sha256_base64_from_pem, ensure_self_signed_ecdsa_cert, file_stat_sig, format_iso_utc,
     load_tls_server_config_from_pem,
@@ -391,12 +391,7 @@ async fn handle_embedded_incoming(
         }
     });
 
-    let dgram_frag = path_requests_dgram_frag(&path);
-    let sink = Arc::new(BrowserSink::with_dgram_frag(
-        Arc::clone(&conn),
-        uni_tx,
-        dgram_frag,
-    ));
+    let sink = Arc::new(BrowserSink::new(Arc::clone(&conn), uni_tx));
     let session_entry = Arc::new(EmbeddedSession {
         sink: Arc::clone(&sink),
     });
@@ -405,9 +400,8 @@ async fn handle_embedded_incoming(
         .insert((client_ipv4, session_port), Arc::clone(&session_entry));
 
     println!(
-        "[WT-DED] Session {sid} connected: {}:{session_port} (init_max_dgram={init_max_dgram}B, frag={}) path={path}",
-        Ipv4Addr::from(client_ipv4),
-        if dgram_frag { "on" } else { "off" }
+        "[WT-DED] Session {sid} connected: {}:{session_port} (init_max_dgram={init_max_dgram}B) path={path}",
+        Ipv4Addr::from(client_ipv4)
     );
 
     // 6. Browser -> Server unidirectional stream fallback RX loop
@@ -806,12 +800,6 @@ impl EmbeddedWtServer {
         self.sessions.contains_key(&(ipv4, port))
     }
 
-    pub fn supports_dgram_frag(&self, ipv4: [u8; 4], port: u16) -> bool {
-        self.sessions
-            .get(&(ipv4, port))
-            .is_some_and(|s| s.sink.dgram_frag_enabled)
-    }
-
     pub fn set_migrate_frozen(&self, frozen: bool) {
         self.migrate_frozen.store(frozen, Ordering::Release);
         if frozen {
@@ -1103,8 +1091,8 @@ mod tests {
                 .unwrap();
             assert_eq!(&dgram[..], b"\xff\xff\xff\xffinfoResponse\n");
 
-            // Send oversized 4000 B packet server -> browser (must cleanly use uni-stream fallback!)
-            let big_out: Vec<u8> = (0..4000).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
+            // Send oversized 8000 B packet server -> browser (> MAX_DGRAM_FRAG_PAYLOAD -> uni-stream!)
+            let big_out: Vec<u8> = (0..8000).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
             srv.send_packet(wt_ip, wt_port, &big_out).unwrap();
             let mut uni_rx = tokio::time::timeout(Duration::from_secs(2), conn.accept_uni())
                 .await
@@ -1269,9 +1257,9 @@ mod tests {
                 .build();
             let ep = Endpoint::client(client_cfg).unwrap();
 
-            // Connect WITH ?frag=1 opt-in
+            // Connect directly on /jk/<port> (datagram fragmentation is always enabled)
             let opts = wtransport::endpoint::ConnectOptions::builder(format!(
-                "https://127.0.0.1:{port}/jk/{port}?frag=1"
+                "https://127.0.0.1:{port}/jk/{port}"
             ))
             .add_header("origin", "http://127.0.0.1:9999")
             .build();
@@ -1287,7 +1275,6 @@ mod tests {
             let wt_ip = rx_pkt.ipv4;
             let wt_port = rx_pkt.port;
             assert!(srv.is_session(wt_ip, wt_port));
-            assert!(srv.supports_dgram_frag(wt_ip, wt_port));
 
             // 1. Small packet -> raw datagram (no WT_FRAG_MAGIC)
             srv.send_packet(wt_ip, wt_port, b"\xff\xff\xff\xffinfoResponse\n")

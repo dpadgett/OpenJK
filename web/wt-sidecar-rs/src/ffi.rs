@@ -315,22 +315,6 @@ pub unsafe extern "C" fn openjk_wt_is_session(
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn openjk_wt_supports_dgram_frag(
-    handle: *const OpenJkWtHandle,
-    ipv4: *const u8,
-    port: u16,
-) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
-        if handle.is_null() || ipv4.is_null() {
-            return 0;
-        }
-        let ip = [*ipv4, *ipv4.add(1), *ipv4.add(2), *ipv4.add(3)];
-        (*handle).server.supports_dgram_frag(ip, port) as c_int
-    }))
-    .unwrap_or(0)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn openjk_wt_set_migrate_frozen(
     handle: *mut OpenJkWtHandle,
     frozen: c_int,

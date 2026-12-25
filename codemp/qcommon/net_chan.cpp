@@ -172,11 +172,11 @@ void Netchan_Transmit( netchan_t *chan, int length, const byte *data ) {
 	}
 
 #if defined(DEDICATED)
-	// WebTransport peers that handle transport-layer datagram fragmentation (and
-	// reliable uni-stream delivery for huge packets like GAMESTATE) skip JKA's
-	// fixed 1300-byte netchan fragmentation to avoid double fragmentation.
+	// WebTransport handles MTU-aware datagram fragmentation (and reliable
+	// uni-stream delivery for huge packets like GAMESTATE) in the transport
+	// layer, so skip JKA's fixed 1300-byte netchan fragmentation.
 	if ( chan->sock == NS_SERVER && length <= MAX_MSGLEN - 8
-		&& NET_WTBypassNetchanFrag( &chan->remoteAddress ) )
+		&& NET_IsWebTransportAdr( &chan->remoteAddress ) )
 	{
 		bypassFrag = qtrue;
 	}

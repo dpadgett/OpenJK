@@ -16,30 +16,15 @@ pub const JKWT_HEADER_LEN: usize = 10;
 /// never collides with Q3 OOB `-1` or realistic Q3 netchan sequence numbers).
 pub const WT_FRAG_MAGIC: [u8; 4] = [0xFE, 0xFF, 0xFF, 0xFF];
 pub const WT_FRAG_HEADER_LEN: usize = 8;
-/// Payloads up to this size are split across QUIC datagrams (when the browser
-/// opted in via `?frag=1`) instead of falling back to `open_uni()` streams.
-/// Larger payloads (e.g. 8–14 KB `GAMESTATE`) stay on a single reliable `open_uni()` stream.
+/// Payloads up to this size are split across QUIC datagrams instead of falling
+/// back to `open_uni()` streams. Larger payloads (e.g. 8–14 KB `GAMESTATE`) stay
+/// on a single reliable `open_uni()` stream.
 pub const MAX_DGRAM_FRAG_PAYLOAD: usize = 6144;
 pub const MAX_DGRAM_FRAGS: usize = 16;
 pub const MIN_DGRAM_FRAG_CHUNK: usize = 256;
 const MAX_FRAG_DGRAM_BUF: usize = 4096;
 const SESSION_PORT_MIN: u16 = 10000;
 const SESSION_PORT_MAX: u16 = 60000;
-
-/// Return true if the WebTransport CONNECT path query string includes `frag=1` or `frag=true`.
-pub fn path_requests_dgram_frag(path: &str) -> bool {
-    let Some((_, query)) = path.split_once('?') else {
-        return false;
-    };
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.eq_ignore_ascii_case("frag") && (v == "1" || v.eq_ignore_ascii_case("true")) {
-                return true;
-            }
-        }
-    }
-    false
-}
 
 /// Encode one WebTransport datagram fragment directly into `out`.
 /// Header layout (8 bytes):
@@ -93,7 +78,6 @@ pub fn compute_dgram_frag_chunk_size(payload_len: usize, max_dgram: usize) -> Op
 pub struct BrowserSink {
     pub conn: Arc<Connection>,
     pub uni_tx: mpsc::Sender<Vec<u8>>,
-    pub dgram_frag_enabled: bool,
     next_frag_msg_id: AtomicU16,
     pub packets_out: AtomicU64,
     pub frag_msgs_out: AtomicU64,
@@ -110,18 +94,9 @@ pub enum BrowserSendOutcome {
 
 impl BrowserSink {
     pub fn new(conn: Arc<Connection>, uni_tx: mpsc::Sender<Vec<u8>>) -> Self {
-        Self::with_dgram_frag(conn, uni_tx, false)
-    }
-
-    pub fn with_dgram_frag(
-        conn: Arc<Connection>,
-        uni_tx: mpsc::Sender<Vec<u8>>,
-        dgram_frag_enabled: bool,
-    ) -> Self {
         Self {
             conn,
             uni_tx,
-            dgram_frag_enabled,
             next_frag_msg_id: AtomicU16::new(1),
             packets_out: AtomicU64::new(0),
             frag_msgs_out: AtomicU64::new(0),
@@ -132,11 +107,9 @@ impl BrowserSink {
 
     /// Hot-path Server -> Browser dispatch:
     /// - Attempts zero-alloc non-blocking QUIC datagram send when payload fits `max_datagram_size()`.
-    /// - When `dgram_frag_enabled` and `payload.len() <= MAX_DGRAM_FRAG_PAYLOAD`, splits across
-    ///   balanced QUIC datagrams sized to live `max_datagram_size()` (avoiding stream/datagram
-    ///   reordering drops during gameplay).
-    /// - Cleanly falls back to a WebTransport unidirectional stream for huge payloads (e.g. GAMESTATE)
-    ///   or legacy clients without `?frag=1`.
+    /// - For payloads up to `MAX_DGRAM_FRAG_PAYLOAD`, splits across balanced QUIC datagrams sized
+    ///   to live `max_datagram_size()` (avoiding stream/datagram reordering drops during gameplay).
+    /// - Falls back to a WebTransport unidirectional stream for huge payloads (e.g. GAMESTATE).
     #[inline]
     pub fn send_to_browser(&self, payload: &[u8]) -> BrowserSendOutcome {
         if payload.is_empty() {
@@ -152,7 +125,7 @@ impl BrowserSink {
             match self.conn.send_datagram(payload) {
                 Ok(()) => return BrowserSendOutcome::Datagram,
                 Err(SendDatagramError::TooLarge) => {
-                    // PMTUD shrink or QUIC frame coalescing race: split via datagram frags if enabled
+                    // PMTUD shrink or QUIC frame coalescing race: split via datagram frags
                     too_large_attempted = Some(payload.len());
                 }
                 Err(SendDatagramError::UnsupportedByPeer) => {
@@ -165,10 +138,7 @@ impl BrowserSink {
             }
         }
 
-        if self.dgram_frag_enabled
-            && !unsupported_by_peer
-            && payload.len() <= MAX_DGRAM_FRAG_PAYLOAD
-        {
+        if !unsupported_by_peer && payload.len() <= MAX_DGRAM_FRAG_PAYLOAD {
             let cur_max = self.conn.max_datagram_size().unwrap_or(0);
             let eff_max = match too_large_attempted {
                 Some(attempted) => cur_max.min(attempted.saturating_sub(32)),
@@ -210,7 +180,7 @@ impl BrowserSink {
             }
         }
 
-        // Oversized packet (e.g. > MAX_DGRAM_FRAG_PAYLOAD gamestate or legacy client):
+        // Oversized packet (e.g. > MAX_DGRAM_FRAG_PAYLOAD gamestate):
         // enqueue to per-session unidirectional stream sender without blocking UDP RX loop.
         if self.uni_tx.try_send(payload.to_vec()).is_ok() {
             self.streams_out.fetch_add(1, Ordering::Relaxed);
@@ -471,17 +441,6 @@ mod tests {
         let p2 = backend.allocate_port(ip).unwrap();
         assert_eq!(p1, SESSION_PORT_MIN);
         assert_eq!(p2, SESSION_PORT_MIN + 1);
-    }
-
-    #[test]
-    fn test_path_requests_dgram_frag() {
-        assert!(!path_requests_dgram_frag("/jk"));
-        assert!(!path_requests_dgram_frag("/jk/29070"));
-        assert!(!path_requests_dgram_frag("/jk/29070?frag=0"));
-        assert!(!path_requests_dgram_frag("/jk/29070?foo=1&bar=2"));
-        assert!(path_requests_dgram_frag("/jk/29070?frag=1"));
-        assert!(path_requests_dgram_frag("/jk/29070?foo=bar&frag=1"));
-        assert!(path_requests_dgram_frag("/jk/proxy/1.2.3.4/29070?FRAG=true"));
     }
 
     #[test]

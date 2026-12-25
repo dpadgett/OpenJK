@@ -1697,51 +1697,6 @@ qboolean NET_IsWebTransportAdr( const netadr_t *adr ) {
 
 /*
 ====================
-NET_WTClientSupportsDgramFrag
-====================
-*/
-qboolean NET_WTClientSupportsDgramFrag( const netadr_t *adr ) {
-#ifndef __EMSCRIPTEN__
-	if ( !adr || adr->type != NA_IP ) {
-		return qfalse;
-	}
-#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
-	if ( wt_handle != NULL ) {
-		return (qboolean)( openjk_wt_supports_dgram_frag( wt_handle, adr->ip, ntohs( adr->port ) ) != 0 );
-	}
-#endif
-#else
-	(void)adr;
-#endif
-	return qfalse;
-}
-
-/*
-====================
-NET_WTBypassNetchanFrag
-====================
-*/
-qboolean NET_WTBypassNetchanFrag( const netadr_t *adr ) {
-#ifndef __EMSCRIPTEN__
-	if ( !adr || adr->type != NA_IP ) {
-		return qfalse;
-	}
-	if ( wt_proxy_socket != INVALID_SOCKET && WT_FindPeer( adr->ip, adr->port ) ) {
-		return qtrue;
-	}
-#if defined(OPENJK_DED_WEBTRANSPORT) && defined(DEDICATED)
-	if ( wt_handle != NULL ) {
-		return (qboolean)( openjk_wt_supports_dgram_frag( wt_handle, adr->ip, ntohs( adr->port ) ) != 0 );
-	}
-#endif
-#else
-	(void)adr;
-#endif
-	return qfalse;
-}
-
-/*
-====================
 NET_Restart_f
 ====================
 */
